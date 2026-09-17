@@ -70,9 +70,12 @@ python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both 
 # 5) 机械取证，再按事实卡写对比文案
 python3 scripts/gsb_facts.py --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
-# 读 verify/round-1.facts.json 与 verify/round-1.reason-brief.json，把文案写进
-# <任务目录>/verify/round-1.reason.json，格式 {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": ""}
+# 只用 facts.json 的 anchors 当素材（A.diff / A.trace / A.startup），把文案写进
+# <任务目录>/verify/round-1.reason.json，格式
+# {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
+# 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
+python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
 
 # 6) 写本地结果表
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
@@ -126,7 +129,8 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 文件 | 谁写 | 内容 |
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
-| `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`，理由 200 到 600 汉字，只写模型运行差异 |
+| `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`，理由 200 到 600 汉字，只写模型运行差异 |
+| `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
 
 `pipeline` 每跑完一条会顺手写 `runs/reason-todo.json`：事实卡已就绪、还缺
@@ -164,6 +168,9 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
   启动复核不过关（setup 失败或端口没起来）就录到启动失败那一段为止，不补录、不重试、
   更不许先修好再录。这一侧的启动失败要写进理由，口径是产物起不来，不许写成录制或验收时起不来。
 - **GSB 理由与备注只写两次模型运行的产物与过程差异**：素材只有轨迹与产物 diff。
+- **理由要挂在证据锚点上**：`facts.json` 的 `anchors` 是唯一素材清单（`A.diff` / `A.trace` /
+  `A.startup`），`reason.json` 必须写 `依据`；理由里的文件名与命令找不到出处会被 `check` 拦下。
+  写完还要过一遍 `gsb_reason.py review` 的逐句复核，可疑句不为 0 不许写表、不许提交。
   录屏里的时长、分辨率、帧率、演示步骤路径、页面无报错这类验收现场读数一律不许进，
   轨迹里的工具调用次数、失败次数、事件条数、token、session id 这类机械统计也不许进，
   过程要写成发生了什么。理由是模型差异说明，不是验收记录，也不是统计报表。

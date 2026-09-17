@@ -167,7 +167,7 @@ def cmd_append(args) -> None:
                   "appended": [r["编号"] for r in rows], "skipped": skipped})
 
 
-def validate_row(parent: Path, row: dict) -> list[str]:
+def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> list[str]:
     problems: list[str] = []
     for column in ("编号", "User Prompt", "任务类型", "任务难度", "语言/框架",
                    "Harness 版本", "初始环境快照", "A-SessionID", "B-SessionID",
@@ -176,8 +176,13 @@ def validate_row(parent: Path, row: dict) -> list[str]:
             problems.append(f"缺 {column}")
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
-    problems.extend(R.check_one(str(row.get("GSB 理由", "")), str(row.get("GSB 结论", ""))))
+    folder = str(row.get("子文件夹名称") or "")
+    declared = (R.load_reason(parent, folder) if folder else {}).get("依据")
+    problems.extend(R.check_reason(parent, folder, str(row.get("GSB 理由", "")),
+                                   str(row.get("GSB 结论", "")), declared))
     problems.extend(f"备注: {p}" for p in R.check_note(str(row.get("备注", ""))))
+    if require_review and folder:
+        problems.extend(R.review_problems(parent, folder))
     base_sha = SHA_RE.search(str(row.get("初始环境快照", "")))
     if not base_sha:
         problems.append("初始环境快照不是 40 位 commit permalink")

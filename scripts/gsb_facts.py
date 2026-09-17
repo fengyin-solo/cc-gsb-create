@@ -23,10 +23,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsb_common as C  # noqa: E402
 
 
+ANCHOR_DIFF_FILES = 60
+ANCHOR_TRACE_TARGETS = 120
+ANCHOR_FAILURES = 8
+
+
 def summarize_trace(path: Path) -> dict:
-    """数本轮切片里的工具调用与失败调用，并取回前几条失败原文。"""
+    """数本轮切片里的工具调用与失败调用，并取回前几条失败原文。
+
+    `targets` 是行为线索（在哪个文件上做了什么），给证据锚点用；
+    计数只给验收人看，写理由时不许抄。
+    """
     counts: dict[str, int] = {}
     failures: list[dict] = []
+    targets: list[str] = []
     events = 0
     failed_ids: set[str] = set()
     tool_use_ids: dict[str, str] = {}
@@ -62,6 +72,8 @@ def summarize_trace(path: Path) -> dict:
                     target = str(payload.get("file_path") or payload.get("command") or payload.get("pattern") or "")
                 if target:
                     tool_use_ids[str(item.get("id"))] = f"{name}: {target[:120]}"
+                    if len(targets) < ANCHOR_TRACE_TARGETS:
+                        targets.append(f"{name}: {target[:160]}")
             elif item.get("type") == "tool_result" and item.get("is_error"):
                 failed_ids.add(str(item.get("tool_use_id")))
                 text = item.get("content")
@@ -77,6 +89,51 @@ def summarize_trace(path: Path) -> dict:
         "tool_counts": counts,
         "failed_calls": len(failed_ids),
         "failures": failures[:5],
+        "targets": targets,
+    }
+
+
+def anchor_block(side: str, data: dict) -> dict:
+    """把这一侧可写进理由的素材整理成带编号的锚点。
+
+    只有三处能当素材：产物 diff、这轮轨迹里的行为线索、启动复核结果。
+    录屏相关的字段一律不进锚点，写理由时也就引用不到。
+    """
+    diff = data.get("diff") or {}
+    files = diff.get("files") or []
+    diff_text = "；".join(f"{item.get('change')} {item.get('path')}"
+                        for item in files[:ANCHOR_DIFF_FILES])
+    if diff.get("shortstat"):
+        diff_text = f"{diff_text}；{diff['shortstat']}" if diff_text else str(diff["shortstat"])
+
+    summary = data.get("trace_summary") or {}
+    targets = [str(item) for item in summary.get("targets") or []]
+    trace_text = "；".join(targets)
+    failures = summary.get("failures") or []
+    if failures:
+        trace_text += ("；" if trace_text else "") + "失败原文：" + "；".join(
+            str(item.get("error", ""))[:200] for item in failures[:ANCHOR_FAILURES])
+
+    startup = data.get("startup") or {}
+    parts = []
+    if startup.get("command"):
+        parts.append(f"启动命令 {startup['command']}")
+    if startup.get("listening") is not None:
+        parts.append(f"监听 {startup['listening']}")
+    if startup.get("startup_failed"):
+        parts.append(f"启动失败 {startup['startup_failed']}")
+    if startup.get("page_error"):
+        parts.append(f"页面报错 {startup['page_error']}")
+    if startup.get("setup_rc") is not None:
+        parts.append(f"装依赖与初始化退出码 {startup['setup_rc']}")
+    if startup.get("detail"):
+        parts.append(f"明细 {startup['detail']}")
+    startup_text = "；".join(parts)
+
+    return {
+        f"{side}.diff": {"kind": "diff", "text": diff_text[:6000]},
+        f"{side}.trace": {"kind": "trace", "text": trace_text[:9000]},
+        f"{side}.startup": {"kind": "startup", "text": startup_text[:3000]},
     }
 
 
@@ -132,7 +189,9 @@ def build_facts(parent: Path, task: dict) -> dict:
         "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
         "recording_usage": "仅验收取证，禁止写进 GSB 理由与备注",
         "startup_usage": "启动复核结果，可以写成产物的性质，不许写成录制或验收时发生的事",
+        "anchor_usage": "写理由时只能引用这里的锚点，reason.json 的 依据 字段要列出用到的锚点编号",
     }
+    anchors: dict = {}
     for side in C.SIDES:
         runs = C.side_dir(parent, folder, side, "runs")
         traces = C.side_dir(parent, folder, side, "traces")
@@ -150,6 +209,8 @@ def build_facts(parent: Path, task: dict) -> dict:
             "recording": C.read_json(C.side_dir(parent, folder, side, "records") / "recording.json", {}) or {},
             "startup": startup_summary(parent, folder, side),
         }
+        anchors.update(anchor_block(side, record[side]))
+    record["anchors"] = anchors
     return record
 
 

@@ -267,12 +267,27 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     })
     C.write_json(task_dir / "verify/round-1.facts.json", {
         "编号": 1, "folder": folder,
+        "anchors": {
+            "A.diff": {"kind": "diff", "text": "M frontend/src/components/Sidebar.tsx；"
+                                               "M frontend/src/styles/design.ts；"
+                                               "8 files changed, 822 insertions(+), 104 deletions(-)"},
+            "A.trace": {"kind": "trace", "text": "Bash: npm run build；Edit: frontend/src/components/Sidebar.tsx"},
+            "A.startup": {"kind": "startup", "text": "启动命令 npm run dev；监听 True"},
+            "B.diff": {"kind": "diff", "text": "M frontend/src/components/ArtCanvas.tsx；"
+                                               "4 files changed, 766 insertions(+), 35 deletions(-)"},
+            "B.trace": {"kind": "trace", "text": "Read: frontend/src/components/ArtCanvas.tsx"},
+            "B.startup": {"kind": "startup", "text": "启动命令 npm run dev；监听 True"},
+        },
         "A": {"session_id": "sid-a", "trace": str(task_dir / "traces/A/round-1.jsonl"),
               "permalink": f"https://github.com/fengyin-solo/{folder}/commit/{sha}"},
         "B": {"session_id": "sid-b", "trace": str(task_dir / "traces/B/round-1.jsonl"),
               "permalink": f"https://github.com/fengyin-solo/{folder}/commit/{sha}"},
     })
-    C.write_json(task_dir / "verify/round-1.reason.json", {"结论": "A 更好", "理由": GOOD_REASON})
+    C.write_json(task_dir / "verify/round-1.reason.json",
+                 {"结论": "A 更好", "理由": GOOD_REASON,
+                  "依据": ["A.diff", "A.trace", "A.startup", "B.diff", "B.trace", "B.startup"]})
+    C.write_json(task_dir / "verify/round-1.reason-review.json",
+                 {"编号": 1, "folder": folder, "模式": "rules", "可疑句数": 0, "句子": []})
     return parent
 
 
@@ -1016,3 +1031,71 @@ def test_reason_allows_startup_failure_as_artifact_fact() -> None:
         "./services/bookmarkStorage，三维视图整块打不开；B 也实现了看板，",
     )
     assert R.check_one(keep, "A 更好") == []
+
+
+def test_reason_blocks_self_narration() -> None:
+    """核对动作与第一人称：2026-09-17 那批越界文案就是这种句式。"""
+    cases = [
+        "从远端重新拉一份 A 的代码，起后端一切正常，登录能拿到凭证。",
+        "我拿一个真会遇到的场景试了两边：在稍后阅读页上把本地存的凭证弄失效。",
+        "实测先选中 Design 再点最近收藏第一条，筛选被清空。",
+    ]
+    for text in cases:
+        problems = R.check_one(GOOD_REASON + text, "A 更好")
+        assert any("第一人称" in p or "核对、复核动作" in p for p in problems), text
+
+
+def test_reason_requires_declared_anchors(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    C.write_json(parent / folder / "verify/round-1.reason.json",
+                 {"结论": "A 更好", "理由": GOOD_REASON})
+    assert R.anchor_problems(parent, folder, GOOD_REASON, None) != []
+    # 只声明 A.diff 时，理由里的 npm run build 与 ArtCanvas.tsx 找不到出处
+    assert R.anchor_problems(parent, folder, GOOD_REASON, ["A.diff"]) != []
+    assert R.anchor_problems(parent, folder, GOOD_REASON, ["A.diff", "A.trace", "B.diff"]) == []
+
+
+def test_reason_flags_objects_missing_from_anchors(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    leaked = GOOD_REASON.replace("改动集中在 Sidebar.tsx 与 design.ts",
+                                 "改动集中在 Sidebar.tsx 与 HiddenPanel.vue")
+    problems = R.anchor_problems(parent, folder, leaked, ["A.diff", "A.trace", "B.diff"])
+    assert any("HiddenPanel.vue" in p for p in problems)
+    assert R.anchor_problems(parent, folder, GOOD_REASON, ["A.diff", "A.trace", "B.diff"]) == []
+
+
+def test_review_rules_and_gate(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    (parent / folder / "verify/round-1.reason-review.json").unlink()
+    assert any("逐句复核" in p for p in R.review_problems(parent, folder))
+
+    C.write_json(parent / folder / "verify/round-1.reason.json", {
+        "结论": "A 更好",
+        "理由": GOOD_REASON + "从远端重新拉一份 A 的代码，起后端一切正常。",
+        "依据": ["A.diff", "A.trace", "A.startup"],
+    })
+    record = R.review_record(parent, folder)
+    assert record["模式"] == "rules"
+    assert record["可疑句数"] >= 1
+    assert any("核对、复核动作" in row["原因"] for row in record["句子"] if row["判定"] != "通过")
+
+    C.write_json(parent / folder / "verify/round-1.reason.json",
+                 {"结论": "A 更好", "理由": GOOD_REASON,
+                  "依据": ["A.diff", "A.trace", "A.startup", "B.diff", "B.trace", "B.startup"]})
+    record = R.review_record(parent, folder)
+    assert record["可疑句数"] == 0
+    C.write_json(R.review_path(parent, folder), record)
+    assert R.review_problems(parent, folder) == []
+
+
+def test_validate_row_requires_review(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    task = C.select_tasks(parent, [1])[0]
+    row = RES.row_for(parent, task)
+    (parent / "99000031-codegen-1/verify/round-1.reason-review.json").unlink()
+    problems = RES.validate_row(parent, row)
+    assert any("逐句复核" in p for p in problems)
+    assert RES.validate_row(parent, row, require_review=False) == []
