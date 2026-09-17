@@ -117,6 +117,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 
 默认全部 dry-run。`数据状态` 标了「废弃」的记录永不提交；轨迹（≤27MB）与录屏（≤500MB）
 在建单前先上传，录屏拿到对象存储链接再写进 `a_screencast` / `b_screencast`。
+备注只在本地结果表留档，建单不带 `remark` 字段，别把备注里的内容送上平台。
 平台当前 GSB 记录数为 0，建议先提 1 条等判词回来再放整批；同一仓库的近似题先提交的当基准，
 后提交的会被规则 C 判废弃且不可返修。
 

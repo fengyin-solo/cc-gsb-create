@@ -305,7 +305,8 @@ def build_payload(row: dict, fields: list[dict]) -> tuple[dict, list[str], list[
     put("user_prompt", row.get("User Prompt"))
     put("gsb_verdict", row.get("GSB 结论"))
     put("gsb_reason", row.get("GSB 理由"))
-    put("remark", row.get("备注"), required=False)
+    # 备注只在本地结果表留档，建单不带这个字段
+    data.pop("remark", None)
 
     # 枚举与长度按平台 schema 复核一遍，别等 422 回来才发现
     for key, value in list(data.items()):
@@ -367,7 +368,7 @@ SOURCES = {
     "repro_level": "环境可复现等级",
     "user_prompt": "User Prompt",
     "gsb_verdict": "GSB 结论",
-    "remark": "备注",
+    # 注意：备注不在这里。备注只在本地结果表留档，建单不带它，别再加回来
     "env_snapshot": "初始环境快照",
     "a_session_id": "A-SessionID",
     "b_session_id": "B-SessionID",

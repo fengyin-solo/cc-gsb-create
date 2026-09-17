@@ -68,9 +68,11 @@
 | `b_screencast` | B-运行录屏 | video | R | `B-运行录屏` |
 | `gsb_verdict` | GSB 结论 | select | R | `GSB 结论`（`A 更好` / `Same` / `B 更好`） |
 | `gsb_reason` | GSB 理由 | textarea | R | `GSB 理由` |
-| `remark` | 备注 | textarea | - | `备注` |
+| `remark` | 备注 | textarea | - | 不提交，备注只在本地结果表留档 |
 
 平台没有 `x_iteration`、没有五维分数与描述列——本期 GSB 表单不接收这些。
+`remark` 虽然是平台的可选字段，本 skill 也不填：备注是写给自己和验收人看的，
+建单时整条字段不带，`payload` 里不会出现 `remark`。
 
 ### 任务类型映射（GSB 口径）
 
@@ -162,7 +164,8 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 节拍：
 
 1. `preview` 读 `solo-gsb-result.xlsx`，只取 `数据状态` 不是「废弃」的行，按上表组装 payload，
-   复用 `gsb_result.validate_row` 再补平台侧枚举与长度校验，打印「缺什么、要传哪几个文件」。
+  复用 `gsb_result.validate_row` 再补平台侧枚举与长度校验，打印「缺什么、要传哪几个文件」。
+  备注不进 payload，预览里也看不到这一栏。
    这道本地闸同时拦 GSB 理由与备注里的禁写内容：录屏、录制时长、分辨率、演示步骤、页面无报错
    这类验收现场读数，以及 page_error、console、browser 这类本可以写成中文的英文词，命中就不放行。
 2. `submit` 先做一遍本地闸，再看平台已有记录（按 `a_session_id` / `b_session_id` 比对）跳过重复，

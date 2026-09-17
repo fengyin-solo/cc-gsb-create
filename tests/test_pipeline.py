@@ -545,6 +545,16 @@ def test_submit_payload_maps_task_type_and_uploads(tmp_path: Path) -> None:
     assert [u["kind"] for u in uploads] == ["attachment", "attachment", "video", "video"]
 
 
+def test_submit_payload_never_carries_remark(tmp_path: Path) -> None:
+    """备注只在本地结果表留档，建单的 payload 里不许出现 remark。"""
+    row = _submit_row(tmp_path, 备注="难度判为困难：需求横跨三个面板联动。")
+    data, problems, _ = SUB.build_payload(row, GSB_FIELDS)
+    assert problems == [], problems
+    assert "remark" not in data
+    assert "remark" not in SUB.SOURCES
+    assert "备注" not in SUB.SOURCES.values()
+
+
 def test_submit_payload_blocks_bad_enum_and_short_reason(tmp_path: Path) -> None:
     row = _submit_row(tmp_path, 任务难度="简单", 操作系统="macOS", **{"GSB 理由": "A 更好。"})
     _, problems, _ = SUB.build_payload(row, GSB_FIELDS)
