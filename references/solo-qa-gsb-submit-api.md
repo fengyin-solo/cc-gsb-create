@@ -1,0 +1,185 @@
+# SOLO-QA GSB 提交口径（2026-09-17 实测）
+
+本期 GSB 数据**不在旧满意度表单里提交**，平台给 pair-wise 数据单开了一个模块。
+登录、会话、CSRF 与旧项目完全一致，换掉的只是表单、路由与字段。凭据沿用
+`~/.codex/coding-agent-satisfaction/solo-qa.json`（600 权限），会话沿用同目录的
+`solo-qa-session.json`，任何输出都不打印密码、cookie 与 CSRF 值。
+
+**默认不提交**：`scripts/gsb_submit.py` 全部子命令默认 dry-run，
+只有 `--execute --confirm SUBMIT|FIX` 才真的写平台。
+
+## 页面与接口换了什么
+
+| 项 | 旧满意度表单 | 本期 GSB |
+|---|---|---|
+| 页面 | `/app/submit` | `/app/gsb/submit` |
+| 列表 / 详情 | `/app/submissions` | `/app/gsb/submissions`、`/app/gsb/submissions/{id}` |
+| 返修页 | `/app/submissions/{id}/fix` | `/app/gsb/submissions/{id}/fix` |
+| 表单 schema | `GET /api/v1/submissions/form-schema` | `GET /api/v1/gsb/form-schema` |
+| 建单 | `POST /api/v1/submissions` | `POST /api/v1/gsb/submissions` |
+| dataset / fingerprint | `cc4da53236368ac2`（24 字段） | `dataset=gsb`、`ae6d634837d23f58`（20 字段） |
+
+旧表单接口仍然活着，两套数据互不覆盖。GSB 单条数据 = 一道题跑两次（A / B）：
+两份轨迹、两份产物快照、两段录屏，加一份对比理由，没有五维打分。
+
+## 接口清单（实测）
+
+| 用途 | 请求 | 实测结果 |
+|---|---|---|
+| 登录 | `POST /api/v1/auth/login` | 200，下发 `solo_qa_session` 与 `solo_qa_csrf`，响应体含 `csrf_token` |
+| 当前用户 | `GET /api/v1/auth/me` | 200，返回 `id/username/role/team/is_leader` |
+| GSB 表单 schema | `GET /api/v1/gsb/form-schema` | 200，`groups[] + fields[] + fingerprint`，`attachment_max_mb=27`、`video_max_mb=500` |
+| 我的 GSB 数据 | `GET /api/v1/gsb/submissions?page=N&page_size=M` | 200，`items[] + meta{page,page_size,total,total_pages}` |
+| GSB 详情 | `GET /api/v1/gsb/submissions/{id}` | 同列表字段，另带 `qc_checks`、`dedup_hits`、`timeline`、`review_logs`、`versions` |
+| 概览统计 | `GET /api/v1/gsb/overview` | 200，`by_status`、`by_stage`、`by_verdict`、`by_hit_rule` 等 |
+| 上传（轨迹与录屏共用） | `POST /api/v1/submissions/upload` | multipart 必带 `file`；缺 `file` 返回 422 `{"detail":[{"type":"missing","loc":["body","file"]}]}` |
+| 建单 | `POST /api/v1/gsb/submissions` | body `{data:{...}, schema_fingerprint}`；空 data 返回 422 + `errors[{field,message}]` |
+| 返修 | `PUT /api/v1/gsb/submissions/{id}` | 同构 body，锁字段见下 |
+| 版本 | `GET /api/v1/gsb/submissions/{id}/versions` | 每次返修 `current_version` +1 |
+| 质检批次 | `POST /api/v1/gsb/qc/batches`、`GET /api/v1/gsb/qc/batches` | 管理端/自动触发，提交后会自动质检 |
+| 飞书同步 | `GET /api/v1/gsb/lark/status`、`POST /api/v1/gsb/lark/sync` | 平台后置动作，本地不管 |
+
+写操作必须带 `X-CSRF-Token`（取 cookie `solo_qa_csrf`）：不带时实测 403
+`缺少 CSRF 令牌，请刷新页面后重试`。每次建单前重取一次 `form-schema`，
+`schema_fingerprint` 会随平台表单配置变化。
+
+## 字段契约（20 个）
+
+`R` 必填、`L` 返修时锁定（不可改）。
+
+| field_key | 标签 | 类型 | 标记 | 本 skill 的来源列 |
+|---|---|---|---|---|
+| `user_prompt` | User Prompt | textarea | R L | `User Prompt`（逐字，两份轨迹要能对上） |
+| `question_type` | 任务类型 | select | R | `任务类型`（需映射，见下） |
+| `difficulty` | 任务难度 | select | R | `任务难度`（只收 `困难` / `地狱`） |
+| `languages` | 语言/框架 | text | R | `语言/框架` |
+| `harness` | Harness | select | R L | `Harness`（固定 `Claude Code`） |
+| `harness_version` | Harness 版本 | text | R L | `Harness 版本`（如 `2.1.197`） |
+| `os_platform` | 操作系统 | select | R L | `操作系统`（`MacOS/Linux` 或 `Windows`） |
+| `repro_level` | 环境可复现等级 | select | R | `环境可复现等级` |
+| `env_snapshot` | 初始环境快照 | url | R | `初始环境快照`（40 位 SHA permalink） |
+| `a_session_id` | A-SessionID | text | R L | `A-SessionID` |
+| `a_trace_file` | A-轨迹文件 | attachment | R | `A-轨迹文件`（上传后写入） |
+| `a_artifact_snapshot` | A-产物快照 | url | R | `A-产物快照` |
+| `a_screencast` | A-运行录屏 | video | R | `A-运行录屏`（上传后写入 URL） |
+| `b_session_id` | B-SessionID | text | R L | `B-SessionID` |
+| `b_trace_file` | B-轨迹文件 | attachment | R | `B-轨迹文件` |
+| `b_artifact_snapshot` | B-产物快照 | url | R | `B-产物快照` |
+| `b_screencast` | B-运行录屏 | video | R | `B-运行录屏` |
+| `gsb_verdict` | GSB 结论 | select | R | `GSB 结论`（`A 更好` / `Same` / `B 更好`） |
+| `gsb_reason` | GSB 理由 | textarea | R | `GSB 理由` |
+| `remark` | 备注 | textarea | - | `备注` |
+
+平台没有 `x_iteration`、没有五维分数与描述列——本期 GSB 表单不接收这些。
+
+### 任务类型映射（GSB 口径）
+
+| 本地工作簿 | 平台枚举 |
+|---|---|
+| `代码生成` | `0-1代码生成` |
+| `功能迭代` | `feature迭代` |
+| `缺陷修复` / `Bug 修复` | `Bug修复` |
+| `代码重构` | `代码重构` |
+| `工程化` | `工程化` |
+| `代码理解` | 不出数据，跳过 |
+
+**注意大小写**：GSB 表单里是 `feature迭代`，旧满意度表单里是 `Feature迭代`，
+服务端实测报错也回的是 `feature迭代`。写死旧值会被 422 拦下。
+
+### 本地校验（服务端同口径）
+
+- 三个快照字段都必须是 `https://github.com/<org>/<repo>/commit/<40 位 SHA>`，
+  短 SHA、分支名、tag 一律拒绝（schema 里的 pattern，服务端同款）。
+- `a_session_id != b_session_id`；`a_artifact_snapshot != b_artifact_snapshot`。
+- `gsb_reason` 至少 60 字（去空白后），本地口径仍按 200 到 600 汉字写。
+- 轨迹字段只收 1 个 `.jsonl`；一次跑多个文件会被前端拦，服务端同样只留 1 个。
+
+## 上传契约
+
+两条上传都打同一个接口，区别只在 `kind`：
+
+| 字段类型 | multipart | 返回 | 表单里的值 |
+|---|---|---|---|
+| `attachment`（轨迹） | `file=@round-1.jsonl` | `{name, path, size}` | `[{"name":...,"path":...,"size":...}]`，只能 1 个 |
+| `video`（录屏） | `file=@recording.mp4` + `kind=video` | `{url, name}` | URL 字符串，直接写进 `a_screencast` / `b_screencast` |
+
+上限：轨迹 27MB（`attachment_max_mb`），录屏 500MB（`video_max_mb`）。
+视频“上传完成即存入对象存储，提交时不会再传一次”，所以建单时只带 URL。
+
+## 提交后：状态、质检与返修
+
+- 建单后平台自动跑质检，页面提交完会自己轮询详情；`status` 终态有
+  `QC_PASSED`（质检通过）、`PENDING_FIX`（待返修）、`DISCARDED`（已废弃）。
+- 列表筛选维度：`stage`（`QC_WAITING` / `QC_RUNNING` / `QC_PASSED` / `PENDING_FIX` / `DISCARDED`）、
+  `verdict`、`git_state`（分支核验 `OK` / `FAILED` / `UNVERIFIED`）、`difficulty`、
+  `needs_review`、`keyword`、`question_type`、日期区间。
+- 返修走 `PUT /api/v1/gsb/submissions/{id}`，整行覆盖 + 全列重新质检；
+  `user_prompt`、`harness`、`harness_version`、`os_platform`、`a_session_id`、`b_session_id`
+  六项锁定，必须原样回填。轨迹与录屏字段没锁，可以重传。
+- 连带废弃：平台有 `QC_CASCADE_DISCARD`（整题连带废弃），同一题被打废会带倒同一仓库的近似题。
+
+### GSB 质检规则码（平台前端文案原文）
+
+| 码 | 含义 | 可返修 |
+|---|---|---|
+| A | 题目本身与已有数据雷同，该条作废，需重新出题 | 否 |
+| C | 同一仓库下已有语义高度接近的题目，该条作废 | 否 |
+| P1 | User Prompt 只是「继续」这类承接语 | 否 |
+| P3 | 题面达不到本期难度要求 | 否 |
+| G1 | 难度不在「困难 / 地狱」里 | 是 |
+| G2 | 仓库分支不是「主分支 + A、B 三个」 | 是 |
+| G3 | 产物快照的父提交不是初始环境快照 | 是 |
+| G4 | 两份轨迹里的 prompt 不一致或与填写的不符 | 是 |
+| G5 | GSB 理由不合格（没分别写 A/B 的优劣） | 是 |
+| G6 | GSB 理由与轨迹对不上（提到的文件/报错找不到） | 是 |
+| G7 | 选了 Same 但没写清等价点与取舍 | 是 |
+| G8 | 运行录屏缺失 | 是 |
+| G9 | A 与 B 的 SessionID 相同 | 是 |
+| G10 | GSB 理由与已有数据重复 | 是 |
+| T1 | 轨迹文件不是有效的 CC / Codex 会话记录 | 是 |
+| T2 | 轨迹中检出违规操作（技能、记忆、外部资料不当使用） | 否 |
+| T3 | 轨迹中出现质检标准或评分模板，属标准外泄 | 否 |
+| T4 | 一次跑提交了多个轨迹文件 | 是 |
+| T5 | 本期只收首轮，轨迹里真人输入超过一轮 | 是 |
+
+## 本 skill 的提交方案
+
+一条命令一条记录，全部默认 dry-run：
+
+```bash
+cd ~/.codex/skills/cc-gsb-create
+PARENT="/path/to/<父目录>"
+
+python3 scripts/gsb_submit.py login                                  # 登录并保存会话
+python3 scripts/gsb_submit.py probe                                   # 只读体检：schema / 记录数 / 上传闸
+python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5  # 组装 + 本地校验 + 列上传清单，不写平台
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1    # dry-run
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1 --execute --confirm SUBMIT
+python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
+python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
+```
+
+节拍：
+
+1. `preview` 读 `solo-gsb-result.xlsx`，只取 `数据状态` 不是「废弃」的行，按上表组装 payload，
+   复用 `gsb_result.validate_row` 再补平台侧枚举与长度校验，打印「缺什么、要传哪几个文件」。
+2. `submit` 先做一遍本地闸，再看平台已有记录（按 `a_session_id` / `b_session_id` 比对）跳过重复，
+   然后逐条：传轨迹 → 传录屏 → 建单 → 轮询详情 → 把 `已提交 #id（质检通过）` 回写 `提交状态` 列。
+3. `sync-status` 拉平台列表刷新本地 `提交状态`，被打回的用 `fix` 按平台点名的那几列改写后重提。
+
+写表约定：`提交状态` 是本地列，第一次提交时由脚本按表头自动补在最右侧（`数据状态` 与
+`更新时间` 的位置不动）。`数据状态` 标了「废弃」的记录永不提交。
+
+## 已知风险与待验证
+
+- **平台当前 GSB 记录数为 0**：这条链路还没有真实数据跑通过，第一次提交等于探路，
+  建议先提 1 条、等判词回来再放整批。
+- **网关抖动**：探测期间多次出现 `SSL: UNEXPECTED_EOF_WHILE_READING`。
+  `GET` 要重试（脚本已内置 3 次退避），`POST` 不重试以免重复建单；
+  断网时按 `提交状态` 与平台已有记录续跑。
+- **视频上传未实测**：`kind=video` 与返回 `{url}` 来自平台前端代码，
+  接口本身按「缺 file 报 422 / 缺 CSRF 报 403」验证过，但真正传一段 mp4 要到首次提交才算验完。
+- **录屏大小**：720p 90 秒以内通常几 MB，远低于 500MB；轨迹 27MB 上限要注意大对话。
+- **规则 A / C 不可返修**：同一仓库近似题先提交的当基准，后提交的判废弃。
+  提交前先过一遍出题侧的主题闸，宁可少提也不要整批作废。
+- 管理员才有的 `GET /api/v1/gsb/form-config` 对标注账号返回 403，属预期，不影响提交。

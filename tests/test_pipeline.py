@@ -21,6 +21,7 @@ import gsb_recorder as REC  # noqa: E402
 import gsb_reason as R  # noqa: E402
 import gsb_result as RES  # noqa: E402
 import gsb_runner as RUN  # noqa: E402
+import gsb_submit as SUB  # noqa: E402
 
 
 def test_parse_range() -> None:
@@ -285,3 +286,116 @@ def test_push_reports_zero_change_as_invalid_round(tmp_path: Path) -> None:
     out = RUN.commit_and_push(parent, task, "A", execute=True)
     assert not out["ok"]
     assert out["invalid_round"] == "no_changes"
+
+
+# ---------------------------------------------------------------- GSB 提交组装
+
+GSB_FIELDS = [
+    {"field_key": "user_prompt", "label": "User Prompt", "is_required": True, "options": [], "max_length": 0},
+    {"field_key": "question_type", "label": "任务类型", "is_required": True,
+     "options": ["0-1代码生成", "feature迭代", "Bug修复", "代码理解", "代码重构", "工程化", "代码测试"], "max_length": 0},
+    {"field_key": "difficulty", "label": "任务难度", "is_required": True, "options": ["困难", "地狱"], "max_length": 0},
+    {"field_key": "languages", "label": "语言/框架", "is_required": True, "options": [], "max_length": 255},
+    {"field_key": "harness", "label": "Harness", "is_required": True, "options": ["Claude Code", "Codex CLI"], "max_length": 0},
+    {"field_key": "harness_version", "label": "Harness 版本", "is_required": True, "options": [], "max_length": 64},
+    {"field_key": "os_platform", "label": "操作系统", "is_required": True,
+     "options": ["MacOS/Linux", "Windows"], "max_length": 0},
+    {"field_key": "repro_level", "label": "环境可复现等级", "is_required": True,
+     "options": ["无外部依赖", "有外部依赖，未容器化", "已容器化，可一键起环境"], "max_length": 0},
+    {"field_key": "env_snapshot", "label": "初始环境快照", "is_required": True, "options": [], "max_length": 512},
+    {"field_key": "a_session_id", "label": "A-SessionID", "is_required": True, "options": [], "max_length": 128},
+    {"field_key": "a_trace_file", "label": "A-轨迹文件", "is_required": True, "options": [], "max_length": 0},
+    {"field_key": "a_artifact_snapshot", "label": "A-产物快照", "is_required": True, "options": [], "max_length": 512},
+    {"field_key": "a_screencast", "label": "A-运行录屏", "is_required": True, "options": [], "max_length": 512},
+    {"field_key": "b_session_id", "label": "B-SessionID", "is_required": True, "options": [], "max_length": 128},
+    {"field_key": "b_trace_file", "label": "B-轨迹文件", "is_required": True, "options": [], "max_length": 0},
+    {"field_key": "b_artifact_snapshot", "label": "B-产物快照", "is_required": True, "options": [], "max_length": 512},
+    {"field_key": "b_screencast", "label": "B-运行录屏", "is_required": True, "options": [], "max_length": 512},
+    {"field_key": "gsb_verdict", "label": "GSB 结论", "is_required": True,
+     "options": ["A 更好", "Same", "B 更好"], "max_length": 0},
+    {"field_key": "gsb_reason", "label": "GSB 理由", "is_required": True, "options": [], "max_length": 0},
+    {"field_key": "remark", "label": "备注", "is_required": False, "options": [], "max_length": 0},
+]
+
+
+def _submit_row(tmp_path: Path, **override) -> dict:
+    work = tmp_path / "ws"
+    (work / "traces").mkdir(parents=True, exist_ok=True)
+    (work / "records").mkdir(parents=True, exist_ok=True)
+    (work / "traces" / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "traces" / "b.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "records" / "a.mp4").write_bytes(b"\x00" * 8)
+    (work / "records" / "b.mp4").write_bytes(b"\x00" * 8)
+    sha = "a" * 40
+    row = {
+        "编号": 1, "子文件夹名称": "demo-1", "User Prompt": "给收藏页加分组视图。",
+        "任务类型": "功能迭代", "任务难度": "困难", "语言/框架": "Vue 3 + Vite",
+        "Harness": "Claude Code", "Harness 版本": "2.1.197", "操作系统": "MacOS/Linux",
+        "环境可复现等级": "有外部依赖，未容器化",
+        "初始环境快照": f"https://github.com/o/r/commit/{sha}",
+        "A-SessionID": "sid-a", "A-轨迹文件": str(work / "traces" / "a.jsonl"),
+        "A-产物快照": f"https://github.com/o/r/commit/{'b' * 40}",
+        "A-运行录屏": str(work / "records" / "a.mp4"),
+        "B-SessionID": "sid-b", "B-轨迹文件": str(work / "traces" / "b.jsonl"),
+        "B-产物快照": f"https://github.com/o/r/commit/{'c' * 40}",
+        "B-运行录屏": str(work / "records" / "b.mp4"),
+        "GSB 结论": "A 更好", "GSB 理由": GOOD_REASON, "备注": "", "数据状态": "有效",
+    }
+    row.update(override)
+    return row
+
+
+def test_submit_payload_maps_task_type_and_uploads(tmp_path: Path) -> None:
+    row = _submit_row(tmp_path)
+    data, problems, uploads = SUB.build_payload(row, GSB_FIELDS)
+    assert problems == [], problems
+    # GSB 表单是小写 feature迭代，抄旧表单的 Feature迭代会被服务端 422 拦下
+    assert data["question_type"] == "feature迭代"
+    assert data["gsb_reason"] == GOOD_REASON
+    assert data["os_platform"] == "MacOS/Linux"
+    assert data["a_trace_file"] == [] and data["b_screencast"] == ""
+    assert [u["field_key"] for u in uploads] == ["a_trace_file", "b_trace_file", "a_screencast", "b_screencast"]
+    assert [u["kind"] for u in uploads] == ["attachment", "attachment", "video", "video"]
+
+
+def test_submit_payload_blocks_bad_enum_and_short_reason(tmp_path: Path) -> None:
+    row = _submit_row(tmp_path, 任务难度="简单", 操作系统="macOS", **{"GSB 理由": "A 更好。"})
+    _, problems, _ = SUB.build_payload(row, GSB_FIELDS)
+    assert any("任务难度 取值不在平台枚举里" in p for p in problems), problems
+    assert any("操作系统 取值不在平台枚举里" in p for p in problems), problems
+    assert any("GSB 理由去空白后不足" in p for p in problems), problems
+
+
+def test_submit_payload_blocks_short_sha_and_same_sessions(tmp_path: Path) -> None:
+    row = _submit_row(
+        tmp_path,
+        初始环境快照="https://github.com/o/r/commit/abc123",
+        **{"A-SessionID": "sid-a", "B-SessionID": "sid-a",
+           "B-产物快照": f"https://github.com/o/r/commit/{'b' * 40}"},
+    )
+    _, problems, _ = SUB.build_payload(row, GSB_FIELDS)
+    assert any("初始环境快照 不是 40 位 SHA" in p for p in problems), problems
+    assert any("SessionID 相同" in p for p in problems), problems
+    assert any("产物快照是同一个 commit" in p for p in problems), problems
+
+
+def test_submit_status_column_is_appended_and_updated(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    row = _submit_row(tmp_path)
+    RES.write_rows(parent, [row])
+    SUB.ensure_status_column(parent)
+    SUB.set_status(parent, 1, "已提交 #3057（质检通过）")
+    parent_dir, rows = parent, RES.load_rows(parent)
+
+    import openpyxl
+    header = [c.value for c in openpyxl.load_workbook(parent_dir / C.RESULT_NAME)[RES.C.RESULT_SHEET][1]]
+    assert header[-1] == "提交状态"
+    assert header[-3:] == ["数据状态", "更新时间", "提交状态"]
+    SUB.set_status(parent, 1, "已提交 #3057（待返修）")
+    assert RES.load_rows(parent)[0]["提交状态"] == "已提交 #3057（待返修）"
+    assert rows[0]["数据状态"] == "有效"
+    # 空单元格读出来是 None，不能被当成「已经提交过」
+    SUB.set_status(parent, 1, "")
+    refreshed = RES.load_rows(parent)[0]
+    assert SUB.local_status(refreshed) == ""

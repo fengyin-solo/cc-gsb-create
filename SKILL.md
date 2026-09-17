@@ -18,8 +18,10 @@ A、B 两条固定分支，各录一段 720p 90 秒以内的运行录屏，再�
 - **只跑首轮**：没有修复轮，不生成修复提示词，不存在第二轮。
 - **没有任何代码变更的轮次不算有效数据**：重置工作区后重跑，同一侧最多 3 次，超过按异常报给用户。
 - **产物快照必须推得上去**：push 之前预检、push 之后回读比对远端 SHA，失败就重试并报错。
-- 结果表先落本地 Excel，轨迹与录屏先填本地绝对路径；换平台链接留到后续单独调通。
+- 结果表先落本地 Excel，轨迹与录屏先填本地绝对路径；提交时才把这两个文件传到平台换成平台链接。
 - 录制与取证期间不改业务代码：装依赖、跑构建、起服务只产生被 `.gitignore` 覆盖的文件。
+- **只有用户明确说「请帮我批量提交数据」才提交**，平时不自动提；提交走平台的 GSB 专用模块，
+  不是旧的满意度表单，接口与字段口径见 [references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)。
 
 ## 目录与仓库约定
 
@@ -87,6 +89,28 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
 （它先归档旧证据，再重新铺工作区）。
 
+## 可选：提交到 SOLO-QA（只在用户明确要求时做）
+
+平台给 pair-wise 数据单开了模块：页面 `/app/gsb/submit`，接口 `/api/v1/gsb/*`，
+字段是 A / B 两份轨迹、两份产物快照、两段录屏加一份 GSB 理由，没有五维打分。
+凭据与会话沿用旧标注项目的 `~/.codex/coding-agent-satisfaction/solo-qa.json`。
+
+```bash
+python3 scripts/gsb_submit.py login                                    # 登录并保存会话
+python3 scripts/gsb_submit.py probe                                     # 只读体检：schema / 记录数 / 上传闸
+python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-5    # dry-run，看要传哪几个文件
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-5 \
+  --execute --confirm SUBMIT                                            # 真正提交
+python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
+python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
+```
+
+默认全部 dry-run。`数据状态` 标了「废弃」的记录永不提交；轨迹（≤27MB）与录屏（≤500MB）
+在建单前先上传，录屏拿到对象存储链接再写进 `a_screencast` / `b_screencast`。
+平台当前 GSB 记录数为 0，建议先提 1 条等判词回来再放整批；同一仓库的近似题先提交的当基准，
+后提交的会被规则 C 判废弃且不可返修。
+
 ## 每条任务目录里要准备的三份文件
 
 | 文件 | 谁写 | 内容 |
@@ -129,6 +153,7 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 - 录屏三段式做法与 720p / 90 秒约束：[references/recording.md](references/recording.md)
 - 对比分析与 GSB 理由写法、风格闸门：[references/gsb-reason.md](references/gsb-reason.md)
 - 本地结果表字段契约：[references/result-workbook.md](references/result-workbook.md)
+- SOLO-QA GSB 提交接口、字段映射与质检规则码：[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)
 
 ## 自测
 
