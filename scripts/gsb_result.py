@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""本地结果表 solo-gsb-result.xlsx 的读写与校验。
+
+用法：
+  python3 scripts/gsb_result.py profile --parent <P> --language "Vue 3 + Vite" \
+      --env-level "有外部依赖，未容器化" --harness-version 2.1.197 --execute
+  python3 scripts/gsb_result.py append   --parent <P> --range 1-21 --execute
+  python3 scripts/gsb_result.py validate --parent <P>
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gsb_common as C  # noqa: E402
+import gsb_reason as R  # noqa: E402
+
+COLUMNS = [
+    "编号", "子文件夹名称", "User Prompt", "任务类型", "任务难度", "语言/框架",
+    "Harness", "Harness 版本", "操作系统", "环境可复现等级", "初始环境快照",
+    "A-SessionID", "A-轨迹文件", "A-产物快照", "A-运行录屏",
+    "B-SessionID", "B-轨迹文件", "B-产物快照", "B-运行录屏",
+    "GSB 结论", "GSB 理由", "备注", "数据状态", "更新时间",
+]
+
+SHA_RE = re.compile(r"/commit/([0-9a-f]{40})$")
+
+PROFILE_NAME = "gsb-project-profile.json"
+
+
+def profile_path(parent: Path) -> Path:
+    return Path(parent) / PROFILE_NAME
+
+
+def load_profile(parent: Path) -> dict:
+    return C.read_json(profile_path(parent), {}) or {}
+
+
+def load_task_meta(parent: Path, folder: str) -> dict:
+    """每道题可以有自己的判定：难度、语言框架、环境等级都能覆盖父目录默认值。"""
+    return C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", {}) or {}
+
+
+def row_for(parent: Path, task: dict) -> dict:
+    folder = task["子文件夹名称"]
+    paths = C.task_paths(parent, folder)
+    facts = C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}
+    reason = C.read_json(paths["verify"] / "round-1.reason.json", {}) or {}
+    profile = load_profile(parent)
+    meta = {**profile, **load_task_meta(parent, folder)}
+    manifest = C.load_manifest(parent)
+    base_commit = manifest.get("base_commit", "")
+
+    row = {
+        "编号": task["编号"],
+        "子文件夹名称": folder,
+        "User Prompt": C.prompt_for_side(task),
+        "任务类型": C.TASK_TYPE_MAP.get(task["任务类型"], task["任务类型"]),
+        "任务难度": meta.get("任务难度", ""),
+        "语言/框架": meta.get("语言/框架", ""),
+        "Harness": meta.get("Harness", "Claude Code"),
+        "Harness 版本": meta.get("Harness 版本", ""),
+        "操作系统": meta.get("操作系统", "MacOS/Linux"),
+        "环境可复现等级": meta.get("环境可复现等级", ""),
+        "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
+        "GSB 结论": reason.get("结论", ""),
+        "GSB 理由": reason.get("理由", ""),
+        "备注": reason.get("备注", ""),
+        "数据状态": "有效",
+        "更新时间": C.now_iso(),
+    }
+    for side in C.SIDES:
+        side_data = facts.get(side, {})
+        row[f"{side}-SessionID"] = side_data.get("session_id", "")
+        row[f"{side}-轨迹文件"] = side_data.get("trace", "")
+        row[f"{side}-产物快照"] = side_data.get("permalink", "")
+        row[f"{side}-运行录屏"] = str(C.side_dir(parent, folder, side, "records") / "recording.mp4")
+    return row
+
+
+def load_rows(parent: Path) -> list[dict]:
+    import openpyxl
+
+    path = Path(parent) / C.RESULT_NAME
+    if not path.exists():
+        return []
+    wb = openpyxl.load_workbook(path, read_only=True)
+    ws = wb[C.RESULT_SHEET] if C.RESULT_SHEET in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return []
+    header = [str(c).strip() if c is not None else "" for c in rows[0]]
+    return [dict(zip(header, r)) for r in rows[1:] if any(r)]
+
+
+def write_rows(parent: Path, rows: list[dict]) -> None:
+    import openpyxl
+
+    path = Path(parent) / C.RESULT_NAME
+    if path.exists():
+        wb = openpyxl.load_workbook(path)
+        ws = wb[C.RESULT_SHEET] if C.RESULT_SHEET in wb.sheetnames else wb.worksheets[0]
+    else:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = C.RESULT_SHEET
+        ws.append(COLUMNS)
+    for row in rows:
+        ws.append([row.get(col, "") for col in COLUMNS])
+    wb.save(path)
+
+
+def cmd_profile(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    profile = load_profile(parent)
+    for key, value in (("语言/框架", args.language), ("环境可复现等级", args.env_level),
+                       ("Harness 版本", args.harness_version), ("Harness", args.harness),
+                       ("操作系统", args.os_name), ("任务难度", args.difficulty)):
+        if value:
+            profile[key] = value
+    profile["updated_at"] = C.now_iso()
+    if args.execute:
+        C.write_json(profile_path(parent), profile)
+    C.print_json({"parent": str(parent), "execute": args.execute, "profile": profile})
+
+
+def cmd_append(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    existing = {str(r.get("编号")) for r in load_rows(parent)}
+    rows, skipped = [], []
+    for task in tasks:
+        if C.is_skipped(task):
+            skipped.append({"编号": task["编号"], "folder": task["子文件夹名称"], "原因": "代码理解类"})
+            continue
+        row = row_for(parent, task)
+        problems = validate_row(parent, row)
+        if problems:
+            skipped.append({"编号": task["编号"], "folder": task["子文件夹名称"], "问题": problems})
+            continue
+        if str(row["编号"]) in existing and not args.overwrite:
+            skipped.append({"编号": task["编号"], "folder": task["子文件夹名称"], "原因": "表里已有"})
+            continue
+        rows.append(row)
+    if args.execute and rows:
+        write_rows(parent, rows)
+    C.print_json({"parent": str(parent), "execute": args.execute,
+                  "appended": [r["编号"] for r in rows], "skipped": skipped})
+
+
+def validate_row(parent: Path, row: dict) -> list[str]:
+    problems: list[str] = []
+    for column in ("编号", "User Prompt", "任务类型", "任务难度", "语言/框架",
+                   "Harness 版本", "初始环境快照", "A-SessionID", "B-SessionID",
+                   "GSB 结论", "GSB 理由"):
+        if not str(row.get(column, "")).strip():
+            problems.append(f"缺 {column}")
+    if row.get("GSB 结论") not in R.VERDICTS:
+        problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
+    problems.extend(R.check_one(str(row.get("GSB 理由", "")), str(row.get("GSB 结论", ""))))
+    base_sha = SHA_RE.search(str(row.get("初始环境快照", "")))
+    if not base_sha:
+        problems.append("初始环境快照不是 40 位 commit permalink")
+    for side in C.SIDES:
+        sha = SHA_RE.search(str(row.get(f"{side}-产物快照", "")))
+        if not sha:
+            problems.append(f"{side}-产物快照不是 40 位 commit permalink")
+        trace = Path(str(row.get(f"{side}-轨迹文件", "")))
+        if not trace.exists():
+            problems.append(f"{side}-轨迹文件不存在: {trace}")
+        recording = Path(str(row.get(f"{side}-运行录屏", "")))
+        if not recording.exists():
+            problems.append(f"{side}-运行录屏不存在: {recording}")
+    if row.get("A-SessionID") and row.get("A-SessionID") == row.get("B-SessionID"):
+        problems.append("A、B 的 SessionID 相同")
+    return problems
+
+
+def cmd_validate(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    rows = load_rows(parent)
+    if not rows:
+        C.print_json({"parent": str(parent), "ok": False, "error": f"没有 {C.RESULT_NAME}"})
+        return
+    report = [{"编号": r.get("编号"), "问题": validate_row(parent, r)} for r in rows]
+    texts = [{"folder": str(r.get("子文件夹名称")), "理由": str(r.get("GSB 理由", ""))} for r in rows]
+    batch = R.cross_record_problems(texts) if len(texts) >= 2 else []
+    C.print_json({"parent": str(parent), "rows": len(rows),
+                  "bad": [r for r in report if r["问题"]], "batch_problems": batch,
+                  "ok": not any(r["问题"] for r in report) and not batch})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CC GSB 结果表")
+    sub = parser.add_subparsers(dest="command", required=True)
+    profile = sub.add_parser("profile")
+    profile.add_argument("--parent", required=True)
+    profile.add_argument("--language", default="")
+    profile.add_argument("--env-level", default="")
+    profile.add_argument("--harness-version", default="")
+    profile.add_argument("--harness", default="")
+    profile.add_argument("--os-name", default="")
+    profile.add_argument("--difficulty", default="")
+    profile.add_argument("--execute", action="store_true")
+    p = sub.add_parser("append")
+    p.add_argument("--parent", required=True)
+    p.add_argument("--range", default="")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--confirm", default="")
+    p.add_argument("--overwrite", action="store_true")
+
+    p = sub.add_parser("validate")
+    p.add_argument("--parent", required=True)
+    p.add_argument("--range", default="")
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    if args.command == "append" and args.execute:
+        if args.confirm != "APPEND":
+            C.die("append --execute 需要 --confirm APPEND")
+    try:
+        {"profile": cmd_profile, "append": cmd_append, "validate": cmd_validate}[args.command](args)
+    except C.GsbError as exc:
+        C.die(str(exc))
+
+
+if __name__ == "__main__":
+    main()

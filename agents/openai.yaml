@@ -1,0 +1,3 @@
+interface:
+  display_name: "CC GSB 数据生产"
+  short_description: "同题跑 A/B 两次、推分支、录屏、写 GSB 理由并落本地 Excel"

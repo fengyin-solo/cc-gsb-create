@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""cc-gsb-create 的共享工具：路径、工作簿、git、容器、结果表读写。
+
+所有脚本都从这里取口径，避免同一个规则在多个文件里各写一份。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+
+WORKBOOK_NAME = "solo-create-prompts.xlsx"
+WORKBOOK_SHEET = "prompts"
+REPO_MANIFEST = "gsb-task-repos.json"
+RESULT_NAME = "solo-gsb-result.xlsx"
+RESULT_SHEET = "gsb"
+
+DEFAULT_IMAGE = "adminfather/benzhi-claude-code:20260909-isolated-git"
+DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
+
+SIDES = ("A", "B")
+SIDE_PORT_BASE = {"A": 5100, "B": 5500}
+
+# 出题侧会生成、但本期不接受的任务类型
+SKIP_TASK_TYPES = {"代码理解"}
+
+# 提交时要排除的构建产物路径片段（.gitignore 之外的兜底）
+ARTIFACT_PATH_BLACKLIST = ("dist/", "build/", "out/", ".vite/", "coverage/", ".next/", "target/")
+
+# 工作簿任务类型 → 结果表任务类型的映射，等平台枚举确定后只改这里
+TASK_TYPE_MAP = {
+    "代码生成": "代码生成",
+    "缺陷修复": "缺陷修复",
+    "功能迭代": "功能迭代",
+    "代码重构": "代码重构",
+    "工程化": "工程化",
+}
+
+KEEPALIVE = (
+    "trap 'pkill -TERM -x claude 2>/dev/null; sleep 3; exit 0' TERM INT; sleep infinity & wait"
+)
+
+CLAUDE_FLAGS = [
+    "--safe-mode",
+    "--disable-slash-commands",
+    "--setting-sources",
+    "",
+    "--settings",
+    '{"autoMemoryEnabled":false}',
+    "--strict-mcp-config",
+    "--mcp-config",
+    '{"mcpServers":{}}',
+    "--tools",
+    "Bash,Read,Write,Edit,Glob,Grep",
+    "--dangerously-skip-permissions",
+]
+PRINT_FLAGS = ["-p", "--output-format", "stream-json", "--verbose"]
+
+MAX_ATTEMPTS_PER_SIDE = 5
+MAX_NOCHANGE_ATTEMPTS = 3
+
+
+class GsbError(RuntimeError):
+    """流程级的硬错误：带着它停下并报给用户，不要继续猜。"""
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def print_json(payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def read_json(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def write_json(path: Path, payload) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def run_command(cmd: list[str], *, check: bool = False, cwd: Path | None = None,
+                input_text: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and result.returncode != 0:
+        raise GsbError(
+            f"命令失败({' '.join(cmd)}): {(result.stderr or result.stdout).strip()[:400]}"
+        )
+    return result
+
+
+def parse_range(text: str) -> list[int]:
+    numbers: list[int] = []
+    for chunk in str(text).replace("~", "-").replace("，", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            start, end = chunk.split("-", 1)
+            numbers.extend(range(int(start), int(end) + 1))
+        else:
+            numbers.append(int(chunk))
+    return sorted(dict.fromkeys(numbers))
+
+
+# ---------------------------------------------------------------- 工作簿
+
+def load_workbook_rows(parent: Path) -> list[dict]:
+    import openpyxl
+
+    path = Path(parent) / WORKBOOK_NAME
+    if not path.exists():
+        raise GsbError(f"找不到提示词工作簿: {path}")
+    wb = openpyxl.load_workbook(path, read_only=True)
+    ws = wb[WORKBOOK_SHEET] if WORKBOOK_SHEET in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        raise GsbError(f"{path} 是空的")
+    header = [str(c).strip() if c is not None else "" for c in rows[0]]
+    out = []
+    for raw in rows[1:]:
+        record = {header[i]: raw[i] for i in range(min(len(header), len(raw)))}
+        if not record.get("子文件夹名称"):
+            continue
+        record["编号"] = int(record.get("编号") or 0)
+        record["任务类型"] = str(record.get("任务类型") or "").strip()
+        record["提示词"] = str(record.get("提示词") or "")
+        record["子文件夹名称"] = str(record["子文件夹名称"]).strip()
+        out.append(record)
+    return out
+
+
+def select_tasks(parent: Path, numbers: list[int] | None) -> list[dict]:
+    rows = load_workbook_rows(parent)
+    main = [r for r in rows if str(r.get("提示词类型") or "").strip() in ("", "主提示词")]
+    if not numbers:
+        return main
+    by_number = {r["编号"]: r for r in main}
+    chosen = []
+    for number in numbers:
+        if number not in by_number:
+            raise GsbError(f"编号 {number} 不在 {WORKBOOK_NAME} 里")
+        chosen.append(by_number[number])
+    return chosen
+
+
+def is_skipped(task: dict) -> bool:
+    return task.get("任务类型", "") in SKIP_TASK_TYPES
+
+
+# ---------------------------------------------------------------- 目录
+
+def load_manifest(parent: Path) -> dict:
+    data = read_json(Path(parent) / REPO_MANIFEST)
+    if not data:
+        raise GsbError(f"找不到或读不了 {REPO_MANIFEST}: {Path(parent) / REPO_MANIFEST}")
+    return data
+
+
+def task_paths(parent: Path, folder: str) -> dict:
+    base = Path(parent) / folder
+    return {
+        "task": base,
+        "originA": base / "originA",
+        "originB": base / "originB",
+        "workspaceA": base / "workspaceA",
+        "workspaceB": base / "workspaceB",
+        "runs": base / "runs",
+        "traces": base / "traces",
+        "records": base / "records",
+        "verify": base / "verify",
+    }
+
+
+def task_repo(manifest: dict, folder: str) -> dict:
+    """取这个任务目录对应的仓库记录。"""
+    return next((t for t in manifest.get("tasks", []) if t.get("folder") == folder), {})
+
+
+def repo_full_name(manifest: dict, folder: str) -> str:
+    """仓库的 owner/name，用于拼 commit permalink。"""
+    entry = task_repo(manifest, folder)
+    repo = str(entry.get("repo") or "").strip("/")
+    if repo:
+        return repo
+    owner = str(manifest.get("owner") or "").strip("/")
+    return f"{owner}/{folder}" if owner else folder
+
+
+def commit_permalink(manifest: dict, folder: str, sha: str) -> str:
+    return f"https://github.com/{repo_full_name(manifest, folder)}/commit/{sha}" if sha else ""
+
+
+def side_dir(parent: Path, folder: str, side: str, kind: str) -> Path:
+    return Path(parent) / folder / kind / side
+
+
+def container_name(folder: str, side: str) -> str:
+    return f"{folder}-{side}"
+
+
+# ---------------------------------------------------------------- git
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    result = run_command(["git", "-C", str(repo), *args])
+    if check and result.returncode != 0:
+        raise GsbError(f"git {' '.join(args)} 在 {repo} 失败: {(result.stderr or result.stdout).strip()[:300]}")
+    return result.stdout.strip()
+
+
+def git_head(repo: Path) -> str:
+    return git(repo, "rev-parse", "HEAD")
+
+
+def git_remote(repo: Path) -> str:
+    return git(repo, "remote", "get-url", "origin", check=False)
+
+
+def git_status(repo: Path) -> str:
+    return git(repo, "status", "--porcelain")
+
+
+def git_parent(sha: str, repo: Path) -> str:
+    return git(repo, "rev-parse", f"{sha}^", check=False)
+
+
+# ---------------------------------------------------------------- 工作区
+
+def seed_workspace(origin: Path, workspace: Path, base_commit: str, repo_url: str) -> dict:
+    """把 origin 铺到 workspace 并校验基线。"""
+    if not origin.exists():
+        raise GsbError(f"缺少 {origin}")
+    workspace.mkdir(parents=True, exist_ok=True)
+    result = run_command(["rsync", "-a", "--delete", "--exclude", ".DS_Store", f"{origin}/", f"{workspace}/"])
+    if result.returncode != 0:
+        raise GsbError(f"铺工作区失败: {(result.stderr or result.stdout).strip()[:300]}")
+    head = git_head(workspace)
+    if base_commit and head != base_commit:
+        raise GsbError(f"{workspace} 的 HEAD {head} 不等于基准提交 {base_commit}")
+    dirty = git_status(workspace)
+    if dirty:
+        raise GsbError(f"{workspace} 铺完不干净: {dirty.splitlines()[0]}")
+    remote = git_remote(workspace)
+    if repo_url and remote and normalize_remote(remote) != normalize_remote(repo_url):
+        raise GsbError(f"{workspace} 的远端 {remote} 与任务仓库 {repo_url} 不一致")
+    return {"workspace": str(workspace), "head": head, "remote": remote}
+
+
+def normalize_remote(url: str) -> str:
+    """比较远端地址前先归一：去尾部斜杠与 .git 后缀。
+
+    不能用 rstrip('.git')：它按字符集剥离，会把以 g/i/t/. 结尾的仓库名截掉。
+    """
+    text = str(url or "").strip().rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text.rstrip("/").lower()
+
+
+def reset_workspace(origin: Path, workspace: Path, base_commit: str) -> dict:
+    return seed_workspace(origin, workspace, base_commit, "")
+
+
+# ---------------------------------------------------------------- 容器
+
+def docker_binary() -> str:
+    return os.environ.get("GSB_DOCKER_BIN", "docker")
+
+
+def docker_ready() -> tuple[bool, str]:
+    result = run_command([docker_binary(), "info", "--format", "{{.ServerVersion}}"])
+    version = result.stdout.strip()
+    if result.returncode == 0 and version:
+        return True, version
+    text = (result.stderr or result.stdout).strip().splitlines()
+    return False, text[-1] if text else "docker 不可用（Desktop 可能处于 paused 状态）"
+
+
+def container_exists(name: str) -> bool:
+    result = run_command([docker_binary(), "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.Names}}"])
+    return name in result.stdout.split()
+
+
+def container_running(name: str) -> bool:
+    result = run_command([docker_binary(), "ps", "--filter", f"name=^/{name}$", "--format", "{{.Names}}"])
+    return name in result.stdout.split()
+
+
+def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> dict:
+    if container_running(name):
+        return {"action": "already_running"}
+    if container_exists(name):
+        started = run_command([docker_binary(), "start", name])
+        if started.returncode != 0:
+            raise GsbError(f"启动已有容器 {name} 失败: {(started.stderr or started.stdout).strip()[:200]}")
+        return {"action": "started"}
+    command = [
+        docker_binary(), "run", "-d",
+        "--name", name,
+        "--init",
+        "--restart=no",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--env-file", str(key_file),
+        "--mount", f"type=bind,src={workspace},dst=/workspace",
+        "--entrypoint", "bash",
+        image,
+        "-lc", KEEPALIVE,
+    ]
+    result = run_command(command)
+    if result.returncode != 0:
+        raise GsbError(f"容器 {name} 启动失败: {(result.stderr or result.stdout).strip()[:300]}")
+    return {"action": "created"}
+
+
+def remove_container(name: str) -> None:
+    if container_exists(name):
+        run_command([docker_binary(), "rm", "-f", name])
+
+
+# ---------------------------------------------------------------- 其它
+
+def require_key_file(path_text: str | None) -> Path:
+    path = Path(path_text or DEFAULT_KEY_FILE).expanduser()
+    if not path.exists():
+        raise GsbError(f"缺少网关 key 文件: {path}（内容形如 ANTHROPIC_AUTH_TOKEN=...，权限 600）")
+    if "ANTHROPIC_AUTH_TOKEN" not in path.read_text(encoding="utf-8"):
+        raise GsbError(f"{path} 里没有 ANTHROPIC_AUTH_TOKEN")
+    return path
+
+
+def ffmpeg_path() -> str:
+    env = os.environ.get("GSB_FFMPEG")
+    if env and Path(env).exists():
+        return env
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:  # pragma: no cover - 环境相关
+        raise GsbError(f"找不到 ffmpeg，也没装 imageio-ffmpeg: {exc}")
+
+
+def die(message: str, code: int = 2) -> None:
+    print(f"错误: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def prompt_for_side(task: dict) -> str:
+    text = str(task.get("提示词") or "")
+    if not text.strip():
+        raise GsbError(f"{task.get('子文件夹名称')} 的提示词是空的")
+    return text
