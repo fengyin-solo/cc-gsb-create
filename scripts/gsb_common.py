@@ -90,19 +90,24 @@ def read_json(path: Path, default=None):
 def write_json(path: Path, payload) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
 
 def run_command(cmd: list[str], *, check: bool = False, cwd: Path | None = None,
                 input_text: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
-    result = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        input=input_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # 挂住的命令要变成一个能判别的失败，不能让整批停在原地等
+        result = subprocess.CompletedProcess(
+            cmd, 124, "", f"命令超时（{timeout} 秒）: {' '.join(map(str, cmd))[:200]}")
     if check and result.returncode != 0:
         raise GsbError(
             f"命令失败({' '.join(cmd)}): {(result.stderr or result.stdout).strip()[:400]}"
@@ -289,7 +294,8 @@ def docker_binary() -> str:
 
 
 def docker_ready() -> tuple[bool, str]:
-    result = run_command([docker_binary(), "info", "--format", "{{.ServerVersion}}"])
+    # docker info 在 Desktop paused 时会一直挂着，必须给上限
+    result = run_command([docker_binary(), "info", "--format", "{{.ServerVersion}}"], timeout=20)
     version = result.stdout.strip()
     if result.returncode == 0 and version:
         return True, version
@@ -298,12 +304,14 @@ def docker_ready() -> tuple[bool, str]:
 
 
 def container_exists(name: str) -> bool:
-    result = run_command([docker_binary(), "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.Names}}"])
+    result = run_command([docker_binary(), "ps", "-a", "--filter", f"name=^/{name}$",
+                          "--format", "{{.Names}}"], timeout=30)
     return name in result.stdout.split()
 
 
 def container_running(name: str) -> bool:
-    result = run_command([docker_binary(), "ps", "--filter", f"name=^/{name}$", "--format", "{{.Names}}"])
+    result = run_command([docker_binary(), "ps", "--filter", f"name=^/{name}$",
+                          "--format", "{{.Names}}"], timeout=30)
     return name in result.stdout.split()
 
 
@@ -311,7 +319,7 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
     if container_running(name):
         return {"action": "already_running"}
     if container_exists(name):
-        started = run_command([docker_binary(), "start", name])
+        started = run_command([docker_binary(), "start", name], timeout=120)
         if started.returncode != 0:
             raise GsbError(f"启动已有容器 {name} 失败: {(started.stderr or started.stdout).strip()[:200]}")
         return {"action": "started"}
@@ -328,7 +336,8 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
         image,
         "-lc", KEEPALIVE,
     ]
-    result = run_command(command)
+    # 首次要拉镜像，给足时间但要有上限
+    result = run_command(command, timeout=900)
     if result.returncode != 0:
         raise GsbError(f"容器 {name} 启动失败: {(result.stderr or result.stdout).strip()[:300]}")
     return {"action": "created"}
@@ -336,12 +345,12 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
 
 def remove_container(name: str) -> None:
     if container_exists(name):
-        run_command([docker_binary(), "rm", "-f", name])
+        run_command([docker_binary(), "rm", "-f", name], timeout=120)
 
 
 def side_claude_pids(container: str) -> list[int]:
     """容器里还在跑的 claude 进程号。"""
-    result = run_command([docker_binary(), "exec", container, "pgrep", "-x", "claude"])
+    result = run_command([docker_binary(), "exec", container, "pgrep", "-x", "claude"], timeout=30)
     return [int(x) for x in result.stdout.split() if x.strip().isdigit()]
 
 
@@ -357,13 +366,13 @@ def kill_side_claude(container: str, *, timeout: float = 10.0) -> dict:
     pids = side_claude_pids(container)
     if not pids:
         return {"container": container, "killed": []}
-    run_command([docker_binary(), "exec", container, "pkill", "-TERM", "-x", "claude"])
+    run_command([docker_binary(), "exec", container, "pkill", "-TERM", "-x", "claude"], timeout=30)
     deadline = time.time() + timeout
     while time.time() < deadline and side_claude_pids(container):
         time.sleep(0.5)
     leftover = side_claude_pids(container)
     if leftover:
-        run_command([docker_binary(), "exec", container, "pkill", "-KILL", "-x", "claude"])
+        run_command([docker_binary(), "exec", container, "pkill", "-KILL", "-x", "claude"], timeout=30)
         time.sleep(1)
     return {"container": container, "killed": pids, "forced": leftover}
 

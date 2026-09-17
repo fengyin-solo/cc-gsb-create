@@ -99,7 +99,8 @@ def load_rows(parent: Path) -> list[dict]:
     return [dict(zip(header, r)) for r in rows[1:] if any(r)]
 
 
-def write_rows(parent: Path, rows: list[dict]) -> None:
+def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
+    """replace=True 时按编号就地改写已有行，不追加重复行。"""
     import openpyxl
 
     path = Path(parent) / C.RESULT_NAME
@@ -111,8 +112,20 @@ def write_rows(parent: Path, rows: list[dict]) -> None:
         ws = wb.active
         ws.title = C.RESULT_SHEET
         ws.append(COLUMNS)
+    index: dict[str, int] = {}
+    if replace:
+        for row_no, values in enumerate(ws.iter_rows(values_only=True), start=1):
+            if row_no == 1 or not values or values[0] is None:
+                continue
+            index[str(values[0]).strip()] = row_no
     for row in rows:
-        ws.append([row.get(col, "") for col in COLUMNS])
+        values = [row.get(col, "") for col in COLUMNS]
+        row_no = index.get(str(row.get("编号", "")).strip())
+        if row_no:
+            for col_no, value in enumerate(values, start=1):
+                ws.cell(row=row_no, column=col_no, value=value)
+        else:
+            ws.append(values)
     wb.save(path)
 
 
@@ -149,7 +162,7 @@ def cmd_append(args) -> None:
             continue
         rows.append(row)
     if args.execute and rows:
-        write_rows(parent, rows)
+        write_rows(parent, rows, replace=args.overwrite)
     C.print_json({"parent": str(parent), "execute": args.execute,
                   "appended": [r["编号"] for r in rows], "skipped": skipped})
 
@@ -164,6 +177,7 @@ def validate_row(parent: Path, row: dict) -> list[str]:
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
     problems.extend(R.check_one(str(row.get("GSB 理由", "")), str(row.get("GSB 结论", ""))))
+    problems.extend(f"备注: {p}" for p in R.check_note(str(row.get("备注", ""))))
     base_sha = SHA_RE.search(str(row.get("初始环境快照", "")))
     if not base_sha:
         problems.append("初始环境快照不是 40 位 commit permalink")

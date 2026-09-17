@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,6 +37,9 @@ PAGE_SEGMENT_MIN = 8
 PAGE_SEGMENT_MAX = 70
 TOTAL_MAX = 90
 TARGET_W, TARGET_H = 1280, 720
+DEFAULT_SETUP_TIMEOUT = 600       # 装依赖 / 起服务最多给 10 分钟
+DEFAULT_RECORD_TIMEOUT = 900      # 单侧录屏总墙钟上限，超了记失败继续下一个
+STARTUP_WAIT_SECONDS = 90         # 启动复核最多等这么久，还不起就判启动失败
 
 
 # ---------------------------------------------------------------- 工具
@@ -177,6 +181,16 @@ def port_in_use(port: int) -> bool:
             return True
 
 
+def wait_for_port(port: int, timeout: int = STARTUP_WAIT_SECONDS, interval: float = 2.0) -> bool:
+    """等端口起来。起不来就返回 False，调用方负责把失败录下来，不做任何修复。"""
+    deadline = time.time() + max(0, timeout)
+    while time.time() < deadline:
+        if port_in_use(port):
+            return True
+        time.sleep(interval)
+    return port_in_use(port)
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -231,7 +245,8 @@ def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECOND
     """
     screen = wake_display(seconds + 30)
     terminal_app = os.environ.get("GSB_TERMINAL_APP", "Terminal")
-    token = f"GSB-REC-{os.getpid()}-{int(time.time())}"
+    # 带上随机后缀：并发录制时两个窗口的标题不能撞
+    token = f"GSB-REC-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     osascript(f'tell application "{terminal_app}" to activate')
     as_id = parse_window_id(osascript(f'tell application "{terminal_app}" to do script ""'))
     if not as_id:
@@ -388,7 +403,9 @@ def load_plan(parent: Path, folder: str) -> dict:
     return C.read_json(path, {}) or {}
 
 
-def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
+def record_side(parent: Path, task: dict, side: str, *, execute: bool,
+                setup_timeout: int = DEFAULT_SETUP_TIMEOUT,
+                total_timeout: int = DEFAULT_RECORD_TIMEOUT) -> dict:
     folder = task["子文件夹名称"]
     records = C.side_dir(parent, folder, side, "records")
     records.mkdir(parents=True, exist_ok=True)
@@ -405,15 +422,35 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
     if not serve_cmd:
         raise C.GsbError(f"{folder} 的录制方案里没有 serve_cmd")
 
+    started = time.time()
+    try:
+        return _record_side_body(parent, task, side, plan, entry, records, target,
+                                 serve_cmd, url, port, setup_timeout, total_timeout)
+    except Exception as exc:  # noqa: BLE001 - 失败要落盘，别把整批带停
+        entry.setdefault("failed_reason", str(exc)[:400])
+        entry["seconds"] = round(time.time() - started, 1)
+        C.write_json(records / "recording.json", entry)
+        raise
+
+
+def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: dict,
+                      records: Path, target: Path, serve_cmd: str, url: str, port: int,
+                      setup_timeout: int, total_timeout: int) -> dict:
+    started = time.time()
+    folder = task["子文件夹名称"]
     workspace = C.task_paths(parent, folder)[f"workspace{side}"]
     setup_cmd = str(plan.get("setup_cmd", "")).strip()
+    setup_failed = ""
     if setup_cmd:
-        prepared = C.run_command(["bash", "-lc", setup_cmd], cwd=workspace, timeout=1800)
+        prepared = C.run_command(["bash", "-lc", setup_cmd], cwd=workspace, timeout=setup_timeout)
         entry["setup"] = {"cmd": setup_cmd, "rc": prepared.returncode,
                           "tail": (prepared.stdout or prepared.stderr)[-400:]}
         if prepared.returncode != 0:
-            C.write_json(records / "recording.json", entry)
-            raise C.GsbError(f"{folder} 的 setup_cmd 失败: {entry['setup']['tail'][-200:]}")
+            # 装依赖失败也照样把启动失败录下来，但不修代码、不重来
+            setup_failed = f"setup_cmd 退出码 {prepared.returncode}: {entry['setup']['tail'][-200:]}"
+            entry["startup_failed"] = setup_failed
+            print(f"[{folder}-{side}] setup_cmd 失败，直接录启动失败片段：{setup_failed[:160]}",
+                  flush=True)
     command = f"cd {shlex.quote(str(workspace))} && {serve_cmd}"
     work = records / "segments"
     work.mkdir(exist_ok=True)
@@ -423,11 +460,20 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
         (work / stale).unlink(missing_ok=True)
     start_seg = work / "start.mov"
     terminal = record_terminal(command, start_seg)
-    try:
-        page_seg = record_page(url, work, plan.get("steps", []))
-    except Exception as exc:  # noqa: BLE001 - 页面打不开也要留下证据
-        entry["page_error"] = str(exc)[:300]
-        page_seg = None
+    # 启动复核：端口没起来就到此为止，不修代码也不重来，录到的就是失败现场
+    listening = wait_for_port(port)
+    entry["startup"] = {"port": port, "listening": listening, "wait_seconds": STARTUP_WAIT_SECONDS}
+    if not listening and not setup_failed:
+        entry["startup_failed"] = f"启动命令跑完，{port} 端口没有监听，服务没起来"
+    page_seg = None
+    if not listening:
+        entry.setdefault("startup_failed", "服务没起来，跳过页面段")
+    else:
+        try:
+            page_seg = record_page(url, work, plan.get("steps", []))
+        except Exception as exc:  # noqa: BLE001 - 页面打不开也要留下证据
+            entry["page_error"] = str(exc)[:300]
+            page_seg = None
 
     parts = [normalize(start_seg, work / "start-720p.mp4")]
     if page_seg:
@@ -444,6 +490,13 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
     finally:
         entry["window_closed"] = close_terminal_window(
             terminal.get("as_window_id"), token=terminal.get("title_token", ""))
+    entry["seconds"] = round(time.time() - started, 1)
+    if entry.get("startup_failed"):
+        entry["failed_reason"] = entry["startup_failed"]
+        print(f"[{folder}-{side}] 启动失败已录下，不再重试也不改代码："
+              f"{str(entry['startup_failed'])[:160]}", flush=True)
+    if entry["seconds"] > total_timeout:
+        entry["failed_reason"] = f"单侧录屏用了 {entry['seconds']} 秒，超过上限 {total_timeout} 秒"
     C.write_json(records / "recording.json", entry)
     return entry
 
@@ -468,17 +521,62 @@ def cmd_run(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
     sides = C.SIDES if args.side == "both" else (args.side,)
-    results = []
+    units = []
     for task in tasks:
         if C.is_skipped(task):
             continue
         for side in sides:
-            try:
-                results.append(record_side(parent, task, side, execute=args.execute))
-            except C.GsbError as exc:
-                results.append({"编号": task["编号"], "side": side, "error": str(exc)})
-            print(f"录屏 {len(results)}: {results[-1]}", flush=True)
-    C.print_json({"parent": str(parent), "execute": args.execute, "results": results})
+            if not _wanted(parent, task, side, args):
+                continue
+            units.append((task, side))
+
+    def run_one(task: dict, side: str) -> dict:
+        try:
+            return record_side(parent, task, side, execute=args.execute,
+                               setup_timeout=args.setup_timeout,
+                               total_timeout=args.total_timeout)
+        except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累下一侧
+            return {"编号": task["编号"], "folder": task["子文件夹名称"], "side": side,
+                    "error": str(exc)[:300], "ok": False}
+
+    results: list[dict] = []
+    if args.execute and args.parallel > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+            for entry in pool.map(lambda unit: run_one(*unit), units):
+                results.append(entry)
+                print(f"录屏 {len(results)}: {entry}", flush=True)
+    else:
+        for task, side in units:
+            entry = run_one(task, side)
+            results.append(entry)
+            print(f"录屏 {len(results)}: {entry}", flush=True)
+    C.print_json({"parent": str(parent), "execute": args.execute,
+                  "parallel": args.parallel if args.execute else 1,
+                  "planned": len(units), "results": results,
+                  "bad": [r for r in results if r.get("ok") is False or r.get("error")]})
+
+
+def _wanted(parent: Path, task: dict, side: str, args) -> bool:
+    """--only-missing 只补缺的；--retry-failed 只补缺的与上次失败的。
+
+    启动失败（startup_failed）算产物事实，默认不自动补录：修好再录就换了产物。
+    确实要重录得显式加 --retry-startup-failed。
+    """
+    if not (getattr(args, "only_missing", False) or getattr(args, "retry_failed", False)):
+        return True
+    folder = task["子文件夹名称"]
+    records = C.side_dir(parent, folder, side, "records")
+    target = records / "recording.mp4"
+    if not target.exists():
+        return True
+    if getattr(args, "retry_failed", False):
+        info = C.read_json(records / "recording.json", {}) or {}
+        if info.get("startup_failed") and not getattr(args, "retry_startup_failed", False):
+            return False
+        return bool(info.get("failed_reason"))
+    return False
 
 
 def cmd_check(args) -> None:
@@ -490,15 +588,24 @@ def cmd_check(args) -> None:
             continue
         folder = task["子文件夹名称"]
         for side in C.SIDES:
-            path = C.side_dir(parent, folder, side, "records") / "recording.mp4"
+            records = C.side_dir(parent, folder, side, "records")
+            path = records / "recording.mp4"
+            log = C.read_json(records / "recording.json", {}) or {}
             if not path.exists():
-                rows.append({"folder": folder, "side": side, "missing": True})
+                rows.append({"folder": folder, "side": side, "missing": True,
+                             "failed_reason": log.get("failed_reason", "")})
                 continue
             info = probe_mp4(path)
             rows.append({
                 "folder": folder, "side": side, "duration": info["duration"],
                 "size": f"{info['width']}x{info['height']}",
-                "ok": info["duration"] <= TOTAL_MAX and (info["width"], info["height"]) == (TARGET_W, TARGET_H),
+                "failed_reason": log.get("failed_reason", ""),
+                "startup_failed": log.get("startup_failed", ""),
+                "note": ("产物起不来，按事实写进理由，不要修好再补录"
+                         if log.get("startup_failed") else ""),
+                "ok": (info["duration"] <= TOTAL_MAX
+                       and (info["width"], info["height"]) == (TARGET_W, TARGET_H)
+                       and not log.get("failed_reason")),
             })
     C.print_json({"parent": str(parent), "results": rows,
                   "bad": [r for r in rows if r.get("missing") or not r.get("ok")]})
@@ -513,6 +620,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--range", default="")
         if name == "run":
             p.add_argument("--side", choices=["A", "B", "both"], default="both")
+            p.add_argument("--parallel", type=int, default=1,
+                           help="并发录制数，默认 1（串行，最稳）")
+            p.add_argument("--only-missing", action="store_true", help="只补缺录屏的侧")
+            p.add_argument("--retry-failed", action="store_true", help="只补缺的与上次失败的")
+            p.add_argument("--retry-startup-failed", action="store_true",
+                           help="连产物起不来的也重录（默认不重录，按事实写进理由）")
+            p.add_argument("--setup-timeout", type=int, default=DEFAULT_SETUP_TIMEOUT,
+                           help="setup_cmd 的秒级上限")
+            p.add_argument("--total-timeout", type=int, default=DEFAULT_RECORD_TIMEOUT,
+                           help="单侧录屏的总墙钟上限")
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")
     return parser

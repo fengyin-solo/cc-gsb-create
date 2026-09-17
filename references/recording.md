@@ -3,12 +3,56 @@
 两次跑各录一段，落 `records/A/recording.mp4` 与 `records/B/recording.mp4`。
 录的是产物实际运行，跑不起来也要录，把报错过程录出来，不要剪掉失败片段。
 
+## 起不来就停在这里
+
+启动复核不过关（`setup_cmd` 失败，或者启动命令跑完端口没起来）时：
+
+1. 录到的就到这里，保留启动失败那一段，不再补录、不再重试；
+2. **不修代码、不改配置、不换启动命令**去把它跑起来——录屏阶段只读，改了就换了产物；
+3. `recording.json` 里落 `startup_failed` 与 `failed_reason`，`startup.listening=false`，
+   页面段直接跳过（没有服务可演示）；
+4. 这一侧的启动失败照实写进 GSB 理由，口径是产物起不来，不许写录制或验收时起不来
+   （见 [gsb-reason.md](gsb-reason.md) 的「产物起不来怎么写」）。
+
+`--retry-failed` 只用于环境类抖动（比如上次窗口录制挂了），**默认跳过 `startup_failed` 的侧**：
+产物起不来就按事实写进理由，不是等它被修好再录一遍；确实要重录得显式加
+`--retry-startup-failed`。
+
 ## 硬约束
 
 - 分辨率 1280×720，编码 H.264 + yuv420p，时长 90 秒以内。
 - 画面里只允许出现终端窗口与产品页面，不许把桌面、聊天软件、通知录进去。
 - 内容包含启动与一次简单功能运行，演示步骤 1~2 步。
 - 两次录制都用同一套步骤，便于对比。
+
+## 失败隔离与时间上限
+
+录屏是整条链路里最容易卡住的一段（装依赖、起服务、窗口录制、无头浏览器都可能挂住），
+所以每一侧都单独设上限，失败了只记这一侧，不拖住后面的条目：
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `--setup-timeout` | 600 秒 | `setup_cmd`（装依赖、初始化数据库）的硬上限 |
+| `--total-timeout` | 900 秒 | 单侧录屏的总墙钟上限，超了在 `recording.json` 里记 `failed_reason` |
+
+窗口录制自己还有一层保护：`screencapture` 在 `TERMINAL_SECONDS + 45` 秒内不返回就直接 kill
+并报错。任何一步失败都会写进 `records/<侧>/recording.json` 的 `failed_reason`，
+接着录下一侧。
+
+```bash
+# 只补缺的（跳过已经有 recording.mp4 的侧）
+python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both \
+  --only-missing --execute --confirm RECORD
+
+# 补缺的 + 上次失败的
+python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both \
+  --retry-failed --execute --confirm RECORD
+
+# 检查哪些侧还缺 / 尺寸时长不合格 / 上次失败原因
+python3 scripts/gsb_recorder.py check --parent "$PARENT"
+```
+
+`--parallel` 默认 1（串行）。窗口录制会占用用户桌面，只有确认环境干净时才考虑调大。
 
 ## 三段式做法
 

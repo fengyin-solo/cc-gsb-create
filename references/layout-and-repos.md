@@ -14,6 +14,19 @@ solo-gsb-result.xlsx        结果表（第一次 append 时按字段契约自�
 `originA` / `originB` 是同一个任务仓库的两个克隆，分别停在 `A` / `B` 分支上，两边基准提交相同。
 `workspaceA` / `workspaceB` 是运行目录，由 `gsb_runner.py seed` 从同侧 `origin` 铺出来。
 
+每个任务目录里还会长出这些运行痕迹：
+
+| 路径 | 内容 |
+|---|---|
+| `runs/<侧>/state.json` | 这一侧当前状态：`seeded` / `running` / `collected` / `pushed` / `no_changes` / `deferred` / `failed` |
+| `runs/<侧>/attempts.jsonl` | 每轮一行的历史：轮次、run 还是 push、verdict、耗时、错误指纹、归档目录 |
+| `runs/<侧>/attempts/try-N/` | 被作废那一轮的流式输出与退出码 |
+| `records/<侧>/recording.json` | 录屏参数、时长尺寸、失败原因（`failed_reason`） |
+| `verify/round-1.facts.json` | 机械事实卡，事实卡就绪后自动生成 |
+
+父目录的 `runs/` 下另有三个全局文件：`heartbeat.json`（每 30 秒刷新在跑进度）、
+`reason-todo.json`（事实卡已就绪、还缺理由的题）、`gsb-runner.log`（detach 出来的日志）。
+
 ## 提示词工作簿
 
 固定 8 列，别改列名：`子文件夹名称` `任务类型` `编号` `提示词` `提示词类型` `状态` `备注` `更新时间`。

@@ -54,9 +54,11 @@ python3 scripts/gsb_runner.py status --parent "$PARENT"
 # 1) 铺工作区：originA → workspaceA、originB → workspaceB，并校验基线
 python3 scripts/gsb_runner.py seed --parent "$PARENT" --range 1-21 --execute
 
-# 2) 跑 A / B：滑动窗口，全局同时跑 claude 的容器数不超过 6
+# 2) 跑 A / B：滚动调度，一轮一提交，全局同时跑 claude 的容器数不超过 6
 python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
+# 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
+python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
 # 3) 收轨迹 + 校验 + 提交推送，谁先跑完先收谁
 python3 scripts/gsb_runner.py collect --parent "$PARENT" --range 1-21 --execute
@@ -78,8 +80,8 @@ python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
 python3 scripts/gsb_result.py validate --parent "$PARENT"
 ```
 
-批量用一条流水线，它把铺工作区、跑题、收轨迹、推送、录屏串起来，谁先跑完先收先录，
-最后只汇报一次：
+批量用一条流水线，它把跑题、收轨迹、推送、录屏、事实卡串起来，谁先跑完谁先走完自己那一条，
+跑完的条目立刻进下游队列录屏取证，不等最后一条：
 
 ```bash
 python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
@@ -88,6 +90,13 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
 （它先归档旧证据，再重新铺工作区）。
+
+被预算砍掉、熔断或被网关拖住而转成 `deferred` 的侧，用 `resume` 单独补，已交付的不动：
+
+```bash
+python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
+  --parallel 6 --detach --execute --confirm RUN
+```
 
 ## 可选：提交到 SOLO-QA（只在用户明确要求时做）
 
@@ -116,8 +125,11 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 文件 | 谁写 | 内容 |
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
-| `verify/round-1.reason.json` | 看完事实卡后写 | `结论`、`理由`、`备注`，理由 200 到 600 汉字 |
+| `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`，理由 200 到 600 汉字，只写模型运行差异 |
 | `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
+
+`pipeline` 每跑完一条会顺手写 `runs/reason-todo.json`：事实卡已就绪、还缺
+`verify/round-1.reason.json` 的题都列在里面，写文案时从它开始，不用自己数。
 
 录屏方案示例：
 
@@ -142,13 +154,33 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
   否则依赖目录与构建产物会被带进产物 commit。
 - **产物快照的父提交必须是初始环境快照**：零改动按无效轮重跑，不用空提交凑数。
 - **并发边界**：同时跑 claude 的容器不超过 6 个；录屏串行；装依赖与构建最多并行 2 个。
-- **录制只读**：只起服务、只操作界面，不改业务代码，不把桌面其他内容录进去。
+- **卡住不许拖住全批**：调度粒度是一轮，不是一侧。单侧预算 75 分钟、整批 6 小时，
+  一轮超时 45 分钟（重试轮 25 分钟）、空闲 8 分钟判卡住（thinking 空转 16 分钟同样算）；
+  到点或熔断的侧转 `deferred`，
+  用 `resume` 补，已经交付的侧不受影响。网关 / TLS / 401 这类基础设施故障暂停批次、
+  每 5 分钟探活、恢复后自动续跑，不吃模型的重试次数；推送失败只重推，不重跑模型。
+- **录制只读，起不来就停**：只起服务、只操作界面，不改业务代码、不改配置、不换启动命令；
+  启动复核不过关（setup 失败或端口没起来）就录到启动失败那一段为止，不补录、不重试、
+  更不许先修好再录。这一侧的启动失败要写进理由，口径是产物起不来，不许写成录制或验收时起不来。
+- **GSB 理由与备注只写两次模型运行的产物与过程差异**：素材只有轨迹与产物 diff。
+  录屏里的时长、分辨率、帧率、演示步骤路径、页面无报错这类验收现场读数一律不许进，
+  轨迹里的工具调用次数、失败次数、事件条数、token、session id 这类机械统计也不许进，
+  过程要写成发生了什么。理由是模型差异说明，不是验收记录，也不是统计报表。
+  口吻也要像人在说话：先说用户看到的变化和坏掉的地方，再点两边的差异，不要罗列属性名、
+  类名、函数名和 px 值，也不要反复用 A 在……；B 只在…… 这种对仗句，闸门见
+  [references/gsb-reason.md](references/gsb-reason.md) 的口吻一节。
+  比喻和行业黑话（把门关上、踩坑、临门一脚、链路、闭环）也不写，直接说哪一步失败、结果是什么。
+  跑题环境同样不许进文案：容器、镜像、宿主机、挂载、网关、env-file 这些是 harness 的词，
+  装依赖失败就写它跑了什么、报了什么错。
+  能用中文就写中文，page_error 写成页面报错，
+  console 写成控制台；文件名、命令、报错原文、代码标识与结论枚举 Same 保留原样。
+  `gsb_reason.py check` 与 `gsb_result.py validate` 都会拦这两类问题。
 - **不许编造**：结论与理由里的每一次工具调用、每一条报错、每一处改动都要能在轨迹切片或产物里找到。
 
 ## 细节放这里
 
 - 目录、仓库、分支、工作簿口径与跳过规则：[references/layout-and-repos.md](references/layout-and-repos.md)
-- 跑题状态机、令牌池、无效轮重跑与重置：[references/run-and-retry.md](references/run-and-retry.md)
+- 跑题调度、预算与熔断、心跳、无效轮重跑与重置：[references/run-and-retry.md](references/run-and-retry.md)
 - 提交推送、产物快照与父提交校验：[references/artifact-and-push.md](references/artifact-and-push.md)
 - 录屏三段式做法与 720p / 90 秒约束：[references/recording.md](references/recording.md)
 - 对比分析与 GSB 理由写法、风格闸门：[references/gsb-reason.md](references/gsb-reason.md)

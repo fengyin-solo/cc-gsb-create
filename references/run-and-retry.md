@@ -40,6 +40,10 @@
 调度用滑动窗口：先起满 6 个令牌，谁先跑完释放令牌就补下一个，直到范围内全部起过。
 同一任务的两侧尽量相邻入队，让两次跑的环境条件最接近。
 
+调度粒度是"一轮"而不是"一侧"：每轮跑完就释放槽位、立刻补下一个，
+失败的侧排到队尾再跑下一轮，不允许原地连打。一条卡住最多占一个槽位的一轮时长，
+其余任务照常推进，不会出现"最后 35 分钟全批只剩一条在跑"的长尾。
+
 ## 有效轮判定
 
 一轮算有效要同时满足：
@@ -96,13 +100,48 @@
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
-| `--timeout` | 3600 秒 | 单侧单轮的硬上限，到点就停 |
-| `--stall-minutes` | 12 分钟 | 这么久没有任何 `assistant` / `tool_use` / `thinking_tokens` / `result` 事件就判卡住 |
-| `--retry-budget` | 25 次 | 单轮累计这么多次 `api_retry` 就判网关这会儿不可用 |
+| `--timeout` | 45 分钟 | 每侧第 1 轮的硬上限，到点就停 |
+| `--retry-timeout` | 25 分钟 | 第 2 轮起的硬上限，重试轮不给满额 |
+| `--stall-minutes` | 8 分钟 | 这么久没有任何 `assistant` / `tool_use` / `thinking_tokens` / `result` 事件就判卡住 |
+| `--retry-budget` | 15 次 | 单轮累计这么多次 `api_retry` 就判网关这会儿不可用 |
+| `--side-budget-minutes` | 75 分钟 | 单侧累计墙钟预算，含重试；用尽转 `deferred` |
+| `--batch-budget-minutes` | 360 分钟 | 整批墙钟预算；到点不再开新轮，只收尾已完成的 |
 
 三种判定都算这一轮失败、走重排（网络类失败不算模型责任），日志里会打成
 `stalled` / `gateway_degraded` / `timeout`，并把耗时、工具调用次数、重试次数、空闲秒数
-一起记进 `attempts[]` 与 `state.json`，方便事后看这一轮到底卡在哪。
+一起记进 `runs/<侧>/attempts.jsonl` 与 `state.json`，方便事后看这一轮到底卡在哪。
+
+还有一种卡住是 `stalled` + `stall_reason=thinking_only`：thinking 事件一直在刷，
+但 2 倍 stall 阈值（默认 16 分钟）内没有一次 `assistant` / `tool_use` / `result` 落地动作。
+2026-09-17 那轮出现过 4.2 万条 thinking 事件磨掉一小时的情况，光看"有没有事件"是看不出来的。
+
+单侧最坏墙钟 = 75 分钟预算封顶，而不是 5 轮 × 60 分钟。
+
+## 失败分三类：别拿模型的命赔基础设施
+
+一轮结束先算指纹（verdict + 退出码 + 错误尾部关键字 + 有没有工具调用），再决定怎么办：
+
+| 类型 | 判据 | 处理 |
+|---|---|---|
+| 基础设施 | TLS / SSL_ERROR / 401 / 403 / 网关不可达 / 镜像拉不到 / 全程没有工具调用且重试刷满 | 不算模型失败次数，这一侧按原轮次重排队；**整批暂停开新轮**，每 5 分钟探活一次，恢复后自动接着跑；最多等 2 小时，超了把排队的侧转 `deferred` |
+| 推送 | `push_failed`（预检、推送、回读失败） | 只重推，不重跑模型：模型那轮已经提交过，工作区里的 commit 直接重推；连续 4 次还失败就转 `deferred` 等 `resume` |
+| 模型 | `timeout` / `stalled` / `no_changes` / 非基础设施的 `environment_failed` | 排到队尾重试；同类指纹连续 2 次就熔断这一侧转 `deferred` |
+
+这样做的理由是 2026-09-17 的真实教训：当天网关 TLS 全断，几个侧各自连烧 5 次
+`environment_failed`，每次约 4 分钟，全是空转；另一侧推送被 SSL 打断，
+旧实现会把 54 分钟的模型轮整轮作废重跑，实际只差一次 `git push`。
+
+## 心跳与实时进度
+
+调度器每 30 秒把在跑状态写进 `runs/heartbeat.json`：
+在跑的侧、第几轮、已跑秒数、空闲秒数、工具调用数、重试数、队列长度、是否暂停、已 defer 的侧、
+整批 deadline。看进度用：
+
+```bash
+python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
+```
+
+一行一个侧，卡住的侧会露出很大的空闲秒数，不用去 tail 日志猜。
 
 ## 重置工作区
 
@@ -128,7 +167,30 @@
 ## 断点续跑
 
 每个阶段把状态写进 `runs/<侧>/state.json`：`seeded`（已铺工作区）、`running`（容器在跑）、
-`collected`（轨迹已收）、`pushed`（已推送）、`no_changes`（零改动，待重跑）、`failed`（超限失败）。
+`collected`（轨迹已收）、`pushed`（已推送）、`no_changes`（零改动，待重跑）、
+`deferred`（预算用尽或熔断，待补）、`failed`（超限失败）。
 
 `run` / `pipeline` 会跳过状态是 `pushed` 的两侧；要重来就显式加 `--rerun`，
 它先把旧证据归档到 `attempts/`，再重新铺工作区。
+
+`state.json` 只存当前真相，历史全在 `runs/<侧>/attempts.jsonl`：每轮一行，
+含轮次、模式（run / push）、verdict、耗时、错误指纹、归档目录。复盘时看它，不要看 state。
+
+补跑被 deferred 或失败的侧：
+
+```bash
+python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
+  --parallel 6 --detach --execute --confirm RUN
+```
+
+`resume` 只挑状态不是 `pushed` 的侧，先打印要补哪些，再走同一套滚动调度；
+已经交付的侧不会再动。批次到点或等网关超时被 defer 的侧，第二天直接跑 `resume` 就行。
+
+## 下游滚动执行
+
+`pipeline` 不只跑题：两侧都推送成功后，这一条会立刻进下游队列（单独线程、串行），
+依次做录屏 → 生成事实卡 → 写进 `runs/reason-todo.json` 待写清单。
+所以批次还在跑的时候，先跑完的条目已经在录屏和取证了，不会等到最后一条才开工。
+
+文案（`verify/round-1.reason.json`）仍然由模型/人来写，`reason-todo.json` 就是待写队列；
+`status --watch` 会把它一起打出来。

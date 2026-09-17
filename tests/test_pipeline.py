@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL / "scripts"))
 
 import gsb_common as C  # noqa: E402
+import gsb_facts as FACTS  # noqa: E402
 import gsb_recorder as REC  # noqa: E402
 import gsb_reason as R  # noqa: E402
 import gsb_result as RES  # noqa: E402
@@ -39,7 +41,7 @@ GOOD_REASON = (
     "A 更好。A 这次把收藏总览接在侧栏底部，改动集中在 Sidebar.tsx 与 design.ts，"
     "跑 npm run build 通过，页面刷新后看板仍然保留勾选结果；不足是空态下只显示一行灰字，"
     "没有引导。B 也实现了看板，但把状态写进了 ArtCanvas.tsx，同一个组件里既画图又管列表，"
-    "切换分类时旧数据没有清掉，录屏里能看到上一组条目残留，虽然主流程还能走完。"
+    "切换分类时旧数据没有清掉，切回来还能看到上一组条目残留，虽然主流程还能走完。"
     "之所以选 A，是同样完成需求的前提下 A 的改动范围更小，也没有把画布逻辑和列表状态搅在一起，"
     "出问题的面更窄，后续修起来也更容易。"
     "另外 A 在收尾时补跑了前端构建，B 全程只读了文件没有跑过任何校验，"
@@ -62,6 +64,150 @@ def test_reason_requires_evidence_and_length() -> None:
     problems = R.check_one("A 更好，B 也不错，两边差不多，我觉得 A 稍微稳一点。", "A 更好")
     assert any("汉字" in p for p in problems)
     assert any("具体文件名" in p for p in problems)
+
+
+def test_reason_blocks_recording_and_acceptance_readouts() -> None:
+    """录屏与验收现场读数绝不许进 GSB 理由。"""
+    bad = GOOD_REASON.replace(
+        "所以两边虽然都能打开页面，A 的完成度更让人放心。",
+        "两边录屏各 39 秒、1280x720，登录、打开项目到启用切片这条路径都走通，没有 page_error。",
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("录屏或验收现场的词" in p for p in problems)
+    assert any("分辨率" in p for p in problems)
+    assert any("时长" in p for p in problems)
+    assert any("英文词" in p for p in problems)
+
+
+def test_reason_blocks_browser_words_but_keeps_code_identifiers() -> None:
+    bad = GOOD_REASON.replace("页面刷新后", "browser refresh 后").replace(
+        "跑 npm run build 通过", "跑 npm run build 通过、console 干净"
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("browser" in p for p in problems)
+    assert any("refresh" in p for p in problems)
+    assert any("console" in p for p in problems)
+    # 文件名、命令与代码标识照旧放行
+    keep = GOOD_REASON.replace("Sidebar.tsx", "src/components/Sidebar.tsx")
+    assert R.check_one(keep, "A 更好") == []
+
+
+def test_note_check_only_blocks_recording_and_english() -> None:
+    assert R.check_note("") == []
+    assert R.check_note("难度判为困难：需求横跨三个面板联动。") == []
+    problems = R.check_note("录屏 90 秒，1280x720，page_error 一个没有。")
+    assert any("录屏或验收现场的词" in p for p in problems)
+    assert any("英文词" in p for p in problems)
+
+
+def test_reason_blocks_trace_mechanical_stats() -> None:
+    """工具调用次数、失败次数这类对着轨迹数出来的量不许进 GSB 理由。"""
+    bad = GOOD_REASON.replace(
+        "所以两边虽然都能打开页面，A 的完成度更让人放心。",
+        "过程上 A 用了 102 次工具调用、2 次失败，B 用了 84 次调用，返工偏多。",
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("机械统计" in p for p in problems)
+    assert any("调用次数" in p for p in problems)
+    assert any("失败次数" in p for p in problems)
+    assert any("轨迹" in p for p in R.check_note("轨迹里 A 卡了三次。"))
+
+
+def test_reason_allows_behavior_and_diff_stats() -> None:
+    """改写具体事件、写产物侧的增删量都放行。"""
+    keep = GOOD_REASON.replace(
+        "B 全程只读了文件没有跑过任何校验",
+        "B 在同一个文件上反复重来、多次因为找不到待替换的字符串而报错，收尾没跑过校验",
+    )
+    assert R.check_one(keep, "A 更好") == []
+
+
+def test_reason_blocks_implementation_inventory_tone() -> None:
+    """理由写成实现清单、A/B 对仗或书面词，都要拦下来。"""
+    inventory = (
+        "A 在 index.css 里把 .toolbar 的 top 从 16px 挪到 64px，并写了避开返回面板的注释，"
+        "视图书签按钮因此处于可点区域；B 只在 index.css 里补了 .bookmark-item 的悬浮样式，"
+        "工具条仍停在 16px，新加的按钮整块落在数据名条下层，弹层打不开。"
+        "改动上 A 新增 ViewBookmarks.tsx、bookmarkStorage.ts、bookmarkSlice.ts 与 cameraBridge.ts，"
+        "B 新增 BookmarkMenu.tsx、bookmarkStorage.ts 与 bookmarkSlice.ts，"
+        "两边都改了 Toolbar.tsx、viewerSlice.ts、store/index.ts 与 types/index.ts，"
+        "存储层也都带重名提示与写入失败重试，随后各自补了说明。"
+        "A 在补测试时撞到过一次 Exit code 2 的类型错误，随后自己修掉；"
+        "B 有一次查看仓库目录的命令报错，并且多次卡在编辑动作找不到待替换字符串。"
+        "权衡：两边功能数量接近，但入口被挡住等于能力不可用，因此判 A 更好。"
+    )
+    problems = R.check_one(inventory, "A 更好")
+    assert any("实现清单" in p for p in problems)
+    assert any("对仗" in p for p in problems)
+    assert any("清单式连接词" in p for p in problems)
+
+
+def test_reason_accepts_plain_spoken_tone() -> None:
+    """换成说人话的写法后放行。"""
+    plain = (
+        "两边都做了书签：存名字、改名字、删一条、导入导出，也都按数据体分开存。"
+        "真正拉开差距的是书签入口能不能点到。这个页面左上角有一条返回按钮加数据名，"
+        "正好压在工具条上。A 顺手在 index.css 里把工具条往下挪了一格躲开遮挡，"
+        "新按钮露在外面，点开就能存书签。B 没管这块，工具条还在原位，"
+        "新加的按钮整个压在数据名底下，点下去没有反应，后面的导入导出也就用不上。"
+        "A 另外给存储和状态各补了测试，还把用法写进用户手册。B 没有测试，"
+        "改动集中在组件与存储层，提交面更小。过程上 A 在补测试时撞到过一次类型报错，"
+        "退出码是 2，后来自己改好了。B 有一次列目录的命令报错，"
+        "也有几次卡在找不到待替换的字符串。"
+        "功能和代码量两边差不多，但入口被挡住就等于不可用，所以选 A。"
+    )
+    assert R.check_one(plain, "A 更好") == []
+
+
+def test_reason_blocks_harness_wording() -> None:
+    """容器、镜像、网关这类跑题环境的词不是模型差异，不许进理由。"""
+    bad = GOOD_REASON.replace(
+        "B 全程只读了文件没有跑过任何校验",
+        "两边都在容器里装依赖时卡过，B 全程只读了文件没有跑过任何校验",
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("跑题环境词" in p for p in problems)
+    assert any("容器" in p for p in problems)
+    assert any("跑题环境" in p for p in R.check_note("流程说明：在容器里跑完再收。"))
+
+
+def test_reason_allows_naming_install_errors_without_harness() -> None:
+    """只写装依赖时报了什么错，放行。"""
+    keep = GOOD_REASON.replace(
+        "B 全程只读了文件没有跑过任何校验",
+        "A 装依赖时 ensurepip 没装起来、找不到 pip，B 直接报 pip3 不存在，"
+        "B 全程只读了文件没有跑过任何校验",
+    )
+    assert R.check_one(keep, "A 更好") == []
+
+
+def test_reason_blocks_figurative_wording() -> None:
+    """比喻和行业黑话不是事实描述，要拦下来。"""
+    bad = GOOD_REASON.replace(
+        "所以两边虽然都能打开页面，A 的完成度更让人放心。",
+        "所以两边虽然都能打开页面，但这条链路上 A 自己把门关上了，后面只能用 B。",
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("比喻" in p for p in problems)
+    assert any("把门关上" in p for p in problems)
+
+
+def test_reason_accepts_plain_statement_of_failure() -> None:
+    """同一件事直说哪一步失败就放行。"""
+    keep = GOOD_REASON.replace(
+        "所以两边虽然都能打开页面，A 的完成度更让人放心。",
+        "所以两边虽然都能打开页面，但 A 的登录根本进不去，后面那些功能也没法用。",
+    )
+    assert R.check_one(keep, "A 更好") == []
+
+
+def test_recording_and_english_checks_do_not_hit_identifiers() -> None:
+    """组件名、路径、代码里的短超时数字不能被当成录屏读数。"""
+    keep = GOOD_REASON.replace(
+        "把状态写进了 ArtCanvas.tsx",
+        "把状态写进了 VideoPlayer.tsx 与 verify/recording-plan.json 名下的配置",
+    ).replace("页面刷新后看板", "接口 3 秒超时后看板")
+    assert R.check_one(keep, "A 更好") == []
 
 
 def test_cross_record_dedup_flags_shared_opening() -> None:
@@ -152,6 +298,31 @@ def test_row_validation_flags_missing_evidence(tmp_path: Path) -> None:
     assert any("A-轨迹文件不存在" in p for p in problems)
 
 
+def test_row_validation_blocks_recording_reason_and_note(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    task = C.select_tasks(parent, [1])[0]
+    recorded = GOOD_REASON.replace(
+        "所以两边虽然都能打开页面，A 的完成度更让人放心。",
+        "两边录屏各 39 秒、1280x720，没有 page_error。",
+    )
+    C.write_json(parent / "99000031-codegen-1/verify/round-1.reason.json",
+                 {"结论": "A 更好", "理由": recorded, "备注": "录屏里页面无报错。"})
+    row = RES.row_for(parent, task)
+    problems = RES.validate_row(parent, row)
+    assert any("录屏或验收现场的词" in p for p in problems)
+    assert any(p.startswith("备注: ") for p in problems)
+
+
+def test_write_rows_replace_keeps_one_row_per_number(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    row = RES.row_for(parent, C.select_tasks(parent, [1])[0])
+    RES.write_rows(parent, [row])
+    RES.write_rows(parent, [dict(row, **{"GSB 理由": GOOD_REASON + "补一句收尾。"})], replace=True)
+    rows = RES.load_rows(parent)
+    assert len(rows) == 1
+    assert rows[0]["GSB 理由"].endswith("补一句收尾。")
+
+
 def test_wait_side_ignores_stale_exitcode(tmp_path: Path) -> None:
     """上一轮超时留下的 round-1.exitcode 不能被当成这一轮跑完的证据。"""
     parent = tmp_path / "parent"
@@ -202,6 +373,22 @@ def test_wait_side_reports_stall(tmp_path: Path) -> None:
     assert out.get("exit_code") is None
     assert out.get("stalled") is True
     assert "progress" in out
+
+
+def test_wait_side_flags_thinking_only_stall(tmp_path: Path) -> None:
+    """thinking 一直刷但没有任何落地动作，也要判成卡住。"""
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    runs = parent / folder / "runs" / "A"
+    runs.mkdir(parents=True)
+    (runs / "round-1.stream.jsonl").write_text(
+        '{"type":"system","subtype":"thinking_tokens"}\n', encoding="utf-8")
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    out = RUN.wait_side(parent, task, "A", timeout=30, since=time.time(),
+                        stall_seconds=60, tool_stall_seconds=1)
+    assert out.get("stalled") is True
+    assert out.get("stall_reason") == "thinking_only"
+    assert out["progress"]["idle_tool"] >= 1
 
 
 def test_trace_literal_prompt_reads_first_user_message(tmp_path: Path) -> None:
@@ -399,3 +586,423 @@ def test_submit_status_column_is_appended_and_updated(tmp_path: Path) -> None:
     SUB.set_status(parent, 1, "")
     refreshed = RES.load_rows(parent)[0]
     assert SUB.local_status(refreshed) == ""
+
+
+# ---------------------------------------------------------------- 调度与预算
+
+def _fake_args(**kw):
+    base = dict(parallel=1, batch_budget_minutes=60, side_budget_minutes=30,
+                timeout=60, retry_timeout=30, stall_minutes=8, retry_budget=15,
+                key_file="unused", image="unused", post=True, rerun=False)
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+def _scheduler_parent(tmp_path: Path, folders) -> tuple[Path, list[dict]]:
+    parent = tmp_path / "parent"
+    (parent / "runs").mkdir(parents=True, exist_ok=True)
+    tasks = []
+    for index, folder in enumerate(folders, start=1):
+        (parent / folder / "verify").mkdir(parents=True, exist_ok=True)
+        tasks.append({"子文件夹名称": folder, "编号": index,
+                      "任务类型": "代码生成", "提示词": "x"})
+    return parent, tasks
+
+
+def _patch_scheduler(monkeypatch, script):
+    """用脚本化的 run_attempt 替掉真的跑题，记录调用顺序。
+
+    script 的值给 list 时按顺序取，取完重复最后一条；给 dict 时每次都返回它。
+    """
+    calls: list[tuple[str, int, str]] = []
+    pending = {key: (list(value) if isinstance(value, list) else [value])
+               for key, value in script.items()}
+
+    def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
+                     board=None, mode="run"):
+        key = RUN.unit_key(task, side)
+        calls.append((key, attempt, mode))
+        queue = pending.get((key, attempt))
+        if not queue:
+            # 没写的轮次默认成功；但重推默认继续失败，好测次数上限
+            record = ({"ok": False, "verdict": "push_failed", "kind": "push",
+                       "fingerprint": "push|network"}
+                      if mode == "push" else {"ok": True, "verdict": "pushed"})
+        elif len(queue) == 1:
+            record = dict(queue[0])
+        else:
+            record = dict(queue.pop(0))
+        record.setdefault("seconds", 1.0)
+        record.setdefault("ok", False)
+        record.update({"attempt": attempt, "mode": mode})
+        return record
+
+    monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
+    monkeypatch.setattr(RUN.C, "kill_side_claude", lambda name, **kw: {})
+    return calls
+
+
+def test_retry_goes_to_queue_tail(tmp_path: Path, monkeypatch) -> None:
+    """一条卡住只占一个槽位的一轮，失败侧排队尾，别的题先跑。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "timeout", "kind": "model", "fingerprint": "model|timeout"},
+        ("t1-A", 2): {"ok": True, "verdict": "pushed"},
+        ("t2-A", 1): {"ok": True, "verdict": "pushed"},
+    })
+    units = [(tasks[0], "A"), (tasks[1], "A")]
+    batch = RUN.run_batch(parent, units, _fake_args(), post=True)
+    assert [call[:2] for call in calls] == [("t1-A", 1), ("t2-A", 1), ("t1-A", 2)]
+    assert sorted(batch["results"]) == ["t1-A", "t2-A"]
+    assert batch["deferred"] == {}
+
+
+def test_batch_budget_defers_unstarted(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
+    calls = _patch_scheduler(monkeypatch, {})
+    units = [(tasks[0], "A"), (tasks[1], "A")]
+    batch = RUN.run_batch(parent, units, _fake_args(batch_budget_minutes=0), post=True)
+    assert calls == []
+    assert set(batch["deferred"]) == {"t1-A", "t2-A"}
+    assert "整批预算" in batch["deferred"]["t1-A"]
+
+
+def test_side_budget_defers_that_side(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {})
+    batch = RUN.run_batch(parent, [(tasks[0], "A")],
+                          _fake_args(side_budget_minutes=0), post=True)
+    assert calls == []
+    assert "单侧预算" in batch["deferred"]["t1-A"]
+
+
+def test_same_failure_twice_circuit_breaks(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "timeout", "kind": "model", "fingerprint": "model|timeout"},
+        ("t1-A", 2): {"verdict": "timeout", "kind": "model", "fingerprint": "model|timeout"},
+        ("t2-A", 1): {"ok": True, "verdict": "pushed"},
+    })
+    units = [(tasks[0], "A"), (tasks[1], "A")]
+    batch = RUN.run_batch(parent, units, _fake_args(), post=True)
+    assert [call[:2] for call in calls] == [("t1-A", 1), ("t2-A", 1), ("t1-A", 2)]
+    assert "同类失败" in batch["deferred"]["t1-A"]
+    assert sorted(batch["results"]) == ["t2-A"]
+
+
+def test_infra_failure_pauses_then_resumes(tmp_path: Path, monkeypatch) -> None:
+    """基础设施故障不烧模型重试次数：暂停、探活、恢复后按原轮次接着跑。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): [
+            {"verdict": "gateway_degraded", "kind": "infra",
+             "fingerprint": "infra|gateway_degraded"},
+            {"ok": True, "verdict": "pushed"},
+        ],
+    })
+    probes = {"count": 0}
+
+    def fake_probe(args):
+        probes["count"] += 1
+        return {"ok": probes["count"] >= 2}
+
+    monkeypatch.setattr(RUN, "probe_gateway_quick", fake_probe)
+    monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
+    monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=1), post=True)
+    assert probes["count"] >= 2
+    # 重新排队时轮次不变，说明没吃模型的重试次数
+    assert [call[:2] for call in calls] == [("t1-A", 1), ("t1-A", 1)]
+    assert "t1-A" in batch["results"]
+    assert batch["deferred"] == {}
+
+
+def test_infra_repeats_get_deferred(tmp_path: Path, monkeypatch) -> None:
+    """网关一直不好就停下这一侧，别在探活与失败之间无限打转。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "gateway_degraded", "kind": "infra",
+                      "fingerprint": "infra|gateway_degraded"},
+    })
+    monkeypatch.setattr(RUN, "probe_gateway_quick", lambda args: {"ok": True})
+    monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
+    monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=1), post=True)
+    assert len(calls) == RUN.MAX_INFRA_ROUNDS
+    assert "基础设施故障" in batch["deferred"]["t1-A"]
+
+
+def test_push_failure_retries_without_rerunning_model(tmp_path: Path, monkeypatch) -> None:
+    """推送失败只重推，模型那轮不重跑；重推也有次数上限。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "push_failed", "kind": "push", "fingerprint": "push|network"},
+        ("t1-A", 2): {"ok": True, "verdict": "pushed"},
+    })
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=1), post=True)
+    assert [call[2] for call in calls] == ["run", "push"]
+    assert "t1-A" in batch["results"]
+    assert batch["deferred"] == {}
+
+
+def test_push_failure_gives_up_eventually(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "push_failed", "kind": "push", "fingerprint": "push|network"},
+    })
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=1), post=True)
+    # 模型只跑一轮，其余都是重推
+    assert [call[2] for call in calls].count("run") == 1
+    assert "推送连续失败" in batch["deferred"]["t1-A"]
+
+
+def test_classify_failure_buckets() -> None:
+    assert RUN.classify_failure({"verdict": "push_failed"}, {}, "")[0] == "push"
+    assert RUN.classify_failure({"verdict": "push_failed"}, {}, "")[1].startswith("push|")
+    infra = RUN.classify_failure({"verdict": "environment_failed"}, {},
+                                 "fatal: unable to access ... LibreSSL SSL_connect: SSL_ERROR_SYSCALL")
+    assert infra[0] == "infra" and infra[1].startswith("infra|")
+    no_tools = RUN.classify_failure({"verdict": "environment_failed"},
+                                    {"exit_code": 1, "progress": {"tool_uses": 0, "retries": 6}}, "")
+    assert no_tools[0] == "infra"
+    model = RUN.classify_failure({"verdict": "timeout"},
+                                 {"progress": {"tool_uses": 30, "retries": 1}}, "")
+    assert model[0] == "model"
+
+
+def test_attempt_history_is_appended(tmp_path: Path) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    RUN.append_attempt_log(parent, "t1", "A", {"attempt": 1, "verdict": "timeout", "seconds": 12.5})
+    RUN.append_attempt_log(parent, "t1", "A", {"attempt": 2, "verdict": "pushed", "seconds": 3.0})
+    records = RUN.load_attempts(parent, "t1", "A")
+    assert [r["verdict"] for r in records] == ["timeout", "pushed"]
+    assert records[0]["at"]
+
+
+def test_heartbeat_writes_running_state(tmp_path: Path) -> None:
+    parent, _tasks = _scheduler_parent(tmp_path, ["t1"])
+    board = RUN.ProgressBoard()
+    board.set("t1", "A", {"attempt": 2, "elapsed": 30, "idle": 4})
+    hb = RUN.Heartbeat(parent, board, lambda: {"queued": 3})
+    hb.write()
+    payload = C.read_json(RUN.heartbeat_path(parent), {})
+    assert payload["queued"] == 3
+    assert payload["running"][0]["folder"] == "t1"
+    assert payload["running"][0]["attempt"] == 2
+
+
+def test_push_only_refuses_empty_workspace(tmp_path: Path) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    C.write_json(parent / C.REPO_MANIFEST, {
+        "owner": "fengyin-solo", "base_commit": "a" * 40, "branch_a": "A", "branch_b": "B",
+        "tasks": [{"folder": "t1", "repo": "fengyin-solo/t1",
+                   "repo_url": "https://github.com/fengyin-solo/t1"}],
+    })
+    out = RUN.push_only(parent, tasks[0], "A")
+    assert out["ok"] is False
+    assert out["invalid_round"] == "no_changes"
+
+
+def test_recorder_missing_and_failed_filters(tmp_path: Path) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    task = tasks[0]
+    records = C.side_dir(parent, "t1", "A", "records")
+    records.mkdir(parents=True, exist_ok=True)
+    args = types.SimpleNamespace(only_missing=True, retry_failed=False)
+    assert REC._wanted(parent, task, "A", args) is True          # 还没有录屏
+    (records / "recording.mp4").write_bytes(b"0")
+    assert REC._wanted(parent, task, "A", args) is False         # 已有，跳过
+    args.retry_failed = True
+    assert REC._wanted(parent, task, "A", args) is False
+    C.write_json(records / "recording.json", {"failed_reason": "setup_cmd 失败"})
+    assert REC._wanted(parent, task, "A", args) is True          # 上次失败，补录
+
+
+def test_retry_failed_skips_artifact_startup_failure(tmp_path: Path) -> None:
+    """产物起不来是按事实写理由的，不用 --retry-startup-failed 就不自动补录。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    task = tasks[0]
+    records = C.side_dir(parent, "t1", "A", "records")
+    records.mkdir(parents=True, exist_ok=True)
+    (records / "recording.mp4").write_bytes(b"0")
+    C.write_json(records / "recording.json", {
+        "startup_failed": "启动命令跑完，5101 端口没有监听，服务没起来",
+        "failed_reason": "启动命令跑完，5101 端口没有监听，服务没起来",
+    })
+    args = types.SimpleNamespace(only_missing=False, retry_failed=True)
+    assert REC._wanted(parent, task, "A", args) is False
+    args.retry_startup_failed = True
+    assert REC._wanted(parent, task, "A", args) is True
+
+
+def test_run_command_timeout_becomes_failure_not_hang() -> None:
+    """挂住的命令要变成 rc=124 的可判别失败，不能让调度停在原地等。"""
+    result = C.run_command(["sleep", "5"], timeout=1)
+    assert result.returncode == 124
+    assert "超时" in result.stderr
+
+
+def test_docker_probes_have_timeouts(monkeypatch) -> None:
+    """docker info 在 Desktop paused 时会一直挂着，必须带超时。"""
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 1, "", "docker 不可用")
+
+    monkeypatch.setattr(C.subprocess, "run", fake_run)
+    ready, _detail = C.docker_ready()
+    assert ready is False
+    assert seen and all(value for value in seen)
+
+
+def test_downstream_waits_for_both_sides_then_records(tmp_path: Path, monkeypatch) -> None:
+    """两侧都推送成功才进下游：录屏 → 事实卡 → 待写清单。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    recorded: list[tuple[str, str]] = []
+
+    def fake_record_side(parent_, task, side, **kw):
+        recorded.append((task["子文件夹名称"], side))
+        return {"recording": {"duration": 20, "width": 1280, "height": 720}, "size_ok": True}
+
+    monkeypatch.setattr(REC, "record_side", fake_record_side)
+    monkeypatch.setattr(FACTS, "build_facts", lambda parent_, task: {"编号": task["编号"], "folder": "t1"})
+    runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args(rerun=False))
+    runner.start()
+    try:
+        runner.note_pushed("t1", "A")          # 只有一侧，先不动
+        time.sleep(0.3)
+        assert recorded == []
+        runner.note_pushed("t1", "B")
+        deadline = time.time() + 5
+        while not runner.results and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        runner.stop()
+    assert sorted(side for _folder, side in recorded) == ["A", "B"]
+    todo = C.read_json(parent / "runs" / "reason-todo.json", {}) or {}
+    assert [item["folder"] for item in todo.get("pending", [])] == ["t1"]
+    assert (parent / "t1" / "verify" / "round-1.facts.json").exists()
+
+
+# ---------------------------------------------------------------- 启动失败
+
+def _record_parent(tmp_path: Path, plan: dict) -> tuple[Path, dict]:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    task = tasks[0]
+    C.write_json(parent / "t1" / "verify" / "recording-plan.json", plan)
+    (parent / "t1" / "workspaceA").mkdir(parents=True, exist_ok=True)
+    return parent, task
+
+
+def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
+    """把窗口录制、ffmpeg 与浏览器都换成假的，只测控制流。"""
+    seen: dict = {"terminal": 0, "page": 0, "parts": []}
+
+    def fake_terminal(command, out_path, **kw):
+        seen["terminal"] += 1
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"seg")
+        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+                "seconds": 14, "screen": {}}
+
+    def fake_page(url, out_dir, steps):
+        seen["page"] += 1
+        if not page_ok:
+            raise RuntimeError("page.goto: net::ERR_CONNECTION_REFUSED")
+        target = out_dir / "page.webm"
+        target.write_bytes(b"page")
+        return target
+
+    def fake_normalize(source, target, **kw):
+        target.write_bytes(b"norm")
+        return {"duration": 14.0 if "start" in source.name else 20.0,
+                "width": 1280, "height": 720}
+
+    def fake_concat(parts, target):
+        seen["parts"] = [Path(p).name for p in parts]
+        Path(target).write_bytes(b"mp4")
+        return {"duration": 34.0, "width": 1280, "height": 720}
+
+    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "wait_for_port", lambda port, **kw: listening)
+    monkeypatch.setattr(REC, "record_page", fake_page)
+    monkeypatch.setattr(REC, "normalize", fake_normalize)
+    monkeypatch.setattr(REC, "concat", fake_concat)
+    monkeypatch.setattr(REC, "probe_mp4",
+                        lambda path: {"duration": 34.0, "width": 1280, "height": 720})
+    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
+    return seen
+
+
+def test_startup_failure_stops_recording_without_retry(tmp_path: Path, monkeypatch) -> None:
+    """服务起不来就录到启动失败那一段，不录页面、不修代码、不重试。"""
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    seen = _patch_recorder_io(monkeypatch, listening=False)
+    entry = REC.record_side(parent, task, "A", execute=True)
+    assert seen["terminal"] == 1          # 只录一次，没有重来
+    assert seen["page"] == 0              # 没服务就不录页面段
+    assert entry["startup"]["listening"] is False
+    assert "没有监听" in entry["startup_failed"]
+    assert entry["failed_reason"] == entry["startup_failed"]
+    assert entry["recording"]["duration"] == 34.0
+    assert seen["parts"] == ["start-720p.mp4"]
+    on_disk = C.read_json(parent / "t1" / "records" / "A" / "recording.json", {})
+    assert on_disk["startup_failed"] == entry["startup_failed"]
+
+
+def test_startup_ok_still_records_page_segment(tmp_path: Path, monkeypatch) -> None:
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    seen = _patch_recorder_io(monkeypatch, listening=True)
+    entry = REC.record_side(parent, task, "A", execute=True)
+    assert seen["page"] == 1
+    assert "startup_failed" not in entry
+    assert seen["parts"] == ["start-720p.mp4", "page-720p.mp4"]
+
+
+def test_setup_failure_is_recorded_but_not_repaired(tmp_path: Path, monkeypatch) -> None:
+    """装依赖失败也照样录启动失败片段，不修代码接着来。"""
+    parent, task = _record_parent(tmp_path, {"setup_cmd": "exit 3",
+                                             "serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    seen = _patch_recorder_io(monkeypatch, listening=False)
+    entry = REC.record_side(parent, task, "A", execute=True, setup_timeout=30)
+    assert seen["terminal"] == 1
+    assert entry["setup"]["rc"] == 3
+    assert "setup_cmd 退出码 3" in entry["startup_failed"]
+    assert entry["failed_reason"] == entry["startup_failed"]
+
+
+def test_facts_carry_startup_review(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    task = C.select_tasks(parent, [1])[0]
+    C.write_json(parent / "99000031-codegen-1/verify/recording-plan.json",
+                 {"serve_cmd": "npm run start -- --port {port}"})
+    C.write_json(parent / "99000031-codegen-1/records/A/recording.json", {
+        "url": "http://127.0.0.1:5101/", "startup": {"listening": False},
+        "startup_failed": "启动命令跑完，5101 端口没有监听，服务没起来",
+        "page_error": "", "failed_reason": "启动命令跑完，5101 端口没有监听，服务没起来",
+    })
+    facts = FACTS.build_facts(parent, task)
+    assert facts["A"]["startup"]["listening"] is False
+    assert "没有监听" in facts["A"]["startup"]["startup_failed"]
+    assert facts["A"]["startup"]["command"].startswith("npm run start")
+    assert facts["B"]["startup"]["listening"] is None
+
+
+def test_reason_blocks_acceptance_process_wording() -> None:
+    bad = GOOD_REASON.replace("页面刷新后看板", "验收时服务起不来，页面刷新后看板")
+    problems = R.check_one(bad, "A 更好")
+    assert any("验收现场" in p for p in problems)
+
+
+def test_reason_allows_startup_failure_as_artifact_fact() -> None:
+    keep = GOOD_REASON.replace(
+        "B 也实现了看板，",
+        "B 的产物起不来，按 npm run start 启动时报 Module not found: Can't resolve "
+        "./services/bookmarkStorage，三维视图整块打不开；B 也实现了看板，",
+    )
+    assert R.check_one(keep, "A 更好") == []

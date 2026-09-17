@@ -3,6 +3,11 @@
 
 事实卡只放能复算的东西：改动清单、增删行数、工具调用与失败调用数、退出码、
 录屏参数。判断与结论不在这里写。
+
+`recording` 段只给验收人核对录屏用，`gsb_reason.py brief` 不会带它进素材，
+写 GSB 理由与备注时也不许引用，见 references/gsb-reason.md 的禁写清单。
+`startup` 段是启动复核结果（用的哪条启动命令、有没有监听、报了什么），
+可以写进理由，但要写成产物的性质，不能写成录制或验收时发生的事。
 """
 
 from __future__ import annotations
@@ -88,6 +93,31 @@ def diff_summary(workspace: Path, base_commit: str) -> dict:
     }
 
 
+def startup_summary(parent: Path, folder: str, side: str) -> dict:
+    """启动复核：这一侧的产物按录制方案里的启动命令能不能起来。
+
+    素材来自录制阶段记下的现场，但口径是产物的性质，写理由时不许提录制或验收。
+    """
+    plan = C.read_json(C.task_paths(parent, folder)["verify"] / "recording-plan.json", {}) or {}
+    log = C.read_json(C.side_dir(parent, folder, side, "records") / "recording.json", {}) or {}
+    startup = log.get("startup") or {}
+    port = log.get("port")
+    command = str(plan.get("serve_cmd", ""))
+    url = str(log.get("url") or plan.get("url", ""))
+    if port:
+        command = command.replace("{port}", str(port))
+        url = url.replace("{port}", str(port))
+    return {
+        "command": command,
+        "url": url,
+        "listening": startup.get("listening"),
+        "startup_failed": log.get("startup_failed", ""),
+        "page_error": log.get("page_error", ""),
+        "setup_rc": (log.get("setup") or {}).get("rc"),
+        "detail": log.get("failed_reason", ""),
+    }
+
+
 def build_facts(parent: Path, task: dict) -> dict:
     folder = task["子文件夹名称"]
     manifest = C.load_manifest(parent)
@@ -100,6 +130,8 @@ def build_facts(parent: Path, task: dict) -> dict:
         "prompt": C.prompt_for_side(task),
         "base_commit": base_commit,
         "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
+        "recording_usage": "仅验收取证，禁止写进 GSB 理由与备注",
+        "startup_usage": "启动复核结果，可以写成产物的性质，不许写成录制或验收时发生的事",
     }
     for side in C.SIDES:
         runs = C.side_dir(parent, folder, side, "runs")
@@ -116,6 +148,7 @@ def build_facts(parent: Path, task: dict) -> dict:
             "trace_summary": summarize_trace(traces / "round-1.jsonl"),
             "diff": diff_summary(workspace, base_commit),
             "recording": C.read_json(C.side_dir(parent, folder, side, "records") / "recording.json", {}) or {},
+            "startup": startup_summary(parent, folder, side),
         }
     return record
 

@@ -163,6 +163,8 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 
 1. `preview` 读 `solo-gsb-result.xlsx`，只取 `数据状态` 不是「废弃」的行，按上表组装 payload，
    复用 `gsb_result.validate_row` 再补平台侧枚举与长度校验，打印「缺什么、要传哪几个文件」。
+   这道本地闸同时拦 GSB 理由与备注里的禁写内容：录屏、录制时长、分辨率、演示步骤、页面无报错
+   这类验收现场读数，以及 page_error、console、browser 这类本可以写成中文的英文词，命中就不放行。
 2. `submit` 先做一遍本地闸，再看平台已有记录（按 `a_session_id` / `b_session_id` 比对）跳过重复，
    然后逐条：传轨迹 → 传录屏 → 建单 → 轮询详情 → 把 `已提交 #id（质检通过）` 回写 `提交状态` 列。
 3. `sync-status` 拉平台列表刷新本地 `提交状态`，被打回的用 `fix` 按平台点名的那几列改写后重提。
