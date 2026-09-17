@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -189,6 +190,36 @@ def osascript(script: str) -> str:
     return (result.stdout or result.stderr).strip()
 
 
+def apple_script_string(text: str) -> str:
+    """把一段文本安全地塞进 AppleScript 字符串字面量。
+
+    不能用 json.dumps：AppleScript 不认 \\uXXXX 转义，中文路径会被原样当成
+    反斜杠加 u 数字，`cd` 直接失败（实测过）。
+    """
+    return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def display_asleep() -> bool | None:
+    """屏幕是不是睡着了。睡着时 screencapture 的视频模式会一直挂着，还不落文件。"""
+    try:
+        import Quartz
+    except ImportError:
+        return None
+    try:
+        return bool(Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()))
+    except Exception:
+        return None
+
+
+def wake_display(seconds: int) -> dict:
+    """录屏前把屏幕叫醒并按住，不然窗口录制会挂死。"""
+    before = display_asleep()
+    subprocess.Popen(["caffeinate", "-u", "-t", str(max(seconds, 30))],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2.0)
+    return {"asleep_before": before, "asleep_after": display_asleep()}
+
+
 # ---------------------------------------------------------------- 录制
 
 def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECONDS) -> dict:
@@ -198,6 +229,7 @@ def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECOND
     再给这个窗口设一个唯一标题，用它反查 CGWindowID 做窗口录制；
     录完按 AppleScript 窗口 id 关掉，不会碰用户原有的终端窗口。
     """
+    screen = wake_display(seconds + 30)
     terminal_app = os.environ.get("GSB_TERMINAL_APP", "Terminal")
     token = f"GSB-REC-{os.getpid()}-{int(time.time())}"
     osascript(f'tell application "{terminal_app}" to activate')
@@ -210,36 +242,54 @@ def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECOND
     pid = terminal_pid()
     wid = find_window_by_title(pid, token) if pid else None
     if not wid:
-        close_terminal_window(as_id)
+        close_terminal_window(as_id, token=token)
         raise C.GsbError(f"找不到标题是 {token} 的终端窗口，无法做窗口录制")
     recorder = subprocess.Popen([
         "screencapture", "-x", "-o", "-v", "-V", str(seconds), "-l", str(wid), str(out_path),
     ])
     time.sleep(1.0)
-    osascript(f'tell application "{terminal_app}" to do script {json.dumps(command)} '
+    osascript(f'tell application "{terminal_app}" to do script {apple_script_string(command)} '
               f'in tab 1 of window id {as_id}')
-    recorder.wait(timeout=seconds + 30)
+    tty = tab_tty(as_id)
+    try:
+        recorder.wait(timeout=seconds + 45)
+    except subprocess.TimeoutExpired:
+        recorder.kill()
+        close_terminal_window(as_id, token=token)
+        raise C.GsbError(
+            f"窗口录制没有在 {seconds + 45} 秒内结束（屏幕睡眠时 screencapture 会一直挂着）"
+        )
+    if recorder.returncode != 0 or not out_path.exists():
+        close_terminal_window(as_id, token=token)
+        raise C.GsbError(f"screencapture 退出码 {recorder.returncode}，没有拿到 {out_path.name}")
     return {"window_id": wid, "as_window_id": as_id, "title_token": token,
-            "tty": tab_tty(as_id), "seconds": seconds}
+            "tty": tty, "seconds": seconds, "screen": screen}
 
 
-def close_terminal_window(as_window_id: str | None, *, attempts: int = 3) -> bool:
+def close_terminal_window(as_window_id: str | None, *, token: str = "", attempts: int = 3) -> bool:
     """只关自己开的那一个终端窗口，绝不动用户原有的窗口。
 
     Terminal 的 close 是异步生效的，这里每关一次都回读窗口列表确认；
     关之前先给该 tab 发 exit，让 shell 先退出，避免卡在"进程仍在运行"的确认上。
+    屏幕睡着的时候窗口根本不在桌面上，按窗口号关会静默失败，这时退回按自定义标题关，
+    所以要把 token 一起传进来。
     """
     if not as_window_id:
         return False
     terminal_app = os.environ.get("GSB_TERMINAL_APP", "Terminal")
     target = int(as_window_id)
+    refs = [f"(first window whose id is {target})"]
+    if token:
+        refs.append(f'(first window whose name contains "{token}")')
     for _ in range(attempts):
-        osascript(f'tell application "{terminal_app}" to do script "exit" in tab 1 of '
-                  f'(first window whose id is {target})')
         osascript(f'tell application "{terminal_app}" to activate')
-        osascript(f'tell application "{terminal_app}" to try\n'
-                  f'  close (first window whose id is {target}) saving no\n'
-                  "end try")
+        for ref in refs:
+            osascript(f'tell application "{terminal_app}" to try\n'
+                      f'  do script "exit" in tab 1 of {ref}\n'
+                      "end try")
+            osascript(f'tell application "{terminal_app}" to try\n'
+                      f'  close {ref} saving no\n'
+                      "end try")
         deadline = time.time() + 5
         while time.time() < deadline:
             if target not in apple_window_ids(terminal_app):
@@ -269,6 +319,11 @@ def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
                 page.click(step["selector"], timeout=15000)
             elif action == "fill":
                 page.fill(step["selector"], step.get("text", ""), timeout=15000)
+            elif action in ("set_files", "upload"):
+                files = step.get("files") or step.get("path") or step.get("text") or ""
+                if isinstance(files, str):
+                    files = [files]
+                page.set_input_files(step["selector"], files, timeout=15000)
             elif action == "press":
                 page.press(step.get("selector", "body"), step.get("key", "Enter"))
             elif action == "wait":
@@ -359,9 +414,13 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
         if prepared.returncode != 0:
             C.write_json(records / "recording.json", entry)
             raise C.GsbError(f"{folder} 的 setup_cmd 失败: {entry['setup']['tail'][-200:]}")
-    command = f"cd {json.dumps(str(workspace))} && {serve_cmd}"
+    command = f"cd {shlex.quote(str(workspace))} && {serve_cmd}"
     work = records / "segments"
     work.mkdir(exist_ok=True)
+    # screencapture 不肯覆盖已存在的目标文件（实测 rc=1，Failed to save to final location），
+    # 所以每次录之前先把上一轮的分段清掉。
+    for stale in ("start.mov", "page.webm", "start-720p.mp4", "page-720p.mp4"):
+        (work / stale).unlink(missing_ok=True)
     start_seg = work / "start.mov"
     terminal = record_terminal(command, start_seg)
     try:
@@ -383,7 +442,8 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
     try:
         entry["service"] = stop_service(terminal.get("tty", ""), port)
     finally:
-        entry["window_closed"] = close_terminal_window(terminal.get("as_window_id"))
+        entry["window_closed"] = close_terminal_window(
+            terminal.get("as_window_id"), token=terminal.get("title_token", ""))
     C.write_json(records / "recording.json", entry)
     return entry
 

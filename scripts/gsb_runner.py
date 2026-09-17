@@ -120,6 +120,38 @@ def stream_literal_prompt(path: Path) -> str:
     return ""
 
 
+def trace_literal_prompt(path: Path) -> str:
+    """取轨迹 jsonl 里第一条 user 消息的正文。
+
+    `-p` 的 stream-json 不回显提示词，所以逐字比对要看收下来的轨迹，
+    别拿流式输出做判据（那样永远是空，会误报不一致）。
+    """
+    import json
+
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "user":
+            continue
+        message = event.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            texts = [str(item.get("text") or "") for item in content
+                     if isinstance(item, dict) and item.get("type") == "text"]
+            if texts:
+                return "".join(texts)
+    return ""
+
+
 # ---------------------------------------------------------------- 跑一轮
 
 def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Path) -> dict:
@@ -158,19 +190,87 @@ echo $? > {_q(str(paths['exitcode']))}
         "folder": folder, "side": side, "number": task["编号"], "container": container,
         "status": "running", "started_at": C.now_iso(), "image": image,
     })
-    return {"folder": folder, "side": side, "container": container, "started": True}
+    return {"folder": folder, "side": side, "container": container, "started": True,
+            "launched_at": time.time()}
 
 
-def wait_side(parent: Path, task: dict, side: str, *, timeout: int) -> dict:
+class StreamWatcher:
+    """按字节增量扫流式输出，判断这一轮还在不在往前走。
+
+    只用来判活：真正干活的事件（assistant / tool_use / thinking_tokens / result）
+    多久没出现过，以及这一轮累计重试了多少次。
+    """
+
+    PROGRESS_TOKENS = ('"type":"assistant"', '"type":"tool_use"',
+                       '"type":"thinking_tokens"', '"type":"result"')
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.offset = 0
+        self.last_progress = time.time()
+        self.tool_uses = 0
+        self.retries = 0
+        self.bytes = 0
+
+    def poll(self) -> None:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return
+        if size < self.offset:  # 文件被换掉或截断，从头看
+            self.offset = 0
+        if size <= self.offset:
+            return
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(self.offset)
+                chunk = handle.read(size - self.offset)
+        except OSError:
+            return
+        self.offset = size
+        self.bytes += len(chunk)
+        text = chunk.decode("utf-8", "replace")
+        self.tool_uses += text.count('"type":"tool_use"')
+        self.retries += text.count('"subtype":"api_retry"')
+        if any(token in text for token in self.PROGRESS_TOKENS):
+            self.last_progress = time.time()
+
+    def snapshot(self, started: float) -> dict:
+        now = time.time()
+        return {"elapsed": round(now - started, 1), "idle": round(now - self.last_progress, 1),
+                "tool_uses": self.tool_uses, "retries": self.retries, "stream_bytes": self.bytes}
+
+
+def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float | None = None,
+              stall_seconds: int = 0, retry_budget: int = 0) -> dict:
+    """等这一侧跑完。
+
+    `since` 是本次启动的时间戳：比它旧的 round-1.exitcode 属于上一轮残留的进程，
+    不能拿来当作本轮已结束的证据。
+    `stall_seconds` 是判死线：这么久没有任何干活事件就认为这一轮卡住了；
+    `retry_budget` 是重试预算：一轮里累计这么多 api_retry 就认为网关这会儿不可用，
+    两种都提前结束，不等满 timeout。
+    """
     folder = task["子文件夹名称"]
     paths = side_paths(parent, folder, side)
-    deadline = time.time() + timeout
+    started = time.time()
+    deadline = started + timeout
+    watcher = StreamWatcher(paths["stream"])
     while time.time() < deadline:
-        if paths["exitcode"].exists():
+        watcher.poll()
+        if paths["exitcode"].exists() and (since is None or paths["exitcode"].stat().st_mtime >= since):
             text = paths["exitcode"].read_text(encoding="utf-8").strip() or "-1"
-            return {"folder": folder, "side": side, "exit_code": int(text)}
+            return {"folder": folder, "side": side, "exit_code": int(text),
+                    "progress": watcher.snapshot(started)}
+        if stall_seconds and time.time() - watcher.last_progress > stall_seconds:
+            return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
+                    "progress": watcher.snapshot(started)}
+        if retry_budget and watcher.retries >= retry_budget:
+            return {"folder": folder, "side": side, "exit_code": None, "gateway_degraded": True,
+                    "progress": watcher.snapshot(started)}
         time.sleep(5)
-    return {"folder": folder, "side": side, "exit_code": None, "timeout": True}
+    return {"folder": folder, "side": side, "exit_code": None, "timeout": True,
+            "progress": watcher.snapshot(started)}
 
 
 def workspace_changed(parent: Path, folder: str, side: str) -> bool:
@@ -190,6 +290,18 @@ def archive_attempt(parent: Path, folder: str, side: str) -> str:
         if source.exists():
             source.replace(target / source.name)
     return str(target)
+
+
+def settle_previous_attempt(parent: Path, folder: str, side: str, *, timeout: float = 20.0) -> dict:
+    """上一轮留下的 claude 先停掉，再等它把退出码写完，然后才允许开下一轮。"""
+    killed = C.kill_side_claude(C.container_name(folder, side))
+    paths = side_paths(parent, folder, side)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if paths["exitcode"].exists():
+            break
+        time.sleep(0.5)
+    return {"killed": killed, "exitcode_present": paths["exitcode"].exists()}
 
 
 # ---------------------------------------------------------------- 收轨迹
@@ -235,7 +347,7 @@ def collect_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
     entry["session_id"] = session_id
     entry["trace"] = str(paths["trace"])
 
-    literal = stream_literal_prompt(paths["stream"])
+    literal = trace_literal_prompt(paths["trace"]) or stream_literal_prompt(paths["stream"])
     expected = C.prompt_for_side(task).strip()
     entry["prompt_matches"] = (literal.strip() == expected)
     save_side_state(parent, folder, side, {
@@ -419,23 +531,37 @@ def _run_one(parent: Path, task: dict, side: str, args, *, post: bool) -> dict:
     no_change_rounds = 0
     for attempt in range(1, C.MAX_ATTEMPTS_PER_SIDE + 1):
         if attempt > 1:
+            settled = settle_previous_attempt(parent, folder, side)
             archived = archive_attempt(parent, folder, side)
         else:
+            settled = {}
             archived = ""
         C.seed_workspace(paths[f"origin{side}"], paths[f"workspace{side}"], base_commit, repo_url)
         save_side_state(parent, folder, side, {
             "folder": folder, "side": side, "number": task["编号"], "status": "seeded",
             "seeded_at": C.now_iso(), "attempt": attempt,
         })
-        record = {"attempt": attempt, "archived": archived}
+        record = {"attempt": attempt, "archived": archived, "settled": settled}
         launch = launch_side(parent, task, side, image=args.image, key_file=key_file)
         record.update(launch)
-        finished = wait_side(parent, task, side, timeout=args.timeout)
+        print(f"[{folder}-{side}] 第 {attempt} 轮起跑 {C.now_iso()}", flush=True)
+        finished = wait_side(parent, task, side, timeout=args.timeout,
+                             since=launch.get("launched_at"),
+                             stall_seconds=max(0, args.stall_minutes) * 60,
+                             retry_budget=max(0, args.retry_budget))
         record.update(finished)
         attempts.append(record)
 
         if finished.get("exit_code") is None:
-            record["verdict"] = "timeout"
+            record["leftover_kill"] = C.kill_side_claude(C.container_name(folder, side))
+            if finished.get("stalled"):
+                record["verdict"] = "stalled"
+            elif finished.get("gateway_degraded"):
+                record["verdict"] = "gateway_degraded"
+            else:
+                record["verdict"] = "timeout"
+            print(f"[{folder}-{side}] 第 {attempt} 轮中止：{record['verdict']} "
+                  f"{finished.get('progress')}", flush=True)
             continue
         if finished.get("exit_code") != 0:
             record["verdict"] = "environment_failed"
@@ -467,6 +593,7 @@ def _run_one(parent: Path, task: dict, side: str, args, *, post: bool) -> dict:
         record["verdict"] = "push_failed"
         break
 
+    C.kill_side_claude(C.container_name(folder, side))
     save_side_state(parent, folder, side, {"status": "failed", "attempts": attempts})
     return {"folder": folder, "side": side, "attempts": attempts, "ok": False,
             "error": attempts[-1].get("verdict", "unknown") if attempts else "no attempts"}
@@ -496,6 +623,10 @@ def cmd_run(args) -> None:
         C.print_json({"parent": str(parent), "units": 0, "already_pushed": already,
                       "note": "范围内两侧都已经推送过了；要重跑加 --rerun"})
         return
+    preflight = {"ok": True, "skipped": True} if args.skip_preflight else preflight_gateway(args)
+    if not preflight.get("ok"):
+        C.print_json({"parent": str(parent), "units": len(units), "preflight": preflight})
+        C.die(f"开跑前探活没过：{preflight.get('reason')} {preflight.get('detail', '')}".strip())
     results = []
     with ThreadPoolExecutor(max_workers=max(1, args.parallel)) as pool:
         futures = {pool.submit(_run_one, parent, task, side, args, post=args.post): (task, side)
@@ -508,13 +639,32 @@ def cmd_run(args) -> None:
                 results.append({"folder": task["子文件夹名称"], "side": side, "error": str(exc)[:300]})
             print(f"[{len(results)}/{len(units)}] {results[-1]}", flush=True)
     C.print_json({"parent": str(parent), "already_pushed": already,
+                  "preflight": preflight,
                   "failed": [r for r in results if not r.get("ok")],
                   "results": results})
 
 
+def preflight_gateway(args) -> dict:
+    """起容器之前先问一句网关，key 失效 / 网关不可达都直接停。"""
+    try:
+        key_file = C.require_key_file(args.key_file)
+    except C.GsbError as exc:
+        return {"ok": False, "reason": "key 文件有问题", "detail": str(exc)}
+    # 网关忙的时候一次 1 token 的调用也可能要几十秒，给两次机会，别把“慢”误判成“不可达”
+    result = {"ok": False, "reason": "网关不可达", "detail": "没有尝试"}
+    for attempt in (1, 2):
+        result = C.check_gateway(key_file, args.image, timeout=150)
+        result["attempt"] = attempt
+        print(f"[preflight] {result}", flush=True)
+        if result.get("ok") or result.get("status") in (401, 403):
+            break
+        time.sleep(5)
+    return result
+
+
 def _detach_self(args) -> None:
     argv = [sys.executable, os.path.abspath(__file__), "pipeline" if args.post else "run"]
-    for key in ("parent", "range", "image", "key_file", "timeout"):
+    for key in ("parent", "range", "image", "key_file", "timeout", "stall_minutes", "retry_budget"):
         value = getattr(args, key, None)
         if value:
             argv += [f"--{key.replace('_', '-')}", str(value)]
@@ -576,7 +726,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--image", default=C.DEFAULT_IMAGE)
         p.add_argument("--key-file", default=C.DEFAULT_KEY_FILE)
         p.add_argument("--parallel", type=int, default=6)
-        p.add_argument("--timeout", type=int, default=5400)
+        p.add_argument("--timeout", type=int, default=3600, help="单侧单轮的硬上限秒数")
+        p.add_argument("--stall-minutes", type=int, default=12,
+                       help="这么久没有任何干活事件就判这一轮卡住")
+        p.add_argument("--retry-budget", type=int, default=25,
+                       help="单轮累计这么多次 api_retry 就判网关这会儿不可用")
+        p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
         p.add_argument("--execute", action="store_true")
         p.add_argument("--confirm", default="")
         p.add_argument("--detach", action="store_true")

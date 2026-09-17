@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,70 @@ def test_row_validation_flags_missing_evidence(tmp_path: Path) -> None:
     (parent / "99000031-codegen-1/traces/A/round-1.jsonl").unlink()
     problems = RES.validate_row(parent, row)
     assert any("A-轨迹文件不存在" in p for p in problems)
+
+
+def test_wait_side_ignores_stale_exitcode(tmp_path: Path) -> None:
+    """上一轮超时留下的 round-1.exitcode 不能被当成这一轮跑完的证据。"""
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    runs = parent / folder / "runs" / "A"
+    runs.mkdir(parents=True)
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    marker = runs / "round-1.exitcode"
+    marker.write_text("0", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(marker, (old, old))
+    stale = RUN.wait_side(parent, task, "A", timeout=0, since=time.time())
+    assert stale.get("exit_code") is None
+    assert stale.get("timeout") is True
+    fresh = RUN.wait_side(parent, task, "A", timeout=5, since=time.time() - 7200)
+    assert fresh.get("exit_code") == 0
+
+
+def test_stream_watcher_counts_progress_and_retries(tmp_path: Path) -> None:
+    stream = tmp_path / "stream.jsonl"
+    stream.write_text(
+        '{"type":"system","subtype":"thinking_tokens"}\n'
+        '{"type":"system","subtype":"api_retry","attempt":1}\n',
+        encoding="utf-8",
+    )
+    watcher = RUN.StreamWatcher(stream)
+    watcher.poll()
+    assert watcher.retries == 1
+    assert watcher.tool_uses == 0
+    idle_before = watcher.last_progress
+    # 追加一条工具调用后，判活时间要往前走，工具计数要加上
+    import time as _time
+    _time.sleep(0.05)
+    with stream.open("a", encoding="utf-8") as handle:
+        handle.write('{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}\n')
+    watcher.poll()
+    assert watcher.tool_uses == 1
+    assert watcher.last_progress > idle_before
+
+
+def test_wait_side_reports_stall(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    (parent / folder / "runs" / "A").mkdir(parents=True)
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    # 阈值设 0 秒：一进循环就判卡住，不用真等
+    out = RUN.wait_side(parent, task, "A", timeout=30, since=time.time(), stall_seconds=1)
+    assert out.get("exit_code") is None
+    assert out.get("stalled") is True
+    assert "progress" in out
+
+
+def test_trace_literal_prompt_reads_first_user_message(tmp_path: Path) -> None:
+    trace = tmp_path / "round-1.jsonl"
+    trace.write_text(
+        '{"type":"queue-operation"}\n'
+        '{"type":"user","message":{"role":"user","content":"逐字提示词"}}\n'
+        '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}\n',
+        encoding="utf-8",
+    )
+    assert RUN.trace_literal_prompt(trace) == "逐字提示词"
+    assert RUN.trace_literal_prompt(tmp_path / "missing.jsonl") == ""
 
 
 def test_normalize_remote_keeps_repo_names_ending_in_git_chars() -> None:

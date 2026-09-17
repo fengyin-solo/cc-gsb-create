@@ -40,6 +40,11 @@ screencapture -x -o -v -V 12 -l <终端窗口号> /tmp/start.mov
 
 ## 本机实测过的事实，别重复踩
 
+- **屏幕睡着时窗口录制会假死**：`CGDisplayIsAsleep` 为 1 的时候，`screencapture -v` 和
+  `-v -V <秒>` 都会一直挂着、连输出文件都不建（实测挂满 25 秒仍未结束，SIGINT 也退不出来），
+  而同一时刻 `screencapture -x` 单张截图照样成功，所以只看截图会误判成权限没问题。
+  录屏前必须先用 `caffeinate -u -t <秒>` 把屏幕叫醒并按住；脚本里已经这么做了，
+  `screencapture` 超时不再无限等，超时就直接报错。
 - `screencapture -l <窗口号>` 录的是那个窗口自身的内容。**实测把窗口完全盖住，录出来仍是窗口自己的画面**，
   所以录制期间用户可以照常用电脑，只要被录的窗口不最小化、不改尺寸、不关掉。
 - `-V <秒>` 是定时录制，不需要手动停。实测录 3 秒得到 3.02 秒。
@@ -75,7 +80,8 @@ screencapture -x -o -v -V 12 -l <终端窗口号> /tmp/start.mov
   这一步必须在**提交推送之后**才有机会执行，依赖目录不会进产物 commit。
 - `serve_cmd`：在终端窗口里跑，`{port}` 会替换成分配到的端口。要同时起多个服务就写在一个
   shell 命令里（前端的端口由 `{port}` 决定，后端的固定端口写死在命令里）。
-- 支持的动作：`click`、`fill`、`press`、`wait`、`wait_for`，都需要 `selector`。
+- 支持的动作：`click`、`fill`、`set_files`（上传本地文件，写 `path` 或 `files`）、
+  `press`、`wait`、`wait_for`，除 `wait` 外都需要 `selector`。
 
 ## 停服务与收尾
 

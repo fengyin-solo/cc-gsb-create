@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -338,6 +339,35 @@ def remove_container(name: str) -> None:
         run_command([docker_binary(), "rm", "-f", name])
 
 
+def side_claude_pids(container: str) -> list[int]:
+    """容器里还在跑的 claude 进程号。"""
+    result = run_command([docker_binary(), "exec", container, "pgrep", "-x", "claude"])
+    return [int(x) for x in result.stdout.split() if x.strip().isdigit()]
+
+
+def kill_side_claude(container: str, *, timeout: float = 10.0) -> dict:
+    """停掉容器里残留的 claude。
+
+    一轮超时或中断后 claude 不会自己退出，它会继续改工作区，还会往共享的
+    round-1.exitcode 写退出码，让下一轮误判成已经跑完。所以每轮开跑前与超时后
+    都要显式清一次。
+    """
+    if not container_running(container):
+        return {"container": container, "killed": [], "note": "容器没在跑"}
+    pids = side_claude_pids(container)
+    if not pids:
+        return {"container": container, "killed": []}
+    run_command([docker_binary(), "exec", container, "pkill", "-TERM", "-x", "claude"])
+    deadline = time.time() + timeout
+    while time.time() < deadline and side_claude_pids(container):
+        time.sleep(0.5)
+    leftover = side_claude_pids(container)
+    if leftover:
+        run_command([docker_binary(), "exec", container, "pkill", "-KILL", "-x", "claude"])
+        time.sleep(1)
+    return {"container": container, "killed": pids, "forced": leftover}
+
+
 # ---------------------------------------------------------------- 其它
 
 def require_key_file(path_text: str | None) -> Path:
@@ -347,6 +377,63 @@ def require_key_file(path_text: str | None) -> Path:
     if "ANTHROPIC_AUTH_TOKEN" not in path.read_text(encoding="utf-8"):
         raise GsbError(f"{path} 里没有 ANTHROPIC_AUTH_TOKEN")
     return path
+
+
+DEFAULT_GATEWAY_URL = "https://llm.jzxhnh.com"
+
+
+def read_key_file(path: Path) -> str:
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("ANTHROPIC_AUTH_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def gateway_base_url(image: str) -> str:
+    """网关地址写在镜像的环境变量里，这里读出来用，读不到就退回默认值。"""
+    import json as _json
+
+    result = run_command([docker_binary(), "image", "inspect", image, "--format", "{{json .Config.Env}}"])
+    if result.returncode == 0 and result.stdout.strip():
+        try:
+            for item in _json.loads(result.stdout.strip()):
+                if str(item).startswith("ANTHROPIC_BASE_URL="):
+                    return str(item).split("=", 1)[1].strip().rstrip("/")
+        except Exception:
+            pass
+    return DEFAULT_GATEWAY_URL
+
+
+def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
+    """开跑前探活一次，把 key 失效 / 网关不可达挡在起容器之前。
+
+    2026-09-17 实测：key 被服务端删掉后，claude 会一直重试到把整轮烧完，
+    事后才发现是 401；网关 TLS 被重置时同理。所以先花一次 1 token 的调用问一句。
+    """
+    import urllib.error
+    import urllib.request
+
+    token = read_key_file(key_file)
+    if not token:
+        return {"ok": False, "reason": "key 文件里没有 ANTHROPIC_AUTH_TOKEN", "key_file": str(key_file)}
+    url = f"{gateway_base_url(image)}/v1/messages"
+    payload = json.dumps({"model": "auto_model/urm", "max_tokens": 1,
+                          "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
+    request = urllib.request.Request(url, data=payload, method="POST", headers={
+        "x-api-key": token,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return {"ok": True, "status": response.status, "url": url}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        reason = "key 失效" if exc.code in (401, 403) else "网关返回错误"
+        return {"ok": False, "status": exc.code, "reason": reason, "detail": body, "url": url}
+    except Exception as exc:  # noqa: BLE001 - 网络层什么都可能抛
+        return {"ok": False, "reason": "网关不可达", "detail": f"{type(exc).__name__}: {exc}"[:200],
+                "url": url}
 
 
 def ffmpeg_path() -> str:
