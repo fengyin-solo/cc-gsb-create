@@ -32,5 +32,16 @@
 - `gsb_reason.py todo --execute` 把待办分三类：缺理由 / 事实卡过期 / 被闸门拦下。
 - runner 每次 `--execute` 在日志开头打脚本指纹，`heartbeat.json` 与批次结果里也带一份。
 
+## 2026-09-18 证据锚点与逐句复核
+
+- `facts.json` 产出 `anchors`（`A.diff` / `A.trace` / `A.startup` 与 B 侧同理），
+  理由只能用锚点里的素材；`reason.json` 要写 `依据`，列明用到哪几个锚点。
+- `check` 会核：`依据` 里的锚点存在，理由里出现的文件名与命令能在引用的锚点里找到出处。
+- `gsb_reason.py review --execute`（可加 `--llm`）逐句复核，落
+  `verify/round-1.reason-review.json`；抓第一人称与核对动作（我、实测、重新拉一份、跑了一遍）、
+  验收现场口径、以及素材里找不到出处的对象。可疑句不为 0 不许写表、不许提交，
+  确实跑不动用 `--skip-review` 显式跳过。
+- 禁写清单与正反例进了 `gsb_reason.py brief` 的输出，写之前先看一遍。
+
 写文案前先看 [references/gsb-reason.md](references/gsb-reason.md)，录屏前先看
 [references/recording.md](references/recording.md)。

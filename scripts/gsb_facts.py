@@ -27,6 +27,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsb_common as C  # noqa: E402
 
 
+ANCHOR_DIFF_FILES = 60
+ANCHOR_TRACE_TARGETS = 120
+ANCHOR_FAILURES = 8
+
 EXIT_CODE_RE = re.compile(r"[Ee]xit\s*(?:code|码)\s*[:：=]?\s*(-?\d+)")
 ENV_NOISE_THRESHOLD = 3   # 动手改代码之前反复撞环境报错到这个数，这条运行就不适合写文案
 
@@ -54,12 +58,17 @@ def _result_text(item: dict) -> str:
 
 
 def summarize_trace(path: Path) -> dict:
-    """数本轮切片里的工具调用与失败调用，并留下可核对的命令、改动与验证记录。"""
+    """数本轮切片里的工具调用与失败调用，并留下可核对的命令、改动、验证与行为线索。
+
+    `commands` / `edits` / `reads` / `verification` / `env_noise` 是逐句对账用的索引，
+    `targets` 是给证据锚点用的行为线索；计数只给验收人看，写理由时不许抄。
+    """
     counts: dict[str, int] = {}
     failures: list[dict] = []
     commands: list[dict] = []
     edits: list[dict] = []
     reads: list[dict] = []
+    targets: list[str] = []
     events = 0
     failed_ids: set[str] = set()
     tool_use_ids: dict[str, str] = {}
@@ -99,6 +108,8 @@ def summarize_trace(path: Path) -> dict:
                     target = str(payload.get("file_path") or payload.get("command") or payload.get("pattern") or "")
                 if target:
                     tool_use_ids[tool_id] = f"{name}: {target[:120]}"
+                    if len(targets) < ANCHOR_TRACE_TARGETS:
+                        targets.append(f"{name}: {target[:160]}")
                 if name == "Bash" and isinstance(payload, dict) and payload.get("command"):
                     entry = {"command": str(payload["command"])[:200], "exit_code": None,
                              "is_error": None}
@@ -162,6 +173,50 @@ def summarize_trace(path: Path) -> dict:
             "samples": env_noise[:3],
             "heavy": len(env_noise) >= ENV_NOISE_THRESHOLD,
         },
+        "targets": targets,
+    }
+
+
+def anchor_block(side: str, data: dict) -> dict:
+    """把这一侧可写进理由的素材整理成带编号的锚点。
+
+    只有三处能当素材：产物 diff、这轮轨迹里的行为线索、启动复核结果。
+    录屏相关的字段一律不进锚点，写理由时也就引用不到。
+    """
+    diff = data.get("diff") or {}
+    files = diff.get("files") or []
+    diff_text = "；".join(f"{item.get('change')} {item.get('path')}"
+                        for item in files[:ANCHOR_DIFF_FILES])
+    # 增删行数不进锚点：理由里本来就不许写，放进来只会引导写手抄
+
+    summary = data.get("trace_summary") or {}
+    targets = [str(item) for item in summary.get("targets") or []]
+    trace_text = "；".join(targets)
+    failures = summary.get("failures") or []
+    if failures:
+        trace_text += ("；" if trace_text else "") + "失败原文：" + "；".join(
+            str(item.get("error", ""))[:200] for item in failures[:ANCHOR_FAILURES])
+
+    startup = data.get("startup") or {}
+    parts = []
+    if startup.get("command"):
+        parts.append(f"启动命令 {startup['command']}")
+    if startup.get("listening") is not None:
+        parts.append(f"监听 {startup['listening']}")
+    if startup.get("startup_failed"):
+        parts.append(f"启动失败 {startup['startup_failed']}")
+    if startup.get("page_error"):
+        parts.append(f"页面报错 {startup['page_error']}")
+    if startup.get("setup_rc") is not None:
+        parts.append(f"装依赖与初始化退出码 {startup['setup_rc']}")
+    if startup.get("detail"):
+        parts.append(f"明细 {startup['detail']}")
+    startup_text = "；".join(parts)
+
+    return {
+        f"{side}.diff": {"kind": "diff", "text": diff_text[:6000]},
+        f"{side}.trace": {"kind": "trace", "text": trace_text[:9000]},
+        f"{side}.startup": {"kind": "startup", "text": startup_text[:3000]},
     }
 
 
@@ -270,7 +325,9 @@ def build_facts(parent: Path, task: dict) -> dict:
         "recording_usage": "仅验收取证，禁止写进 GSB 理由与备注",
         "startup_usage": "启动复核结果，可以写成产物的性质，不许写成录制或验收时发生的事",
         "evidence_fingerprint": evidence_fingerprint(parent, task),
+        "anchor_usage": "写理由时只能引用这里的锚点，reason.json 的 依据 字段要列出用到的锚点编号",
     }
+    anchors: dict = {}
     for side in C.SIDES:
         runs = C.side_dir(parent, folder, side, "runs")
         traces = C.side_dir(parent, folder, side, "traces")
@@ -288,6 +345,8 @@ def build_facts(parent: Path, task: dict) -> dict:
             "recording": C.read_json(C.side_dir(parent, folder, side, "records") / "recording.json", {}) or {},
             "startup": startup_summary(parent, folder, side),
         }
+        anchors.update(anchor_block(side, record[side]))
+    record["anchors"] = anchors
     return record
 
 

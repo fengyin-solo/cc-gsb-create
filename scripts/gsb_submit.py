@@ -512,7 +512,7 @@ def cmd_preview(args) -> None:
             report.append({"编号": number, "跳过": "数据状态是废弃"})
             continue
         data, problems, uploads = build_payload(row, fields)
-        record_problems = R.validate_row(parent, row)
+        record_problems = R.validate_row(parent, row, require_review=not getattr(args, "skip_review", False))
         if local_status(row):
             record_problems.append(f"本地已记提交状态: {local_status(row)}")
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
@@ -533,10 +533,10 @@ def cmd_preview(args) -> None:
 
 
 def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str, schema: dict,
-               *, execute: bool, poll: bool) -> dict:
+               *, execute: bool, poll: bool, require_review: bool = True) -> dict:
     number = row.get("编号")
     data, problems, uploads = build_payload(row, fields)
-    problems.extend(R.validate_row(parent, row))
+    problems.extend(R.validate_row(parent, row, require_review=require_review))
     if problems:
         return {"编号": number, "ok": False, "stage": "local-check", "problems": problems}
     if local_status(row):
@@ -609,7 +609,9 @@ def cmd_submit(args) -> None:
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "平台上已有同 Session 的记录"})
             continue
-        result = submit_one(api, parent, row, fields, fingerprint, schema, execute=args.execute, poll=not args.no_poll)
+        result = submit_one(api, parent, row, fields, fingerprint, schema, execute=args.execute,
+                            poll=not args.no_poll,
+                            require_review=not getattr(args, "skip_review", False))
         results.append(result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
@@ -666,7 +668,8 @@ def cmd_fix(args) -> None:
             results.append({"编号": number, "ok": False, "stage": "detail", "detail": field_errors(detail)})
             continue
         data, problems, uploads = build_payload(row, fields)
-        problems.extend(R.validate_row(parent, row))
+        problems.extend(R.validate_row(parent, row,
+                                       require_review=not getattr(args, "skip_review", False)))
         if problems:
             results.append({"编号": number, "ok": False, "stage": "local-check", "problems": problems})
             continue
@@ -721,6 +724,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--confirm", default="")
         p.add_argument("--poll-timeout", type=float, default=900)
         p.add_argument("--no-poll", action="store_true")
+        if name in ("preview", "submit", "fix"):
+            p.add_argument("--skip-review", action="store_true",
+                           help="跳过 GSB 理由逐句复核闸门，只在复核跑不动时用")
         if name == "fix":
             p.add_argument("--reupload", action="store_true", help="轨迹与录屏也从本地文件重传")
     return parser

@@ -73,10 +73,13 @@ python3 scripts/gsb_recorder.py check --parent "$PARENT"
 # 5) 机械取证，再按事实卡写对比文案；重录或重跑过就先重跑 facts，否则 check 会报事实卡过期
 python3 scripts/gsb_facts.py --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
-# 读 verify/round-1.facts.json 与 verify/round-1.reason-brief.json，把文案写进
-# <任务目录>/verify/round-1.reason.json，格式 {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": ""}
+# 只用 facts.json 的 anchors 当素材（A.diff / A.trace / A.startup），把文案写进
+# <任务目录>/verify/round-1.reason.json，格式
+# {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
+# 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
+python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
 
 # 6) 写本地结果表
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
@@ -131,7 +134,8 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 文件 | 谁写 | 内容 |
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
-| `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`，理由 200 到 500 汉字，只写模型运行差异 |
+| `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`，理由 200 到 500 汉字，只写模型运行差异 |
+| `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
 
 `pipeline` 每跑完一条会顺手写 `runs/reason-todo.json`，`gsb_reason.py todo --execute`
@@ -167,8 +171,10 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 录屏可复现 | `gsb_recorder.py run` | 只起服务、只点界面，不改代码不改配置；失败不覆盖已有合格录屏，现场落 `attempts/` |
 | 环境噪声 | `gsb_reason.py check` | 动手改代码前反复撞网络/依赖报错、或 setup 没过：这条按无效轮重跑，不写理由 |
 | 证据指纹 | `gsb_reason.py check`、`gsb_result.py validate` | 轨迹、产物 commit、启动结果、录屏分段变过就先重跑 `gsb_facts.py --execute` |
+| 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
 | 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；同一项目最多一条理由围绕初始环境问题 |
+| 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
 

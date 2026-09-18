@@ -530,6 +530,49 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
                 "url": url}
 
 
+def call_model(prompt: str, *, key_file: Path | str | None = None, model: str = "auto_model/urm",
+               max_tokens: int = 2000, timeout: int = 180) -> dict:
+    """问一次网关里的模型，只给本地复核这类辅助判断用。
+
+    GSB 理由仍然由跑 skill 的模型自己写，这里只做逐句判定，所以失败一律返回
+    ok=False 让调用方退回规则模式，不抛异常、不重试。
+    """
+    import urllib.error
+    import urllib.request
+
+    path = Path(key_file).expanduser() if key_file else Path(DEFAULT_KEY_FILE).expanduser()
+    if not path.exists():
+        return {"ok": False, "reason": f"没有网关 key 文件 {path}"}
+    token = read_key_file(path)
+    if not token:
+        return {"ok": False, "reason": f"{path} 里没有 ANTHROPIC_AUTH_TOKEN"}
+    base = os.environ.get("GSB_GATEWAY_URL", DEFAULT_GATEWAY_URL).rstrip("/")
+    payload = json.dumps({
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode("utf-8")
+    request = urllib.request.Request(f"{base}/v1/messages", data=payload, method="POST", headers={
+        "x-api-key": token,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "status": exc.code, "reason": "网关返回错误",
+                "detail": exc.read().decode("utf-8", "replace")[:300]}
+    except Exception as exc:  # noqa: BLE001 - 网络层什么都可能抛
+        return {"ok": False, "reason": "网关不可达",
+                "detail": f"{type(exc).__name__}: {exc}"[:200]}
+    if not isinstance(body, dict):
+        return {"ok": False, "reason": "网关返回的不是 JSON 对象"}
+    texts = [str(item.get("text", "")) for item in body.get("content") or []
+             if isinstance(item, dict)]
+    return {"ok": True, "text": "".join(texts).strip(), "model": body.get("model", model)}
+
+
 def ffmpeg_path() -> str:
     env = os.environ.get("GSB_FFMPEG")
     if env and Path(env).exists():
