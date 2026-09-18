@@ -23,6 +23,7 @@ import gsb_recorder as REC  # noqa: E402
 import gsb_reason as R  # noqa: E402
 import gsb_result as RES  # noqa: E402
 import gsb_runner as RUN  # noqa: E402
+import gsb_preview as PREV  # noqa: E402
 import gsb_submit as SUB  # noqa: E402
 
 
@@ -172,7 +173,7 @@ def test_reason_accepts_plain_spoken_tone() -> None:
         "新按钮露在外面，点开就能存书签。B 没管这块，工具条还在原位，"
         "新加的按钮整个压在数据名底下，点下去没有反应，后面的导入导出也就用不上。"
         "A 另外给存储和状态各补了测试，还把用法写进用户手册。B 没有测试，"
-        "改动集中在组件与存储层，提交面更小。过程上 A 在补测试时撞到过一次类型报错，"
+        "改动集中在组件与存储层，改动面更小。过程上 A 在补测试时撞到过一次类型报错，"
         "那条命令报错退出，后来自己改好了。B 有一次列目录的命令报错，"
         "也有几次卡在找不到待替换的字符串。"
         "功能和代码量两边差不多，但入口被挡住就等于不可用，所以选 A。"
@@ -1565,6 +1566,37 @@ def test_reason_blocks_self_narration() -> None:
         assert any("第一人称" in p or "核对、复核动作" in p for p in problems), text
 
 
+def test_reason_blocks_version_control_wording() -> None:
+    """交付物只写产物本身：提交、推送、仓库、快照这些版本控制口径不许进文案。"""
+    cases = [
+        "B 的提交里带上了 links.db-wal 与 links.db-shm。",
+        "A 把 backend/data/links.db 一起提交了，还把仓库里那份文件删掉。",
+        "B 还改了 backend/utils/link-checker.js 并提交了数据库快照。",
+        "改动都带进了 commit，push 之后就没动过。",
+    ]
+    for text in cases:
+        problems = R.check_one(GOOD_REASON + text, "A 更好")
+        assert any("版本控制口径" in p for p in problems), text
+
+    clean = "B 的产物里带着 links.db-wal 与 links.db-shm 两个数据文件，A 的产物里只有源码。"
+    assert not any("版本控制口径" in p for p in R.check_one(GOOD_REASON + clean, "A 更好"))
+
+
+def test_reason_blocks_dependency_lock_files() -> None:
+    """package-lock.json 这类锁定文件是装依赖生成的，不算功能改动，产物描述里不提。"""
+    cases = [
+        "B 的产物里混进了 links.db-wal 与 frontend/package-lock.json。",
+        "差别在 B 的 lockfile 少了三十九行。",
+        "两边都动了 package-lock.json，A 没有。",
+    ]
+    for text in cases:
+        problems = R.check_one(GOOD_REASON + text, "A 更好")
+        assert any("依赖锁定文件" in p for p in problems), text
+
+    clean = "B 的产物里混进了 links.db-wal 与 links.db-shm 两个数据文件；package.json 多了两个脚本。"
+    assert not any("依赖锁定文件" in p for p in R.check_one(GOOD_REASON + clean, "A 更好"))
+
+
 def test_reason_requires_declared_anchors(tmp_path: Path) -> None:
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
@@ -1624,3 +1656,70 @@ def test_validate_row_requires_review(tmp_path: Path) -> None:
     problems = RES.validate_row(parent, row)
     assert any("逐句复核" in p for p in problems)
     assert RES.validate_row(parent, row, require_review=False) == []
+
+
+def test_preview_renders_result_page(tmp_path: Path) -> None:
+    """预览页：一条数据一张卡，录屏走相对路径，结论、理由、产物链接都在。"""
+    import openpyxl
+
+    parent = tmp_path / "parent"
+    folder = "99000036-feature-6"
+    for sub in ("traces/A", "traces/B", "records/A", "records/B"):
+        (parent / folder / sub).mkdir(parents=True, exist_ok=True)
+    header = ["编号", "子文件夹名称", "User Prompt", "任务类型", "任务难度",
+              "A-SessionID", "A-轨迹文件", "A-产物快照", "A-运行录屏",
+              "B-SessionID", "B-轨迹文件", "B-产物快照", "B-运行录屏",
+              "GSB 结论", "GSB 理由", "备注", "数据状态", "更新时间", "提交状态"]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "gsb"
+    ws.append(header)
+    ws.append([6, folder, "给导航加会话状态", "功能迭代", "困难",
+               "sess-a", str(parent / folder / "traces/A/round-1.jsonl"),
+               "https://github.com/x/y/commit/abc", str(parent / folder / "records/A/recording.mp4"),
+               "sess-b", str(parent / folder / "traces/B/round-1.jsonl"),
+               "https://github.com/x/y/commit/def", str(parent / folder / "records/B/recording.mp4"),
+               "A 更好", "A 的产物里带着数据库文件，B 的产物里只有源码。", "备注一句",
+               "有效", "2026-09-18T00:00:00+08:00", ""])
+    wb.save(parent / C.RESULT_NAME)
+
+    page = PREV.build_page(parent)
+    text = page.read_text(encoding="utf-8")
+    assert "#6" in text and folder in text
+    assert "A 的产物里带着数据库文件" in text
+    assert 'src="99000036-feature-6/records/A/recording.mp4"' in text
+    assert "https://github.com/x/y/commit/abc" in text
+    assert "总条数：1" in text
+
+
+def test_preview_server_supports_http_range(tmp_path: Path) -> None:
+    """录屏能拖进度条的前提：静态服务对 Range 请求回 206，而不是整份 200。"""
+    import socket
+    import threading
+    import urllib.request
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    clip = parent / "clip.mp4"
+    clip.write_bytes(b"0123456789" * 100)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = PREV.PreviewServer(
+        ("127.0.0.1", port),
+        lambda *args, **kwargs: PREV.RangeRequestHandler(*args, directory=str(parent), **kwargs))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/clip.mp4",
+                                         headers={"Range": "bytes=100-199"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = response.read()
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 100-199/{clip.stat().st_size}"
+            assert response.headers["Accept-Ranges"] == "bytes"
+            assert len(body) == 100
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

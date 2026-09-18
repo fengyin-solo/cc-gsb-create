@@ -53,6 +53,18 @@ HARNESS_TERMS = ["容器里", "容器内", "容器中", "容器环境", "镜像�
 HARNESS_EN_WORDS = ["docker", "container", "harness"]
 HARNESS_EN_PATTERNS = [(word, _word(word)) for word in HARNESS_EN_WORDS]
 
+# 版本控制相关的话不是模型运行也不是产出物：交付物就是产物本身，
+# 不写提交、推送、仓库、快照这些版本控制口径。
+VCS_TERMS = ["提交", "推送", "仓库", "快照"]
+VCS_EN_WORDS = ["git", "commit", "push", "pr"]
+VCS_EN_PATTERNS = [(word, _word(word)) for word in VCS_EN_WORDS]
+
+# 依赖锁定文件是装依赖时自动生成的，不是功能改动，产物描述里不用提它
+DEP_LOCK_PATTERN = re.compile(
+    r"(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|"
+    r"Pipfile\.lock|composer\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|lockfile)",
+    re.IGNORECASE)
+
 # 轨迹里的机械统计：一看就是对着文件数出来的，不许进文案
 TRACE_METRIC_TERMS = ["工具调用", "调用次数", "失败调用", "工具次数", "事件数", "轨迹",
                       "jsonl", "session_id", "SessionID", "token"]
@@ -112,7 +124,10 @@ ACTION_CLAIMS = [
 ]
 
 FILE_EVIDENCE_RE = re.compile(
-    r"[\w./\-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml)")
+    # 长的后缀要排在前面，否则 package-lock.json 会被 .js 先截走，
+    # 再去产物 diff 里找 frontend/package-lock.js 就找不到了。
+    r"[\w./\-]+\.(?:json|tsx|jsx|js|ts|vue|py|go|java|md|css|scss|html|sh|sql|yml|yaml)"
+    r"(?![A-Za-z0-9])")
 
 FILE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:文件|源文件)")
 CASE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:场景|用例|测试用例)")
@@ -592,6 +607,17 @@ def forbidden_style_problems(text: str, *, for_reason: bool = True) -> list[str]
     if harness:
         problems.append(
             f"出现跑题环境词（容器、镜像这类 harness 的词不是模型差异）: {'、'.join(harness)}"
+        )
+    vcs = sorted({term for term in VCS_TERMS if term in text}
+                 | {word for word, pattern in VCS_EN_PATTERNS if pattern.search(text)})
+    if vcs:
+        problems.append(
+            f"出现版本控制口径的词（交付物只写产物本身，不写提交、推送、仓库、快照）: {'、'.join(vcs)}"
+        )
+    lock = DEP_LOCK_PATTERN.search(text)
+    if lock:
+        problems.append(
+            f"提到依赖锁定文件（{lock.group(0)} 这类是装依赖生成的，不是功能改动，产物描述里不用提）"
         )
     for pattern, label in RECORDING_PATTERNS:
         found = pattern.search(text)

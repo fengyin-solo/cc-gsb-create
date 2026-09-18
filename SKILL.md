@@ -85,6 +85,9 @@ python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --exe
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
   --execute --confirm APPEND
 python3 scripts/gsb_result.py validate --parent "$PARENT"
+
+# 7) 想看这批数据长什么样：渲染预览页 + 起本地服务（细节见「预览验收数据」一节）
+python3 scripts/gsb_preview.py run --parent "$PARENT" --port 8899 --detach
 ```
 
 批量用一条流水线，它把跑题、收轨迹、推送、录屏、事实卡串起来，谁先跑完谁先走完自己那一条，
@@ -104,6 +107,27 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
 ```
+
+## 预览验收数据（本地页面）
+
+用户说「预览验收数据」「把结果表打开看看」「我要看这批数据」这类话时，直接跑：
+
+```bash
+python3 scripts/gsb_preview.py run --parent "$PARENT" --port 8899 --detach
+# 只看一部分：加 --range 6-23；只想刷新 HTML 不起服务：gsb_preview.py render
+python3 scripts/gsb_preview.py stop --parent "$PARENT"      # 关掉预览服务
+```
+
+它把 `solo-gsb-result.xlsx` 渲染成 `<父目录>/solo-gsb-result.html`：一条数据一张卡，卡片上是
+编号／目录／任务类型／难度／结论／数据状态，题面可展开，A、B 两侧并排给出 SessionID、轨迹文件
+链接、产物链接与**可直接播放的录屏**，再下面是完整的 GSB 理由（带复制）与备注；顶部能按结论／
+任务类型／数据状态筛选，能全文搜，能切编号升降序。渲染完在 127.0.0.1 上起一个**带 HTTP Range**
+的静态服务并打印地址，拿到地址后用内置浏览器打开并标成交付页，别让用户自己去拼路径。
+
+页面里的录屏用相对路径，双击 HTML（`file://`）也能看；但**预览必须走这个脚本起的服务**：
+`python3 -m http.server` 不支持 Range，浏览器会把录屏当成不可跳转的资源，进度条点了不动。
+结果表加了行就重跑一次 `run`／`render` 刷新页面；服务信息（pid、端口、地址）落在
+`runs/gsb-preview.json`，`stop` 用它的 pid 收干净。细节见 [references/preview.md](references/preview.md)。
 
 ## 可选：提交到 SOLO-QA（只在用户明确要求时做）
 
@@ -191,6 +215,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 - 项目级运行环境与 `.gsb-runtime` 契约：[references/project-runtime.md](references/project-runtime.md)
 - 对比分析与 GSB 理由写法、风格闸门：[references/gsb-reason.md](references/gsb-reason.md)
 - 本地结果表字段契约：[references/result-workbook.md](references/result-workbook.md)
+- 验收数据预览页与本地服务：[references/preview.md](references/preview.md)
 - SOLO-QA GSB 提交接口、字段映射与质检规则码：[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)
 
 ## 自测

@@ -204,8 +204,30 @@ def stop_service(tty: str, port: int, *, timeout: float = 10.0, shell_pid: int =
                 forced.append(pid)
             except ProcessLookupError:
                 pass
+    # 第一遍杀完还会剩新拉起的子进程（例如 vite 起完再拉 esbuild），再按同一限定范围收一遍。
+    # 传了 shell_pid 就只收它的后代，别把 shell 一起杀了，那个窗口要随干净退出自己关。
+    for _ in range(3):
+        if shell_pid:
+            rest = sorted(pid for pid in _descendants(shell_pid) if _pid_alive(pid))
+        else:
+            rest = [int(x) for x in C.run_command(["ps", "-t", tty, "-o", "pid="]).stdout.split()
+                    if x.strip().isdigit()]
+        if not rest:
+            break
+        for pid in rest:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                forced.append(pid)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.5)
+    if shell_pid:
+        leftovers = sorted(pid for pid in _descendants(shell_pid) if _pid_alive(pid))
+    else:
+        leftovers = [int(x) for x in C.run_command(["ps", "-t", tty, "-o", "pid="]).stdout.split()
+                     if x.strip().isdigit()]
     return {"stopped": pids, "forced": forced, "tty": tty, "shell_kept": shell_pid,
-            "port_released": not port_in_use(port)}
+            "leftovers": leftovers, "port_released": not port_in_use(port)}
 
 
 def port_in_use(port: int) -> bool:
@@ -499,12 +521,49 @@ def close_terminal_window(as_window_id: str | None, *, token: str = "", attempts
             osascript(f'tell application "{terminal_app}" to try\n'
                       f'  close {ref} saving no\n'
                       "end try")
+        # 窗口里还有进程在跑时，Terminal 会弹「要终止正在运行的进程吗」的 sheet，
+        # close 就一直挂着不生效；把它点掉，窗口才会真的关。
+        dismiss_close_sheet(terminal_app)
         deadline = time.time() + 5
         while time.time() < deadline:
             if target not in apple_window_ids(terminal_app):
                 return True
             time.sleep(0.5)
     return False
+
+
+def dismiss_close_sheet(app_name: str) -> int:
+    """点掉 Terminal 关窗口时弹出的「终止正在运行的进程」确认 sheet。"""
+    script = f'''
+tell application "System Events" to tell process "{app_name}"
+  set hits to 0
+  repeat with w in windows
+    try
+      if exists sheet 1 of w then
+        try
+          click button "终止" of sheet 1 of w
+          set hits to hits + 1
+        on error
+          try
+            click button "Terminate" of sheet 1 of w
+            set hits to hits + 1
+          on error
+            try
+              click button 2 of sheet 1 of w
+              set hits to hits + 1
+            end try
+          end try
+        end try
+      end if
+    end try
+  end repeat
+  return hits
+end tell'''
+    raw = osascript(script)
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
 
 
 def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
@@ -523,22 +582,13 @@ def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
         page.goto(url, wait_until="load", timeout=60000)
         page.wait_for_timeout(1200)
         for step in steps or []:
-            action = step.get("action")
-            if action == "click":
-                page.click(step["selector"], timeout=15000)
-            elif action == "fill":
-                page.fill(step["selector"], step.get("text", ""), timeout=15000)
-            elif action in ("set_files", "upload"):
-                files = step.get("files") or step.get("path") or step.get("text") or ""
-                if isinstance(files, str):
-                    files = [files]
-                page.set_input_files(step["selector"], files, timeout=15000)
-            elif action == "press":
-                page.press(step.get("selector", "body"), step.get("key", "Enter"))
-            elif action == "wait":
-                page.wait_for_timeout(int(step.get("ms", 1000)))
-            elif action == "wait_for":
-                page.wait_for_selector(step["selector"], timeout=int(step.get("timeout", 20000)))
+            # 标了 optional 的步骤失败只跳过这一步，不把整段页面录像丢掉：
+            # 方案里常写多套选择器兜底 A/B 两种实现，命中不了的那套本来就该跳过。
+            try:
+                _run_step(page, step)
+            except Exception:
+                if not step.get("optional"):
+                    raise
             page.wait_for_timeout(600)
         page.wait_for_timeout(1200)
         elapsed = time.time() - started
@@ -550,6 +600,25 @@ def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
     target = out_dir / "page.webm"
     shutil.move(video, target)
     return target
+
+
+def _run_step(page, step: dict) -> None:
+    action = step.get("action")
+    if action == "click":
+        page.click(step["selector"], timeout=15000)
+    elif action == "fill":
+        page.fill(step["selector"], step.get("text", ""), timeout=15000)
+    elif action in ("set_files", "upload"):
+        files = step.get("files") or step.get("path") or step.get("text") or ""
+        if isinstance(files, str):
+            files = [files]
+        page.set_input_files(step["selector"], files, timeout=15000)
+    elif action == "press":
+        page.press(step.get("selector", "body"), step.get("key", "Enter"))
+    elif action == "wait":
+        page.wait_for_timeout(int(step.get("ms", 1000)))
+    elif action == "wait_for":
+        page.wait_for_selector(step["selector"], timeout=int(step.get("timeout", 20000)))
 
 
 def normalize(source: Path, target: Path, max_seconds: float | None = None,

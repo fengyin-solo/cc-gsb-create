@@ -104,6 +104,11 @@ def load_attempts(parent: Path, folder: str, side: str) -> list[dict]:
     if not path.exists():
         # 旧数据只有 state.json 里的 attempts，读出来当历史，别显示成 0 轮
         legacy = load_side_state(parent, folder, side).get("attempts") or []
+        if isinstance(legacy, int):
+            # 更旧的一版把 attempts 写成一个计数，没有明细，按次数还原成占位记录
+            return [{"attempt": index + 1, "legacy": True} for index in range(legacy)]
+        if not isinstance(legacy, list):
+            return []
         return [item for item in legacy if isinstance(item, dict)]
     records = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():

@@ -1,5 +1,23 @@
 # 变更记录
 
+## 2026-09-18 理由口径补充
+
+- 理由与备注里不许出现版本控制口径：提交、推送、仓库、快照、git、commit、push；交付物只写产物本身。
+- 依赖锁定文件（package-lock.json、yarn.lock、go.sum、Cargo.lock 等）是装依赖生成的，不是功能改动，
+  产物描述里不用提；`gsb_reason.py check` 会拦这两类写法。
+
+## 2026-09-18 新增验收数据预览
+
+- 新增 `scripts/gsb_preview.py`：把 `solo-gsb-result.xlsx` 渲染成单文件
+  `<父目录>/solo-gsb-result.html`，并起一个**带 HTTP Range** 的本地静态服务供用户查看。
+  命令：`run --parent <P> [--port 8899] [--detach] [--range 6-23]`、`render`、`stop`。
+- 页面一条数据一张卡：题面、A/B 两侧的 SessionID／轨迹／产物链接／内嵌录屏、GSB 理由与备注、
+  结论与数据状态；支持全文搜索、按结论／任务类型／数据状态筛选、编号排序、一键展开题面、复制理由。
+- 用户说「预览验收数据」时按此执行：起服务 → 拿地址 → 内置浏览器打开并标为交付页。
+  细节见 [references/preview.md](references/preview.md)。
+- 别再退回 `python3 -m http.server`：它不支持 Range，录屏会被浏览器当成不可跳转资源，
+  进度条点了不动。服务信息落在 `runs/gsb-preview.json`，用 `stop` 收进程。
+
 ## 2026-09-18 闸门收紧（标注同学必读）
 
 这一轮按 QA 反馈的 5 类问题数据加了闸门。写文案和录屏时最直观的变化：
