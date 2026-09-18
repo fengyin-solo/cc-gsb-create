@@ -18,11 +18,43 @@
 产物起不来就按事实写进理由，不是等它被修好再录一遍；确实要重录得显式加
 `--retry-startup-failed`。
 
+重录不会覆盖已有的合格录屏：新的一版先录到 `recording.new.mp4`，验完才替换
+`recording.mp4`；这一版没录到东西时，旧录屏原样保留，失败现场写进
+`records/<侧>/attempts/<时间>.json`（最新一次同时写 `attempts/latest.json`）。
+`gsb_recorder.py check` 会把缺页面段、启动段太短、启动段没录到就绪时刻、上次重录失败
+都列出来，另外把没有两段记录的老格式录屏标成 `old_format` 提醒重录（重录用 `--force`，
+产物起不来的那侧要显式加 `--retry-startup-failed`）。
+
+**已提交的记录冻结**：结果表里写了提交状态的编号不再自动重录、重写或重新取证；
+要动得先清掉表里的提交状态，或者显式加 `--force`。理由校验对这类记录也只查风格，
+不再要求重跑事实卡（平台那份证据不能换）。
+
+## 开跑前先体检
+
+```bash
+python3 scripts/gsb_recorder.py doctor
+```
+
+一次把缺的东西说清：ffmpeg、playwright、终端开窗能力、屏幕录制权限、caffeinate、屏幕状态。
+`run --execute` 之前会自动跑一遍，没过就停下（确实要跳过加 `--skip-doctor`）。
+
+终端开窗有两条路：
+
+- `applescript`：`do script` 开窗再按窗口号录，需要把 Apple 事件发给 Terminal 的自动化权限；
+- `document`：写一个 `.terminal` 文档用 `open -a Terminal` 打开，**不需要自动化授权**，
+  本机就是走这条；
+- `--window-mode auto`（默认）先试前一条，失败自动退回后一条，日志里会写明用的是哪条。
+
 ## 硬约束
 
 - 分辨率 1280×720，编码 H.264 + yuv420p，时长 90 秒以内。
 - 画面里只允许出现终端窗口与产品页面，不许把桌面、聊天软件、通知录进去。
-- 内容包含启动与一次简单功能运行，演示步骤 1~2 步。
+- 内容必须包含两段：终端启动（一直录到服务就绪，或者录到启动失败的报错）
+  与页面上的功能运行。服务起得来却没有页面段的录屏直接判不合格。
+- 启动段至少录 10 秒、压完不超过 50 秒；启动慢的按比例快放，就绪那一刻不能丢。
+  收上来的启动段短于 8 秒判不合格；启动等待上限默认 150 秒，到点还没监听就按启动失败录。
+- 页面段最少 8 秒，超 90 秒时压页面段，绝不在超时的时侯把页面段整段丢掉。
+- 演示步骤 1~2 步。
 - 两次录制都用同一套步骤，便于对比。
 
 ## 失败隔离与时间上限
@@ -48,7 +80,7 @@ python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both 
 python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both \
   --retry-failed --execute --confirm RECORD
 
-# 检查哪些侧还缺 / 尺寸时长不合格 / 上次失败原因
+# 检查哪些侧还缺 / 尺寸时长不合格 / 缺页面段 / 启动段太短 / 没录到就绪 / 上次重录失败
 python3 scripts/gsb_recorder.py check --parent "$PARENT"
 ```
 
@@ -58,11 +90,21 @@ python3 scripts/gsb_recorder.py check --parent "$PARENT"
 
 ### 第一段：终端启动
 
-开一个终端窗口跑项目启动命令，用窗口录制抓这一段：
+开一个终端窗口跑项目启动命令，用窗口录制抓这一段。录制不再按固定秒数掐断，
+而是一边录一边探端口：端口起来后再多录 2 秒把就绪日志收进去，起不来就录到等待上限。
+这样启动成功的 done 与启动失败的报错都在画面里，不会只录到前半截。
 
 ```bash
-screencapture -x -o -v -V 12 -l <终端窗口号> /tmp/start.mov
+# 脚本里做的事：起 screencapture -v，端口就绪或等到上限后发 SIGINT 收尾
+screencapture -x -o -v -l <终端窗口号> /tmp/start.mov
 ```
+
+启动段超过 50 秒的按比例快放压到 50 秒以内，页面演示段照旧完整保留。
+如果自适应录制拿不到文件（个别环境里 `screencapture -v` 收尾异常），
+加 `--terminal-mode fixed` 退回按固定秒数定时录制；这条只影响录法，不改产物。
+
+窗口录制优先用 AppleScript 操作 Terminal（要自动化权限），没有授权就自动退回
+`.terminal` 文档方式；`gsb_recorder.py doctor` 会先告诉你走哪条路。
 
 ### 第二段：页面功能演示
 
@@ -74,13 +116,15 @@ screencapture -x -o -v -V 12 -l <终端窗口号> /tmp/start.mov
 两段合并成一个文件，统一到 720p：
 
 ```bash
-<ffmpeg> -y -i start.mov -vf scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:-1:-1 \
+# 启动段慢的话先按比例快放（setpts），整段仍在 50 秒以内，就绪那一刻不丢
+<ffmpeg> -y -i start.mov -vf setpts=PTS/<ratio>,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:-1:-1 \
   -r 30 -c:v libx264 -pix_fmt yuv420p /tmp/start-720p.mp4
-# 页面段同样处理，然后
-<ffmpeg> -y -f concat -safe 0 -i list.txt -c copy records/A/recording.mp4
+# 页面段按 90 秒减去启动段后的余额裁，然后两段拼起来
+<ffmpeg> -y -f concat -safe 0 -i list.txt -c copy records/A/recording.new.mp4
 ```
 
-拼接后校验：时长 ≤ 90 秒、分辨率正好 1280×720。超时就把页面段的操作减到一步重录。
+拼接后校验：时长 ≤ 90 秒、分辨率正好 1280×720、两段都在（`gsb_recorder.py check`）。
+启动段与页面段都固定保留，超预算时先压启动段再压页面段，不做「丢掉页面段」这种截断。
 
 ## 本机实测过的事实，别重复踩
 
@@ -96,6 +140,10 @@ screencapture -x -o -v -V 12 -l <终端窗口号> /tmp/start.mov
 - Retina 屏上录制输出是点数的 2 倍：`-R 100,100,320,180` 得到 640×360 像素。
   要用区域录制凑 720p，就录 640×360 点。
 - 屏幕录制权限本机已具备（能读到窗口标题、录到真实画面）。换机器要重新授权。
+- 本机没有把 Apple 事件发给 Terminal 的授权（`-1743`），所以实际走的是
+  `.terminal` 文档 + `open -a Terminal` 这条路。2026-09-18 实测：文档方式下
+  `screencapture -v` 收到 SIGINT 会正常收尾落盘（录 6.58 秒得到 7.35 秒的文件），
+  自适应录制拿到的就绪时刻也能记进 `segments.ready_seconds`。
 - 本机没有 Homebrew。ffmpeg 用 `imageio-ffmpeg` 自带的静态二进制，
   `python3 -c "import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())"` 取路径。
 - 窗口号用 pyobjc 的 `Quartz.CGWindowListCopyWindowInfo` 枚举，按进程名与窗口标题筛。

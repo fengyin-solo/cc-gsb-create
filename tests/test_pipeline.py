@@ -32,6 +32,23 @@ def test_parse_range() -> None:
     assert C.parse_range("1-3，5~6") == [1, 2, 3, 5, 6]
 
 
+def test_docs_match_code_constants() -> None:
+    """文档里的口径必须和脚本常量一致，别让闸门和说明各写一份。"""
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    reason_doc = (SKILL / "references" / "gsb-reason.md").read_text(encoding="utf-8")
+    result_doc = (SKILL / "references" / "result-workbook.md").read_text(encoding="utf-8")
+    recording_doc = (SKILL / "references" / "recording.md").read_text(encoding="utf-8")
+    changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8")
+    span = f"{R.MIN_HAN} 到 {R.MAX_HAN}"
+    assert span in skill and span in reason_doc and span in result_doc and span in changelog
+    assert FACTS.ENV_NOISE_THRESHOLD == R.ENV_NOISE_THRESHOLD
+    assert "最多一条理由围绕初始环境问题" in reason_doc
+    assert f"短于 {REC.MIN_TERMINAL_SEGMENT} 秒判不合格" in recording_doc
+    assert f"{REC.STARTUP_WAIT_SECONDS} 秒" in recording_doc
+    assert f"{REC.TOTAL_MAX} 秒" in recording_doc
+    assert "脚本指纹" in (SKILL / "references" / "run-and-retry.md").read_text(encoding="utf-8")
+
+
 def test_code_understanding_is_skipped() -> None:
     assert C.is_skipped({"任务类型": "代码理解"})
     assert not C.is_skipped({"任务类型": "功能迭代"})
@@ -114,12 +131,16 @@ def test_reason_blocks_trace_mechanical_stats() -> None:
 
 
 def test_reason_allows_behavior_and_diff_stats() -> None:
-    """改写具体事件、写产物侧的增删量都放行。"""
+    """改写具体事件放行；文件数可以写，增删行数与退出码不许写。"""
     keep = GOOD_REASON.replace(
         "B 全程只读了文件没有跑过任何校验",
         "B 在同一个文件上反复重来、多次因为找不到待替换的字符串而报错，收尾没跑过校验",
     )
     assert R.check_one(keep, "A 更好") == []
+    lines = R.check_one(keep.replace("改动范围更小", "新增 40 行、删掉 12 行"), "A 更好")
+    assert any("增删行数" in p for p in lines)
+    exit_codes = R.check_one(keep.replace("改动范围更小", "一次命令退出码是 2"), "A 更好")
+    assert any("退出码" in p for p in exit_codes)
 
 
 def test_reason_blocks_implementation_inventory_tone() -> None:
@@ -152,7 +173,7 @@ def test_reason_accepts_plain_spoken_tone() -> None:
         "新加的按钮整个压在数据名底下，点下去没有反应，后面的导入导出也就用不上。"
         "A 另外给存储和状态各补了测试，还把用法写进用户手册。B 没有测试，"
         "改动集中在组件与存储层，提交面更小。过程上 A 在补测试时撞到过一次类型报错，"
-        "退出码是 2，后来自己改好了。B 有一次列目录的命令报错，"
+        "那条命令报错退出，后来自己改好了。B 有一次列目录的命令报错，"
         "也有几次卡在找不到待替换的字符串。"
         "功能和代码量两边差不多，但入口被挡住就等于不可用，所以选 A。"
     )
@@ -171,12 +192,21 @@ def test_reason_blocks_harness_wording() -> None:
     assert any("跑题环境" in p for p in R.check_note("流程说明：在容器里跑完再收。"))
 
 
-def test_reason_allows_naming_install_errors_without_harness() -> None:
-    """只写装依赖时报了什么错，放行。"""
-    keep = GOOD_REASON.replace(
+def test_reason_blocks_dependency_and_network_problems() -> None:
+    """装依赖失败、连不上源这类现场问题不许进理由，产物对依赖的处理可以写。"""
+    bad = GOOD_REASON.replace(
         "B 全程只读了文件没有跑过任何校验",
         "A 装依赖时 ensurepip 没装起来、找不到 pip，B 直接报 pip3 不存在，"
         "B 全程只读了文件没有跑过任何校验",
+    )
+    problems = R.check_one(bad, "A 更好")
+    assert any("网络或依赖类的问题" in p or "现场报错" in p for p in problems)
+    # 备注是本地留档，同一句话可以写进去
+    assert R.check_note("A 装依赖时 ensurepip 没装起来、找不到 pip。") == []
+    # 产物本身对依赖的处理照旧放行
+    keep = GOOD_REASON.replace(
+        "改动集中在 Sidebar.tsx 与 design.ts",
+        "改动集中在 Sidebar.tsx 与 design.ts，脚本按预检、装前后端依赖、初始化数据的顺序走",
     )
     assert R.check_one(keep, "A 更好") == []
 
@@ -243,9 +273,14 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     task_dir = parent / folder
     for sub in ("verify", "traces/A", "traces/B", "records/A", "records/B"):
         (task_dir / sub).mkdir(parents=True, exist_ok=True)
+    base_commit = _make_base_repo(tmp_path / "template-repo")
+    artifacts = {}
     for side in ("A", "B"):
-        (task_dir / f"traces/{side}/round-1.jsonl").write_text("{}\n", encoding="utf-8")
+        (task_dir / f"traces/{side}/round-1.jsonl").write_text(
+            _trace_lines(side), encoding="utf-8")
         (task_dir / f"records/{side}/recording.mp4").write_bytes(b"0")
+        artifacts[side] = _make_side_repo(tmp_path / "template-repo",
+                                          task_dir / f"workspace{side}", side)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -254,9 +289,8 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     ws.append([folder, "代码生成", 1, "给链接库加一个收藏总览看板", "主提示词", "已生成", "", ""])
     wb.save(parent / C.WORKBOOK_NAME)
 
-    sha = "5f4b906a09711e5841a1fabdd79caf50887e06d6"
     C.write_json(parent / C.REPO_MANIFEST, {
-        "owner": "fengyin-solo", "base_commit": sha, "branch_a": "A", "branch_b": "B",
+        "owner": "fengyin-solo", "base_commit": base_commit, "branch_a": "A", "branch_b": "B",
         "tasks": [{"folder": folder, "repo": f"fengyin-solo/{folder}",
                    "repo_url": f"https://github.com/fengyin-solo/{folder}"}],
     })
@@ -265,15 +299,68 @@ def _build_fake_parent(tmp_path: Path) -> Path:
         "Harness": "Claude Code", "Harness 版本": "2.1.197", "操作系统": "MacOS/Linux",
         "任务难度": "困难",
     })
-    C.write_json(task_dir / "verify/round-1.facts.json", {
-        "编号": 1, "folder": folder,
-        "A": {"session_id": "sid-a", "trace": str(task_dir / "traces/A/round-1.jsonl"),
-              "permalink": f"https://github.com/fengyin-solo/{folder}/commit/{sha}"},
-        "B": {"session_id": "sid-b", "trace": str(task_dir / "traces/B/round-1.jsonl"),
-              "permalink": f"https://github.com/fengyin-solo/{folder}/commit/{sha}"},
-    })
+    facts = FACTS.build_facts(parent, C.select_tasks(parent, [1])[0])
+    facts["A"]["session_id"] = "sid-a"
+    facts["B"]["session_id"] = "sid-b"
+    for side in ("A", "B"):
+        facts[side]["permalink"] = (
+            f"https://github.com/fengyin-solo/{folder}/commit/{artifacts[side]}")
+    C.write_json(task_dir / "verify/round-1.facts.json", facts)
     C.write_json(task_dir / "verify/round-1.reason.json", {"结论": "A 更好", "理由": GOOD_REASON})
     return parent
+
+
+def _make_base_repo(repo: Path) -> str:
+    """建一个带基准提交的模板仓库，两侧都从它克隆，保证基准提交一致。"""
+    repo.mkdir(parents=True, exist_ok=True)
+    C.run_command(["git", "init", "-q"], cwd=repo)
+    C.run_command(["git", "config", "user.email", "gsb@example.com"], cwd=repo)
+    C.run_command(["git", "config", "user.name", "gsb"], cwd=repo)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    C.run_command(["git", "add", "-A"], cwd=repo)
+    C.run_command(["git", "commit", "-q", "-m", "base"], cwd=repo)
+    return C.git(repo, "rev-parse", "HEAD")
+
+
+def _make_side_repo(template: Path, repo: Path, side: str) -> str:
+    """从模板克隆出这一侧的工作区，再加一个产物提交，返回产物 commit。"""
+    C.run_command(["git", "clone", "-q", str(template), str(repo)])
+    C.run_command(["git", "config", "user.email", "gsb@example.com"], cwd=repo)
+    C.run_command(["git", "config", "user.name", "gsb"], cwd=repo)
+    C.run_command(["git", "checkout", "-q", "-b", side], cwd=repo)
+    (repo / f"{side}.txt").write_text(f"{side} change\n", encoding="utf-8")
+    C.run_command(["git", "add", "-A"], cwd=repo)
+    C.run_command(["git", "commit", "-q", "-m", f"{side} artifact"], cwd=repo)
+    return C.git(repo, "rev-parse", "HEAD")
+
+
+def _trace_lines(side: str) -> str:
+    """写一段真实形状的轨迹：A 跑过 npm run build 并改了 Sidebar.tsx，B 碰过 ArtCanvas.tsx。"""
+
+    def use(tool_id: str, name: str, payload: dict) -> str:
+        return json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": tool_id, "name": name, "input": payload}]}},
+            ensure_ascii=False)
+
+    def result(tool_id: str, text: str, is_error: bool = False) -> str:
+        return json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": tool_id, "is_error": is_error,
+             "content": [{"type": "text", "text": text}]}]}}, ensure_ascii=False)
+
+    lines = []
+    if side == "A":
+        lines.append(use("t1", "Bash", {"command": "cd frontend && npm run build"}))
+        lines.append(result("t1", "Compiled successfully. Exit code 0"))
+        lines.append(use("t2", "Edit", {"file_path": "src/components/Sidebar.tsx"}))
+        lines.append(result("t2", "ok"))
+        lines.append(use("t3", "Write", {"file_path": "src/design.ts"}))
+        lines.append(result("t3", "ok"))
+    else:
+        lines.append(use("t1", "Read", {"file_path": "src/components/ArtCanvas.tsx"}))
+        lines.append(result("t1", "file text"))
+        lines.append(use("t2", "Edit", {"file_path": "src/components/ArtCanvas.tsx"}))
+        lines.append(result("t2", "ok"))
+    return "\n".join(lines) + "\n"
 
 
 def test_row_build_and_workbook_roundtrip(tmp_path: Path) -> None:
@@ -298,6 +385,25 @@ def test_row_validation_flags_missing_evidence(tmp_path: Path) -> None:
     assert any("A-轨迹文件不存在" in p for p in problems)
 
 
+def test_row_validation_checks_parent_commit_and_session(tmp_path: Path) -> None:
+    """产物快照的父提交必须是初始环境快照，SessionID 要和事实卡一致。"""
+    parent = _build_fake_parent(tmp_path)
+    task = C.select_tasks(parent, [1])[0]
+    row = RES.row_for(parent, task)
+    assert RES.validate_row(parent, row) == []
+    folder = "99000031-codegen-1"
+    repo = parent / folder / "workspaceA"
+    C.run_command(["git", "commit", "-q", "--allow-empty", "-m", "extra"], cwd=repo)
+    extra = C.git(repo, "rev-parse", "HEAD")
+    bad = dict(row)
+    bad["A-产物快照"] = f"https://github.com/fengyin-solo/{folder}/commit/{extra}"
+    assert any("父提交" in p for p in RES.validate_row(parent, bad))
+    bad_session = dict(row)
+    bad_session["B-SessionID"] = "sid-other"
+    assert any("SessionID 与事实卡不一致" in p
+               for p in RES.validate_row(parent, bad_session))
+
+
 def test_row_validation_blocks_recording_reason_and_note(tmp_path: Path) -> None:
     parent = _build_fake_parent(tmp_path)
     task = C.select_tasks(parent, [1])[0]
@@ -310,7 +416,7 @@ def test_row_validation_blocks_recording_reason_and_note(tmp_path: Path) -> None
     row = RES.row_for(parent, task)
     problems = RES.validate_row(parent, row)
     assert any("录屏或验收现场的词" in p for p in problems)
-    assert any(p.startswith("备注: ") for p in problems)
+    assert any(p.startswith("备注：") for p in problems)
 
 
 def test_write_rows_replace_keeps_one_row_per_number(tmp_path: Path) -> None:
@@ -913,8 +1019,13 @@ def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
         seen["terminal"] += 1
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"seg")
+        stop_when = kw.get("stop_when")
+        ready = bool(stop_when and stop_when())
+        seen["listening"] = ready
         return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
-                "seconds": 14, "screen": {}}
+                "seconds": 12, "mode": kw.get("mode", "auto"), "screen": {},
+                "ready_seconds": 5.0 if ready else None, "listening": ready,
+                "timed_out": not ready}
 
     def fake_page(url, out_dir, steps):
         seen["page"] += 1
@@ -926,7 +1037,7 @@ def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
 
     def fake_normalize(source, target, **kw):
         target.write_bytes(b"norm")
-        return {"duration": 14.0 if "start" in source.name else 20.0,
+        return {"duration": 12.0 if "start" in source.name else 20.0,
                 "width": 1280, "height": 720}
 
     def fake_concat(parts, target):
@@ -935,7 +1046,7 @@ def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
         return {"duration": 34.0, "width": 1280, "height": 720}
 
     monkeypatch.setattr(REC, "record_terminal", fake_terminal)
-    monkeypatch.setattr(REC, "wait_for_port", lambda port, **kw: listening)
+    monkeypatch.setattr(REC, "port_in_use", lambda port: listening)
     monkeypatch.setattr(REC, "record_page", fake_page)
     monkeypatch.setattr(REC, "normalize", fake_normalize)
     monkeypatch.setattr(REC, "concat", fake_concat)
@@ -1016,3 +1127,423 @@ def test_reason_allows_startup_failure_as_artifact_fact() -> None:
         "./services/bookmarkStorage，三维视图整块打不开；B 也实现了看板，",
     )
     assert R.check_one(keep, "A 更好") == []
+
+
+# ---------------------------------------------------------------- 与证据核对
+
+def _facts_for_checks() -> dict:
+    return {
+        "evidence_fingerprint": "abc123",
+        "A": {
+            "session_id": "a",
+            "trace_summary": {
+                "commands": [{"command": "cd frontend && npm run build", "exit_code": 0},
+                             {"command": "npx tsc --noEmit", "exit_code": 0}],
+                "edits": [{"tool": "Edit", "path": "src/components/Sidebar.tsx"}],
+                "reads": [],
+            },
+            "diff": {"file_count": 3, "test_case_count": 0,
+                     "files": [{"change": "M", "path": "src/components/Sidebar.tsx"}]},
+            "startup": {"listening": True, "startup_failed": "", "page_error": ""},
+        },
+        "B": {
+            "session_id": "b",
+            "trace_summary": {
+                "commands": [{"command": "ls -la", "exit_code": 0}],
+                "edits": [{"tool": "Edit", "path": "src/components/ArtCanvas.tsx"}],
+                "reads": [{"tool": "Read", "path": "src/components/ArtCanvas.tsx"}],
+            },
+            "diff": {"file_count": 2, "test_case_count": 5,
+                     "files": [{"change": "M", "path": "src/components/ArtCanvas.tsx"}]},
+            "startup": {"listening": True, "startup_failed": "", "page_error": ""},
+        },
+    }
+
+
+def test_consistency_blocks_action_claim_without_trace_command() -> None:
+    bad = GOOD_REASON.replace(
+        "B 全程只读了文件没有跑过任何校验",
+        "B 收尾时跑过 npm run build 通过，全程只读了文件",
+    )
+    problems = R.consistency_problems(bad, _facts_for_checks())
+    assert any("B 跑过 npm run build" in p for p in problems)
+
+
+def test_consistency_blocks_file_claim_without_evidence() -> None:
+    bad = GOOD_REASON.replace("把状态写进了 ArtCanvas.tsx", "把状态写进了 Viewer.tsx")
+    problems = R.consistency_problems(bad, _facts_for_checks())
+    assert any("Viewer.tsx" in p for p in problems)
+
+
+def test_consistency_requires_startup_failure_in_reason() -> None:
+    facts = _facts_for_checks()
+    facts["A"]["startup"] = {"listening": False,
+                             "startup_failed": "启动命令等了 150 秒，5101 端口没有监听，服务没起来"}
+    problems = R.consistency_problems(GOOD_REASON, facts)
+    assert any("理由里必须写成产物的性质" in p for p in problems)
+    written = GOOD_REASON.replace(
+        "B 也实现了看板，",
+        "A 的产物起不来，按 npm run start 启动时 5101 端口没有监听；B 也实现了看板，",
+    )
+    assert not any("理由里必须写成产物的性质" in p
+                   for p in R.consistency_problems(written, facts))
+    # 启动复核是通过的，就不能写成起不来
+    wrong = GOOD_REASON.replace("B 也实现了看板，", "B 的产物起不来，B 也实现了看板，")
+    assert any("启动复核是通过的" in p
+               for p in R.consistency_problems(wrong, _facts_for_checks()))
+
+
+def test_numeric_claims_must_match_facts() -> None:
+    facts = _facts_for_checks()
+    problems, evidence = R.numeric_claims("A 的改动集中在三个文件里。", facts)
+    assert problems == []
+    assert any(item["source"] == "A.diff.file_count" and item["value"] == 3 for item in evidence)
+    problems, _ = R.numeric_claims("A 的改动集中在五个文件里。", facts)
+    assert any("对不上" in p for p in problems)
+    problems, evidence = R.numeric_claims("B 另外补了五个场景的单元测试。", facts)
+    assert problems == []
+    assert any(item["source"] == "B.diff.test_case_count" and item["value"] == 5
+               for item in evidence)
+
+
+def test_baseline_issue_batch_cap() -> None:
+    items = [
+        {"folder": "t1", "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
+        {"folder": "t2", "理由": GOOD_REASON.replace("改动范围更小", "两边装依赖时都卡住过")},
+    ]
+    assert items[0]["理由"] and R.baseline_issue(items[0]["理由"])
+    problems = R.baseline_issue_batch_problems(items)
+    assert any("初始环境问题" in p for p in problems)
+    assert R.baseline_issue_batch_problems(items[:1]) == []
+
+
+def test_baseline_issue_cap_is_per_project_group() -> None:
+    """不同来源项目各算各的配额，不互相串味。"""
+    items = [
+        {"folder": "p1-t1", "group": "proj-1",
+         "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
+        {"folder": "p2-t1", "group": "proj-2",
+         "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
+    ]
+    assert R.baseline_issue_batch_problems(items) == []
+    items[1]["group"] = "proj-1"
+    assert any("初始环境问题" in p for p in R.baseline_issue_batch_problems(items))
+
+
+def test_dependency_wording_is_warning_not_blocker() -> None:
+    """疑似网络/依赖的措辞只提示；明确的装依赖报错原文才拦。"""
+    soft = GOOD_REASON.replace(
+        "改动集中在 Sidebar.tsx 与 design.ts",
+        "改动集中在 Sidebar.tsx 与 design.ts，脚本里装了前后端依赖",
+    )
+    assert R.check_one(soft, "A 更好") == []
+    warnings = R.dependency_network_soft(
+        "脚本里装了前后端依赖，装依赖时连不上源，最后失败了。")
+    assert warnings
+    assert R.check_one("A 装依赖时 ensurepip 没起来，B 补了看板。", "A 更好")
+
+
+def test_unattributed_claims_are_warnings() -> None:
+    text = "跑过 npm run build，结果在 Viewer.tsx 里，两边功能差不多，所以选 A。"
+    warnings = R.unattributed_claim_warnings(text, _facts_for_checks())
+    assert any("看不出是哪一侧" in w for w in warnings)
+
+
+def test_reason_todo_lists_three_buckets(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    tasks = C.select_tasks(parent, None)
+    payload = R.scan_reason_status(parent, tasks)
+    assert payload["missing"] == []
+    assert payload["stale"] == [] and payload["blocked"] == []
+    C.write_json(parent / folder / "verify" / "round-1.reason.json", {})
+    payload = R.scan_reason_status(parent, tasks)
+    assert [item["folder"] for item in payload["missing"]] == [folder]
+    C.write_json(parent / folder / "verify" / "round-1.reason.json",
+                 {"结论": "A 更好", "理由": GOOD_REASON})
+    C.write_json(parent / folder / "verify" / "round-1.facts.json", {})
+    payload = R.scan_reason_status(parent, tasks)
+    assert [item["folder"] for item in payload["stale"]] == [folder]
+
+
+def test_facts_freshness_gate(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    facts = C.read_json(parent / "99000031-codegen-1/verify/round-1.facts.json", {})
+    assert R.freshness_problem(parent, "99000031-codegen-1", facts) == []
+    facts["evidence_fingerprint"] = "deadbeef"
+    assert any("已过期" in p for p in R.freshness_problem(parent, "99000031-codegen-1", facts))
+
+
+def test_submitted_records_are_frozen(tmp_path: Path) -> None:
+    """已提交的记录冻结：不再要求重跑事实卡、不自动重录，风格问题照旧拦。"""
+    import openpyxl
+
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.RESULT_SHEET
+    ws.append(["编号", "子文件夹名称", "提交状态"])
+    ws.append([1, folder, "已提交 #120（质检通过）"])
+    wb.save(parent / C.RESULT_NAME)
+    assert C.is_frozen(parent, folder)
+    problems, _ = R.row_problems(parent, folder, {"结论": "A 更好", "理由": GOOD_REASON}, {})
+    assert not any("事实卡" in p for p in problems)
+    assert problems == []
+    # 冻结之后风格问题只提示，不再拦住（平台上那份证据改不了）
+    bad, _ = R.row_problems(parent, folder, {"结论": "A 更好", "理由": "太短。"}, {})
+    assert bad == []
+    notes = R.row_warnings(parent, folder, {"结论": "A 更好", "理由": "太短。"}, {})
+    assert notes and any("已提交冻结" in item for item in notes)
+    args = types.SimpleNamespace(only_missing=True, retry_failed=False)
+    task = C.select_tasks(parent, [1])[0]
+    assert REC._wanted(parent, task, "A", args) is False
+    forced = types.SimpleNamespace(only_missing=False, retry_failed=False, force=True)
+    assert REC._wanted(parent, task, "A", forced) is True
+
+
+def test_frozen_records_skip_batch_checks(tmp_path: Path, capsys) -> None:
+    """冻结记录不参与批级查重与初始环境配额，否则会永远红着修不动。"""
+    import openpyxl
+
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    C.write_json(parent / folder / "verify" / "round-1.reason.json", {
+        "结论": "A 更好",
+        "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸"),
+    })
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.RESULT_SHEET
+    ws.append(["编号", "子文件夹名称", "提交状态"])
+    ws.append([1, folder, "已提交 #120（质检通过）"])
+    wb.save(parent / C.RESULT_NAME)
+    R.cmd_check(types.SimpleNamespace(parent=str(parent), range=""))
+    out = json.loads(capsys.readouterr().out)
+    assert out["batch_problems"] == []
+    assert out["rows"][0]["problems"] == []
+
+
+def test_recording_check_requires_both_segments() -> None:
+    good = {"duration": 40.0, "width": 1280, "height": 720}
+    log = {"startup": {"listening": True},
+           "segments": {"terminal_seconds": 20.0, "page_seconds": 15.0,
+                        "has_page": True, "terminal_covers_ready": True}}
+    assert REC.recording_problems(good, log) == []
+    no_page = {"startup": {"listening": True},
+               "segments": {"terminal_seconds": 14.0, "page_seconds": None,
+                            "has_page": False, "terminal_covers_ready": True}}
+    assert any("没有页面演示段" in p for p in REC.recording_problems(good, no_page))
+    short = {"startup": {"listening": True},
+             "segments": {"terminal_seconds": 4.0, "page_seconds": 15.0,
+                          "has_page": True, "terminal_covers_ready": True}}
+    assert any("太短" in p for p in REC.recording_problems(good, short))
+    cut = {"startup": {"listening": True},
+           "segments": {"terminal_seconds": 50.0, "page_seconds": 15.0,
+                        "has_page": True, "terminal_covers_ready": False}}
+    assert any("就绪那一刻" in p for p in REC.recording_problems(good, cut))
+
+
+def test_failed_rerecord_keeps_previous_recording(tmp_path: Path, monkeypatch) -> None:
+    """重录失败不许覆盖已有的合格录屏，失败现场落到 attempts 里。"""
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    records = parent / "t1" / "records" / "A"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / "recording.mp4").write_bytes(b"old-good-video")
+    C.write_json(records / "recording.json", {"startup": {"listening": True}, "recording": {}})
+
+    def boom(command, out_path, **kw):
+        raise RuntimeError("screencapture 挂了")
+
+    monkeypatch.setattr(REC, "record_terminal", boom)
+    with pytest.raises(RuntimeError):
+        REC.record_side(parent, task, "A", execute=True)
+    assert (records / "recording.mp4").read_bytes() == b"old-good-video"
+    latest = C.read_json(records / "attempts" / "latest.json", {})
+    assert "screencapture 挂了" in str(latest.get("failed_reason"))
+
+
+def test_rerecord_that_cannot_start_keeps_healthy_recording(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    """上一次录到的是能启动的产物，这一版起不来（多半环境抖动），别换掉旧证据。"""
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    records = parent / "t1" / "records" / "A"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / "recording.mp4").write_bytes(b"old-good-video")
+    C.write_json(records / "recording.json",
+                 {"startup": {"listening": True}, "recording": {"duration": 40.0}})
+    _patch_recorder_io(monkeypatch, listening=False)
+    entry = REC.record_side(parent, task, "A", execute=True)
+    assert entry["adopted"] is False
+    assert (records / "recording.mp4").read_bytes() == b"old-good-video"
+    assert C.read_json(records / "recording.json", {})["startup"]["listening"] is True
+
+
+def test_slow_start_is_compressed_and_still_covers_ready(tmp_path: Path,
+                                                        monkeypatch) -> None:
+    """启动 80 秒的项目：启动段快放到 50 秒，但就绪那一刻仍在画面里，页面段也留着。"""
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+
+    def fake_terminal(command, out_path, **kw):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"seg")
+        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+                "seconds": 82.0, "mode": "adaptive", "ready_seconds": 80.0,
+                "listening": True, "timed_out": False}
+
+    def fake_page(url, out_dir, steps):
+        target = out_dir / "page.webm"
+        target.write_bytes(b"page")
+        return target
+
+    def fake_normalize(source, target, **kw):
+        target.write_bytes(b"norm")
+        return {"duration": 50.0 if "start" in source.name else 39.0,
+                "width": 1280, "height": 720}
+
+    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_page", fake_page)
+    monkeypatch.setattr(REC, "normalize", fake_normalize)
+    monkeypatch.setattr(REC, "concat", lambda parts, target: (
+        Path(target).write_bytes(b"mp4"), {"duration": 89.0, "width": 1280, "height": 720})[1])
+    monkeypatch.setattr(REC, "probe_mp4",
+                        lambda path: {"duration": 89.0, "width": 1280, "height": 720})
+    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
+    entry = REC.record_side(parent, task, "A", execute=True)
+    segments = entry["segments"]
+    assert segments["has_page"] is True
+    assert segments["page_seconds"] == 39.0
+    assert segments["terminal_seconds"] == 50.0
+    assert segments["terminal_covers_ready"] is True
+    assert REC.recording_problems(entry["recording"], entry) == []
+    assert entry["ok"] is True and entry["adopted"] is True
+
+
+def test_downstream_recording_failure_keeps_healthy_evidence(tmp_path: Path,
+                                                             monkeypatch) -> None:
+    """下游录屏抛异常时只落 attempt，不覆盖已有的 recording.json 与 mp4。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    records = parent / "t1" / "records" / "A"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / "recording.mp4").write_bytes(b"old-good-video")
+    C.write_json(records / "recording.json",
+                 {"startup": {"listening": True}, "recording": {"duration": 40.0}})
+
+    def boom(parent_, task, side, **kw):
+        raise RuntimeError("窗口录制挂了")
+
+    monkeypatch.setattr(REC, "record_side", boom)
+    monkeypatch.setattr(FACTS, "build_facts", lambda parent_, task: {"编号": 1})
+    runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args(rerun=True))
+    runner.start()
+    try:
+        runner.note_pushed("t1", "A")
+        runner.note_pushed("t1", "B")
+        deadline = time.time() + 5
+        while not runner.results and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        runner.stop()
+    assert (records / "recording.mp4").read_bytes() == b"old-good-video"
+    assert C.read_json(records / "recording.json", {})["recording"]["duration"] == 40.0
+    latest = C.read_json(records / "attempts" / "latest.json", {})
+    assert "窗口录制挂了" in str(latest.get("failed_reason"))
+
+
+def test_adaptive_recording_falls_back_to_fixed(tmp_path: Path, monkeypatch) -> None:
+    """自适应录制拿不到文件时自动退回定时录制，并换一个端口重来。"""
+    parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
+                                             "url": "http://127.0.0.1:{port}/"})
+    calls: list[dict] = []
+
+    def fake_terminal(command, out_path, **kw):
+        calls.append(kw)
+        if kw.get("mode", "auto") != "fixed":
+            raise REC.C.GsbError("screencapture 没有拿到可用的 start.mov")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"seg")
+        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+                "seconds": 14, "mode": "fixed", "ready_seconds": None,
+                "listening": None, "timed_out": False}
+
+    def fake_page(url, out_dir, steps):
+        target = out_dir / "page.webm"
+        target.write_bytes(b"page")
+        return target
+
+    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_page", fake_page)
+    monkeypatch.setattr(REC, "normalize", lambda source, target, **kw: (
+        Path(target).write_bytes(b"norm"), {"duration": 14.0, "width": 1280, "height": 720})[1])
+    monkeypatch.setattr(REC, "concat", lambda parts, target: (
+        Path(target).write_bytes(b"mp4"), {"duration": 34.0, "width": 1280, "height": 720})[1])
+    monkeypatch.setattr(REC, "probe_mp4",
+                        lambda path: {"duration": 34.0, "width": 1280, "height": 720})
+    monkeypatch.setattr(REC, "port_in_use", lambda port: True)
+    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
+    entry = REC.record_side(parent, task, "A", execute=True)
+    assert entry["terminal_fallback"] == "fixed"
+    assert entry["segments"]["has_page"] is True
+    assert entry["segments"]["terminal_covers_ready"] is None
+    assert len(calls) == 2
+
+
+def test_added_test_cases_only_counts_new_lines(tmp_path: Path) -> None:
+    """用例数只数本次 diff 新增的行，不把原有用例算进去。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    C.run_command(["git", "init", "-q"], cwd=repo)
+    C.run_command(["git", "config", "user.email", "gsb@example.com"], cwd=repo)
+    C.run_command(["git", "config", "user.name", "gsb"], cwd=repo)
+    (repo / "t.test.ts").write_text("it('old1', () => {});\nit('old2', () => {});\n",
+                                    encoding="utf-8")
+    C.run_command(["git", "add", "-A"], cwd=repo)
+    C.run_command(["git", "commit", "-q", "-m", "base"], cwd=repo)
+    base = C.git(repo, "rev-parse", "HEAD")
+    (repo / "t.test.ts").write_text(
+        "it('old1', () => {});\nit('old2', () => {});\n"
+        "it('new1', () => {});\nit('new2', () => {});\n", encoding="utf-8")
+    C.run_command(["git", "add", "-A"], cwd=repo)
+    C.run_command(["git", "commit", "-q", "-m", "add tests"], cwd=repo)
+    assert FACTS.count_added_test_cases(repo, base) == 2
+
+
+def test_trace_summary_counts_env_noise_before_first_edit(tmp_path: Path) -> None:
+    """动手改代码前反复撞装依赖、找不到命令这类问题，要单独计数。"""
+    path = tmp_path / "round-1.jsonl"
+    lines = []
+    for index in range(3):
+        lines.append(json.dumps({"message": {"content": [
+            {"type": "tool_use", "id": f"e{index}", "name": "Bash",
+             "input": {"command": "pip3 install -r requirements.txt"}}]}}))
+        lines.append(json.dumps({"message": {"content": [
+            {"type": "tool_result", "tool_use_id": f"e{index}", "is_error": True,
+             "content": [{"type": "text", "text": "pip3: command not found"}]}]}}))
+    lines.append(json.dumps({"message": {"content": [
+        {"type": "tool_use", "id": "w1", "name": "Write",
+         "input": {"file_path": "src/app.ts", "content": "x"}}]}}))
+    lines.append(json.dumps({"message": {"content": [
+        {"type": "tool_use", "id": "b1", "name": "Bash",
+         "input": {"command": "npm run build"}}]}}))
+    lines.append(json.dumps({"message": {"content": [
+        {"type": "tool_result", "tool_use_id": "b1", "is_error": True,
+         "content": [{"type": "text", "text": "ETIMEDOUT\nExit code 1"}]}]}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    summary = FACTS.summarize_trace(path)
+    assert summary["env_noise"]["before_edit_count"] == 3
+    assert summary["env_noise"]["heavy"] is True
+    assert summary["commands"][0]["exit_code"] == 1
+    assert any(item["kind"] == "install" for item in summary["verification"])
+    assert any(item["kind"] == "build" for item in summary["verification"])
+
+
+def test_consistency_blocks_run_with_heavy_env_noise() -> None:
+    facts = _facts_for_checks()
+    facts["B"]["trace_summary"]["env_noise"] = {"before_edit_count": 4, "heavy": True}
+    problems = R.consistency_problems(GOOD_REASON, facts)
+    assert any("无效轮重跑" in p and "B" in p for p in problems)

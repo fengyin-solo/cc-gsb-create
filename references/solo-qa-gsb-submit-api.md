@@ -93,7 +93,7 @@
 - 三个快照字段都必须是 `https://github.com/<org>/<repo>/commit/<40 位 SHA>`，
   短 SHA、分支名、tag 一律拒绝（schema 里的 pattern，服务端同款）。
 - `a_session_id != b_session_id`；`a_artifact_snapshot != b_artifact_snapshot`。
-- `gsb_reason` 至少 60 字（去空白后），本地口径仍按 200 到 600 汉字写。
+- `gsb_reason` 至少 60 字（去空白后），本地口径仍按 200 到 500 汉字写。
 - 轨迹字段只收 1 个 `.jsonl`；一次跑多个文件会被前端拦，服务端同样只留 1 个。
 
 ## 上传契约

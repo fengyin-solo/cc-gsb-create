@@ -57,6 +57,10 @@
 - **网络与工程故障**（API 报错、连接失败、镜像或依赖服务不可用）：不算模型责任，重跑，
   证据归档到 `runs/<侧>/attempts/try-N/`。
 - **模型跑通但零改动**：重置工作区后重跑，同一侧最多 3 次。
+- **动手改代码之前先被环境挡住**：轨迹里在第一次 Edit/Write 之前反复撞到装依赖失败、
+  找不到 pip 或 node、源不可达这类报错（`round-1.facts.json` 里 `env_noise.before_edit_count`
+  到 3 次及以上），这一轮不算模型的差异，修好项目共用的运行环境再重跑，不要写成 GSB 理由。
+  `gsb_reason.py check` 与 `gsb_result.py validate` 都会拦这种记录。
 
 同一侧总尝试次数上限 5。超过上限不要继续烧额度，把这一条标成异常报给用户，
 写清每轮尝试的退出码与改动状态。
@@ -192,5 +196,17 @@ python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
 依次做录屏 → 生成事实卡 → 写进 `runs/reason-todo.json` 待写清单。
 所以批次还在跑的时候，先跑完的条目已经在录屏和取证了，不会等到最后一条才开工。
 
-文案（`verify/round-1.reason.json`）仍然由模型/人来写，`reason-todo.json` 就是待写队列；
-`status --watch` 会把它一起打出来。
+文案（`verify/round-1.reason.json`）仍然由模型/人来写，`reason-todo.json` 现在分三类：
+`missing` 还没写、`stale` 事实卡缺或过期、`blocked` 写了但被闸门拦下；
+`status --watch` 会把它一起打出来，也可以单独跑
+`python3 scripts/gsb_reason.py todo --parent <父目录> --execute`。
+
+runner 每次 `--execute` 都会在日志开头打一行脚本指纹（`scripts/*.py` 的哈希），
+`heartbeat.json` 与批次结果里也带一份。改了 skill 之后在跑的批次不会和改完之后的记录
+混在一起分不清。
+
+事实卡带一枚 `evidence_fingerprint`：两侧轨迹、产物 commit、启动复核结果、录屏分段
+任何一处变了，指纹就变。所以重录、补录或重跑之后必须先重跑
+`gsb_facts.py --execute` 再写/改文案，否则 `gsb_reason.py check` 和
+`gsb_result.py validate` 会直接报「事实卡已过期」。这条是为了挡住
+「理由按旧证据写、录屏与启动结果是后来重做的」这类互相矛盾的数据。

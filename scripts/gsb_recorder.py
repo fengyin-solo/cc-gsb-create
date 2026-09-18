@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import re
+import signal
 import shutil
 import shlex
 import socket
@@ -32,14 +34,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gsb_common as C  # noqa: E402
 
-TERMINAL_SECONDS = 14
+TERMINAL_SECONDS = 14             # 固定录制模式的时长，也是启动段的最短时长
+TERMINAL_MIN_SECONDS = 10         # 自适应录制时至少录这么久，避免只有一闪而过
+TERMINAL_MAX_SECONDS = 50         # 启动段压完以后的上限，给页面段留够时间
 PAGE_SEGMENT_MIN = 8
 PAGE_SEGMENT_MAX = 70
 TOTAL_MAX = 90
 TARGET_W, TARGET_H = 1280, 720
 DEFAULT_SETUP_TIMEOUT = 600       # 装依赖 / 起服务最多给 10 分钟
 DEFAULT_RECORD_TIMEOUT = 900      # 单侧录屏总墙钟上限，超了记失败继续下一个
-STARTUP_WAIT_SECONDS = 90         # 启动复核最多等这么久，还不起就判启动失败
+STARTUP_WAIT_SECONDS = 150        # 启动复核最多等这么久，还不起就判启动失败
+MIN_TERMINAL_SEGMENT = 8          # 收上来的启动段短于这个数就不算合格
 
 
 # ---------------------------------------------------------------- 工具
@@ -134,20 +139,52 @@ def tab_tty(as_window_id: str) -> str:
     return osascript(f'tell application "{app}" to get tty of tab 1 of window id {int(as_window_id)}').strip()
 
 
-def stop_service(tty: str, port: int, *, timeout: float = 10.0) -> dict:
+def _descendants(root: int) -> set[int]:
+    """按父子关系收集某个进程的全部后代，不碰它自己和祖先。"""
+    found: set[int] = set()
+    frontier = [root]
+    while frontier:
+        parent = frontier.pop()
+        listing = C.run_command(["pgrep", "-P", str(parent)])
+        for token in listing.stdout.split():
+            if not token.strip().isdigit():
+                continue
+            pid = int(token)
+            if pid in found:
+                continue
+            found.add(pid)
+            frontier.append(pid)
+    return found
+
+
+def stop_service(tty: str, port: int, *, timeout: float = 10.0, shell_pid: int = 0) -> dict:
     """停掉本次录制起的服务，按终端会话停，不是按端口杀。
 
     录屏的启动命令可能拉起多个进程（例如前端 vite + 后端 node），它们都挂在录制窗口的
     tty 上。只停这个 tty 下的进程，既能全部收干净，也不会碰到用户自己的进程。
+
+    传了 `shell_pid` 就只停这个 shell 的后代（外加后端 pid 文件里那个），
+    把 shell 留着让它走到 exit 0，窗口随干净退出自动关闭。
     """
     import signal
 
     if not tty:
         return {"stopped": [], "note": "拿不到终端 tty，跳过停服务"}
-    listing = C.run_command(["ps", "-t", tty, "-o", "pid="])
-    pids = [int(x) for x in listing.stdout.split() if x.strip().isdigit()]
+    if shell_pid:
+        pids = sorted(_descendants(shell_pid))
+        backend_pid_file = Path(f"/tmp/gsb-api-{port}.pid")
+        if backend_pid_file.exists():
+            try:
+                backend_pid = int(backend_pid_file.read_text().strip())
+            except ValueError:
+                backend_pid = 0
+            if backend_pid and _pid_alive(backend_pid) and backend_pid not in pids:
+                pids.append(backend_pid)
+    else:
+        listing = C.run_command(["ps", "-t", tty, "-o", "pid="])
+        pids = [int(x) for x in listing.stdout.split() if x.strip().isdigit()]
     if not pids:
-        return {"stopped": [], "note": f"tty {tty} 下没有进程"}
+        return {"stopped": [], "note": f"tty {tty} 下没有要停的进程", "shell_kept": shell_pid}
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -167,7 +204,7 @@ def stop_service(tty: str, port: int, *, timeout: float = 10.0) -> dict:
                 forced.append(pid)
             except ProcessLookupError:
                 pass
-    return {"stopped": pids, "forced": forced, "tty": tty,
+    return {"stopped": pids, "forced": forced, "tty": tty, "shell_kept": shell_pid,
             "port_released": not port_in_use(port)}
 
 
@@ -225,6 +262,16 @@ def display_asleep() -> bool | None:
         return None
 
 
+def screen_locked() -> bool:
+    """锁屏时 screencapture 会一直挂着，先问清楚。"""
+    try:
+        import Quartz
+    except ImportError:
+        return False
+    session = Quartz.CGSessionCopyCurrentDictionary() or {}
+    return bool(session.get("CGSSessionScreenIsLocked"))
+
+
 def wake_display(seconds: int) -> dict:
     """录屏前把屏幕叫醒并按住，不然窗口录制会挂死。"""
     before = display_asleep()
@@ -236,21 +283,120 @@ def wake_display(seconds: int) -> dict:
 
 # ---------------------------------------------------------------- 录制
 
-def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECONDS) -> dict:
+def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECONDS,
+                    *, stop_when=None, min_seconds: int | None = None,
+                    max_seconds: int | None = None, mode: str = "auto",
+                    window: str = "auto") -> dict:
     """开一个终端窗口跑启动命令，同时用窗口录制拍下启动过程。
 
-    只动自己开的那个窗口：do script 的返回值里带 AppleScript 窗口 id，
-    再给这个窗口设一个唯一标题，用它反查 CGWindowID 做窗口录制；
-    录完按 AppleScript 窗口 id 关掉，不会碰用户原有的终端窗口。
+    两种录法：
+    - 传了 `stop_when`：一直录到它返回 True（端口起来）或 `max_seconds` 到点，
+      这样启动成功的就绪日志与启动失败的报错都在画面里，不会只录到前半截。
+    - 没传 `stop_when` 或 `mode="fixed"`：按 `seconds` 定时录制。
+
+    两种开窗方式（`window`）：
+    - `applescript`：用 do script 开窗并设标题，再用 CGWindowID 录；
+    - `document`：写一个 .terminal 文档用 `open -a Terminal` 打开，不需要 Apple 事件授权，
+      这台机器缺自动化权限时就走这条；
+    - `auto`：先试 applescript，不行自动退回 document。
     """
-    screen = wake_display(seconds + 30)
+    min_seconds = int(min_seconds if min_seconds is not None else seconds)
+    max_seconds = int(max_seconds if max_seconds is not None else seconds)
+    if screen_locked():
+        raise C.GsbError("屏幕处于锁定状态，screencapture 会一直挂住；先解锁再录屏")
+    if window == "document":
+        return _record_terminal_document(command, out_path, seconds=seconds, stop_when=stop_when,
+                                         min_seconds=min_seconds, max_seconds=max_seconds,
+                                         mode=mode)
+    try:
+        return _record_terminal_applescript(command, out_path, seconds=seconds, stop_when=stop_when,
+                                            min_seconds=min_seconds, max_seconds=max_seconds,
+                                            mode=mode)
+    except C.GsbError as exc:
+        if window != "auto":
+            raise
+        print(f"[recorder] Apple 事件开窗失败，改用 .terminal 文档方式：{str(exc)[:160]}", flush=True)
+    return _record_terminal_document(command, out_path, seconds=seconds, stop_when=stop_when,
+                                     min_seconds=min_seconds, max_seconds=max_seconds, mode=mode)
+
+
+def _capture_window(out_path: Path, wid: int, launch, *, seconds: int, adaptive: bool,
+                    stop_when, min_seconds: int, max_seconds: int) -> dict:
+    """窗口已开好，开始录：adaptive 模式录到 stop_when 为真或超时，否则定时录制。"""
+    limit = max_seconds if adaptive else seconds
+    capture_cmd = ["screencapture", "-x", "-o", "-v"]
+    if not adaptive:
+        capture_cmd += ["-V", str(seconds)]
+    capture_cmd += ["-l", str(wid), str(out_path)]
+    recorder = subprocess.Popen(capture_cmd)
+    time.sleep(1.0)
+    launch()
+    started = time.time()
+    ready_seconds = None
+    listening = None
+    if adaptive:
+        try:
+            while time.time() - started < limit:
+                if stop_when():
+                    ready_seconds = round(time.time() - started, 2)
+                    break
+                time.sleep(0.5)
+            if ready_seconds is not None:
+                # 至少录满 min_seconds，就绪日志再多留 2 秒
+                hold = min(limit, max(min_seconds, ready_seconds + 2.0))
+                while time.time() - started < hold:
+                    time.sleep(0.2)
+            listening = ready_seconds is not None
+            recorded = round(time.time() - started, 2)
+            try:
+                recorder.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            try:
+                recorder.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                recorder.terminate()
+                try:
+                    recorder.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    recorder.kill()
+        except Exception:
+            recorder.kill()
+            raise
+    else:
+        try:
+            recorder.wait(timeout=seconds + 45)
+        except subprocess.TimeoutExpired:
+            recorder.kill()
+            raise C.GsbError(
+                f"窗口录制没有在 {seconds + 45} 秒内结束（屏幕睡眠时 screencapture 会一直挂着）"
+            )
+        recorded = round(time.time() - started, 2)
+    usable = out_path.exists() and out_path.stat().st_size > 1024
+    if not usable:
+        raise C.GsbError(
+            f"screencapture 退出码 {recorder.returncode}，没有拿到可用的 {out_path.name}；"
+            "自适应录制收不到文件时可以加 --terminal-mode fixed 退回定时录制"
+        )
+    return {"seconds": recorded, "mode": "adaptive" if adaptive else "fixed",
+            "ready_seconds": ready_seconds, "listening": listening,
+            "timed_out": adaptive and ready_seconds is None}
+
+
+def _record_terminal_applescript(command: str, out_path: Path, *, seconds: int, stop_when,
+                                 min_seconds: int, max_seconds: int, mode: str) -> dict:
+    adaptive = stop_when is not None and mode != "fixed"
+    screen = wake_display((max_seconds if adaptive else seconds) + 40)
     terminal_app = os.environ.get("GSB_TERMINAL_APP", "Terminal")
-    # 带上随机后缀：并发录制时两个窗口的标题不能撞
     token = f"GSB-REC-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     osascript(f'tell application "{terminal_app}" to activate')
-    as_id = parse_window_id(osascript(f'tell application "{terminal_app}" to do script ""'))
+    opened = osascript(f'tell application "{terminal_app}" to do script ""')
+    as_id = parse_window_id(opened)
     if not as_id:
-        raise C.GsbError("拿不到新终端窗口的 AppleScript 窗口号")
+        hint = ""
+        if "-1743" in opened or "未获得授权" in opened or "not allowed" in opened.lower():
+            hint = "；没有把 Apple 事件发给终端的权限"
+        raise C.GsbError(f"拿不到新终端窗口的 AppleScript 窗口号{hint}（osascript 返回: {opened[:160]}）")
     osascript(f'tell application "{terminal_app}" to set custom title of tab 1 of '
               f'window id {as_id} to "{token}"')
     time.sleep(1.0)
@@ -259,26 +405,74 @@ def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECOND
     if not wid:
         close_terminal_window(as_id, token=token)
         raise C.GsbError(f"找不到标题是 {token} 的终端窗口，无法做窗口录制")
-    recorder = subprocess.Popen([
-        "screencapture", "-x", "-o", "-v", "-V", str(seconds), "-l", str(wid), str(out_path),
-    ])
-    time.sleep(1.0)
-    osascript(f'tell application "{terminal_app}" to do script {apple_script_string(command)} '
-              f'in tab 1 of window id {as_id}')
-    tty = tab_tty(as_id)
     try:
-        recorder.wait(timeout=seconds + 45)
-    except subprocess.TimeoutExpired:
-        recorder.kill()
+        captured = _capture_window(
+            out_path, wid,
+            lambda: osascript(f'tell application "{terminal_app}" to do script '
+                              f'{apple_script_string(command)} in tab 1 of window id {as_id}'),
+            seconds=seconds, adaptive=adaptive, stop_when=stop_when,
+            min_seconds=min_seconds, max_seconds=max_seconds)
+    except Exception:
         close_terminal_window(as_id, token=token)
-        raise C.GsbError(
-            f"窗口录制没有在 {seconds + 45} 秒内结束（屏幕睡眠时 screencapture 会一直挂着）"
-        )
-    if recorder.returncode != 0 or not out_path.exists():
-        close_terminal_window(as_id, token=token)
-        raise C.GsbError(f"screencapture 退出码 {recorder.returncode}，没有拿到 {out_path.name}")
-    return {"window_id": wid, "as_window_id": as_id, "title_token": token,
-            "tty": tty, "seconds": seconds, "screen": screen}
+        raise
+    return {**captured, "window_id": wid, "as_window_id": as_id, "title_token": token,
+            "tty": tab_tty(as_id), "shell_pid": 0, "window_mode": "applescript",
+            "screen": screen}
+
+
+def _record_terminal_document(command: str, out_path: Path, *, seconds: int, stop_when,
+                              min_seconds: int, max_seconds: int, mode: str) -> dict:
+    """用 .terminal 文档 + LaunchServices 开窗，不依赖 Apple 事件授权。"""
+    adaptive = stop_when is not None and mode != "fixed"
+    screen = wake_display((max_seconds if adaptive else seconds) + 40)
+    work = Path(out_path).parent
+    work.mkdir(parents=True, exist_ok=True)
+    token = f"GSB-REC-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    tty_file = work / "tty.txt"
+    pid_file = work / "shell.pid"
+    cmd_file = work / "serve-command.txt"
+    term_file = work / "gsb-run.terminal"
+    cmd_file.write_text(command + "\n", encoding="utf-8")
+    for stale in (tty_file, pid_file):
+        stale.unlink(missing_ok=True)
+    script = " ".join([
+        "clear;",
+        f"printf '\\033]0;{token}\\007';",
+        f"tty > {shlex.quote(str(tty_file))};",
+        f"echo $$ > {shlex.quote(str(pid_file))};",
+        "( sleep 4; printf '\\033]0;启动本地服务\\007' ) >/dev/null 2>&1 &",
+        "sleep 2;",
+        f"printf '$ '; cat {shlex.quote(str(cmd_file))};",
+        f"{command}; exit 0",
+    ])
+    term_file.write_bytes(plistlib.dumps({
+        "name": "GSB", "type": "Window Settings", "ProfileCurrentVersion": 2.09,
+        "shellExitAction": 0, "CommandString": script,
+    }))
+    opened = C.run_command(["open", "-a", os.environ.get("GSB_TERMINAL_APP", "Terminal"),
+                            str(term_file)])
+    if opened.returncode != 0:
+        raise C.GsbError(f"打开 Terminal 文档失败: {(opened.stderr or opened.stdout).strip()[:200]}")
+    wid = 0
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        pid = terminal_pid()
+        wid = find_window_by_title(pid, token) if pid else None
+        if wid:
+            break
+        time.sleep(0.4)
+    if not wid:
+        raise C.GsbError("打开 Terminal 文档后找不到带标记的窗口")
+    try:
+        captured = _capture_window(out_path, wid, lambda: None, seconds=seconds,
+                                   adaptive=adaptive, stop_when=stop_when,
+                                   min_seconds=min_seconds, max_seconds=max_seconds)
+    except Exception:
+        raise
+    tty = tty_file.read_text().strip() if tty_file.exists() else ""
+    shell_pid = int(pid_file.read_text().strip()) if pid_file.exists() else 0
+    return {**captured, "window_id": wid, "as_window_id": None, "title_token": token,
+            "tty": tty, "shell_pid": shell_pid, "window_mode": "document", "screen": screen}
 
 
 def close_terminal_window(as_window_id: str | None, *, token: str = "", attempts: int = 3) -> bool:
@@ -358,17 +552,26 @@ def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
     return target
 
 
-def normalize(source: Path, target: Path, max_seconds: float | None = None) -> dict:
+def normalize(source: Path, target: Path, max_seconds: float | None = None,
+              *, speedup: bool = False) -> dict:
     ffmpeg = C.ffmpeg_path()
     cmd = [
         ffmpeg, "-y",
     ]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
+    filters = []
+    if speedup and max_seconds:
+        # 启动慢的项目把整段快放，ready 那一刻仍然留在画面里，只是走得快一点
+        info = probe_mp4(Path(source))
+        duration = float(info.get("duration") or 0)
+        if duration > max_seconds:
+            filters.append(f"setpts=PTS/{duration / float(max_seconds):.4f}")
+    filters.append(f"scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=decrease,"
+                   f"pad={TARGET_W}:{TARGET_H}:-1:-1")
     cmd += [
         "-i", str(source),
-        "-vf", f"scale={TARGET_W}:{TARGET_H}:force_original_aspect_ratio=decrease,"
-               f"pad={TARGET_W}:{TARGET_H}:-1:-1",
+        "-vf", ",".join(filters),
         "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-an", str(target),
     ]
@@ -405,7 +608,9 @@ def load_plan(parent: Path, folder: str) -> dict:
 
 def record_side(parent: Path, task: dict, side: str, *, execute: bool,
                 setup_timeout: int = DEFAULT_SETUP_TIMEOUT,
-                total_timeout: int = DEFAULT_RECORD_TIMEOUT) -> dict:
+                total_timeout: int = DEFAULT_RECORD_TIMEOUT,
+                terminal_mode: str = "auto", window_mode: str = "auto",
+                force: bool = False) -> dict:
     folder = task["子文件夹名称"]
     records = C.side_dir(parent, folder, side, "records")
     records.mkdir(parents=True, exist_ok=True)
@@ -422,20 +627,76 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
     if not serve_cmd:
         raise C.GsbError(f"{folder} 的录制方案里没有 serve_cmd")
 
+    # 新的一版先录到临时文件，成了才替换正式录屏；失败不覆盖已有的有效证据
+    staging = records / "recording.new.mp4"
+    staging.unlink(missing_ok=True)
+    attempts = records / "attempts"
+    attempts.mkdir(exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    entry["target"] = str(target)
     started = time.time()
     try:
-        return _record_side_body(parent, task, side, plan, entry, records, target,
-                                 serve_cmd, url, port, setup_timeout, total_timeout)
+        result = _record_side_body(parent, task, side, plan, entry, records, staging,
+                                   serve_cmd, url, port, setup_timeout, total_timeout,
+                                   terminal_mode, window_mode)
     except Exception as exc:  # noqa: BLE001 - 失败要落盘，别把整批带停
         entry.setdefault("failed_reason", str(exc)[:400])
         entry["seconds"] = round(time.time() - started, 1)
-        C.write_json(records / "recording.json", entry)
+        entry["ok"] = False
+        if staging.exists():
+            shutil.move(str(staging), str(attempts / f"{stamp}.mp4"))
+        _save_attempt(records, attempts, stamp, entry)
         raise
+    # 录到东西就算这一版可用；产物起不来本身也是要写进理由的事实，不算录屏失败
+    usable = staging.exists() and bool((result.get("recording") or {}).get("duration"))
+    result["attempt_ok"] = usable
+    result["staged"] = str(staging)
+    had_recording = target.exists()
+    old_log = C.read_json(records / "recording.json", {}) or {}
+    old_healthy = had_recording and not old_log.get("startup_failed")
+    # 已有合格录屏时，这一版又没起来（多半是环境抖动）：保留旧录屏，别把好证据换掉
+    adopt = usable and (force or not had_recording
+                        or not (result.get("startup_failed") and old_healthy))
+    result["adopted"] = adopt
+    result["ok"] = adopt
+    _save_attempt(records, attempts, stamp, result)
+    if adopt:
+        shutil.move(str(staging), str(target))
+        C.write_json(records / "recording.json", result)
+    else:
+        # 这一版没录到东西，或者已有更早的合格录屏：留下 attempt 记录，正式录屏原样不动
+        if staging.exists():
+            shutil.move(str(staging), str(attempts / f"{stamp}.mp4"))
+    return result
+
+
+def _save_attempt(records: Path, attempts: Path, stamp: str, entry: dict) -> None:
+    """一次录制的现场归档：单次记录 + 最新一次，正式 recording.json 由调用方决定。"""
+    C.write_json(attempts / f"{stamp}.json", entry)
+    C.write_json(attempts / "latest.json", entry)
+    if not (records / "recording.json").exists():
+        # 从来没有成功过：把失败现场写成正式记录，check 才能看见
+        C.write_json(records / "recording.json", entry)
+
+
+def note_failed_attempt(parent: Path, folder: str, side: str, reason: str,
+                        *, extra: dict | None = None) -> dict:
+    """外部（例如 runner 下游）录屏失败时统一落档，不碰已有的合格录屏与元数据。"""
+    records = C.side_dir(parent, folder, side, "records")
+    records.mkdir(parents=True, exist_ok=True)
+    attempts = records / "attempts"
+    attempts.mkdir(exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    entry = {"folder": folder, "side": side, "failed_reason": str(reason)[:400], "ok": False}
+    entry.update(extra or {})
+    _save_attempt(records, attempts, stamp, entry)
+    return entry
 
 
 def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: dict,
                       records: Path, target: Path, serve_cmd: str, url: str, port: int,
-                      setup_timeout: int, total_timeout: int) -> dict:
+                      setup_timeout: int, total_timeout: int,
+                      terminal_mode: str = "auto", window_mode: str = "auto") -> dict:
     started = time.time()
     folder = task["子文件夹名称"]
     workspace = C.task_paths(parent, folder)[f"workspace{side}"]
@@ -459,12 +720,38 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
     for stale in ("start.mov", "page.webm", "start-720p.mp4", "page-720p.mp4"):
         (work / stale).unlink(missing_ok=True)
     start_seg = work / "start.mov"
-    terminal = record_terminal(command, start_seg)
-    # 启动复核：端口没起来就到此为止，不修代码也不重来，录到的就是失败现场
-    listening = wait_for_port(port)
-    entry["startup"] = {"port": port, "listening": listening, "wait_seconds": STARTUP_WAIT_SECONDS}
+    # 启动段一直录到端口起来（或等到超时），ready 日志与失败报错都要在画面里
+    try:
+        terminal = record_terminal(command, start_seg, stop_when=lambda: port_in_use(port),
+                                   min_seconds=TERMINAL_MIN_SECONDS,
+                                   max_seconds=STARTUP_WAIT_SECONDS, mode=terminal_mode,
+                                   window=window_mode)
+    except C.GsbError as exc:
+        if terminal_mode != "auto":
+            raise
+        # 自适应录制拿不到文件（个别环境 screencapture -v 收尾异常）时退回定时录制，
+        # 换个端口避免上一次拉起的服务还占着
+        print(f"[{folder}-{side}] 自适应录制没拿到文件，退回定时录制：{str(exc)[:160]}", flush=True)
+        new_port = free_port(port + 1)
+        command = command.replace(str(port), str(new_port))
+        url = url.replace(str(port), str(new_port))
+        port = new_port
+        entry.update({"port": port, "url": url, "terminal_fallback": "fixed"})
+        start_seg.unlink(missing_ok=True)
+        terminal = record_terminal(command, start_seg, seconds=TERMINAL_SECONDS, mode="fixed",
+                                   window=window_mode)
+    if terminal.get("listening") is None:
+        # 定时录制不知道端口什么时候起来的，录完再补一次端口复核
+        terminal["listening"] = wait_for_port(port, timeout=STARTUP_WAIT_SECONDS)
+    listening = bool(terminal.get("listening"))
+    entry["startup"] = {"port": port, "listening": listening,
+                        "wait_seconds": STARTUP_WAIT_SECONDS,
+                        "ready_seconds": terminal.get("ready_seconds"),
+                        "terminal_mode": terminal.get("mode", terminal_mode),
+                        "window_mode": terminal.get("window_mode", window_mode)}
     if not listening and not setup_failed:
-        entry["startup_failed"] = f"启动命令跑完，{port} 端口没有监听，服务没起来"
+        entry["startup_failed"] = (f"启动命令等了 {STARTUP_WAIT_SECONDS} 秒，"
+                                   f"{port} 端口没有监听，服务没起来")
     page_seg = None
     if not listening:
         entry.setdefault("startup_failed", "服务没起来，跳过页面段")
@@ -475,21 +762,48 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
             entry["page_error"] = str(exc)[:300]
             page_seg = None
 
-    parts = [normalize(start_seg, work / "start-720p.mp4")]
-    if page_seg:
-        parts.append(normalize(page_seg, work / "page-720p.mp4", max_seconds=PAGE_SEGMENT_MAX))
-    total = parts[0]["duration"] + (parts[1]["duration"] if len(parts) > 1 else 0)
-    if total > TOTAL_MAX and page_seg:
-        parts = parts[:1]
-    concat([work / "start-720p.mp4"] + ([work / "page-720p.mp4"] if page_seg else []), target)
-    info = probe_mp4(target)
-    entry.update({"recording": info, "over_limit": info["duration"] > TOTAL_MAX,
-                  "size_ok": (info["width"], info["height"]) == (TARGET_W, TARGET_H)})
     try:
-        entry["service"] = stop_service(terminal.get("tty", ""), port)
+        # 启动段压到上限以内（慢启动快放），页面段永远保留，绝不在超时时把页面段丢掉
+        start_info = normalize(start_seg, work / "start-720p.mp4",
+                               max_seconds=TERMINAL_MAX_SECONDS, speedup=True)
+        parts = [start_info]
+        page_info = None
+        if page_seg:
+            budget = max(PAGE_SEGMENT_MIN, TOTAL_MAX - float(start_info.get("duration") or 0) - 0.5)
+            page_info = normalize(page_seg, work / "page-720p.mp4",
+                                  max_seconds=min(PAGE_SEGMENT_MAX, budget))
+            parts.append(page_info)
+        concat([work / "start-720p.mp4"] + ([work / "page-720p.mp4"] if page_seg else []), target)
+        info = probe_mp4(target)
+        ready_seconds = terminal.get("ready_seconds")
+        covers: bool | None
+        if listening and ready_seconds is None:
+            covers = None      # 定时录制看不出就绪时刻，不假装知道
+        else:
+            covers = bool(listening and ready_seconds is not None
+                          and float(terminal.get("seconds") or 0) + 0.5 >= float(ready_seconds))
+        entry["segments"] = {
+            "terminal_seconds": start_info.get("duration"),
+            "page_seconds": (page_info or {}).get("duration"),
+            "has_page": bool(page_seg),
+            "ready_seconds": ready_seconds,
+            # 慢启动会快放压缩，所以这里比的是源录制时长有没有覆盖到就绪那一刻
+            "terminal_covers_ready": covers,
+            "source_terminal_seconds": terminal.get("seconds"),
+        }
+        entry.update({"recording": info, "over_limit": info["duration"] > TOTAL_MAX,
+                      "size_ok": (info["width"], info["height"]) == (TARGET_W, TARGET_H)})
     finally:
-        entry["window_closed"] = close_terminal_window(
-            terminal.get("as_window_id"), token=terminal.get("title_token", ""))
+        try:
+            entry["service"] = stop_service(terminal.get("tty", ""), port,
+                                            shell_pid=int(terminal.get("shell_pid") or 0))
+        finally:
+            if terminal.get("window_mode") == "document":
+                # 文档方式的窗口随 shell 退出自己关，不需要（也没有）Apple 事件权限
+                entry["window_closed"] = "auto"
+            else:
+                entry["window_closed"] = close_terminal_window(
+                    terminal.get("as_window_id"), token=terminal.get("title_token", ""))
     entry["seconds"] = round(time.time() - started, 1)
     if entry.get("startup_failed"):
         entry["failed_reason"] = entry["startup_failed"]
@@ -497,7 +811,6 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
               f"{str(entry['startup_failed'])[:160]}", flush=True)
     if entry["seconds"] > total_timeout:
         entry["failed_reason"] = f"单侧录屏用了 {entry['seconds']} 秒，超过上限 {total_timeout} 秒"
-    C.write_json(records / "recording.json", entry)
     return entry
 
 
@@ -519,6 +832,12 @@ def cmd_plan(args) -> None:
 
 def cmd_run(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    if args.execute and not getattr(args, "skip_doctor", False):
+        report = doctor_report()
+        if not report["ok"]:
+            C.die("录屏体检没过，先解决这些再开跑： " + "；".join(
+                f"{c['check']}: {c['detail']}" for c in report["checks"]
+                if c["blocking"] and c["ok"] is False))
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
     sides = C.SIDES if args.side == "both" else (args.side,)
     units = []
@@ -534,7 +853,10 @@ def cmd_run(args) -> None:
         try:
             return record_side(parent, task, side, execute=args.execute,
                                setup_timeout=args.setup_timeout,
-                               total_timeout=args.total_timeout)
+                               total_timeout=args.total_timeout,
+                               terminal_mode=getattr(args, "terminal_mode", "auto"),
+                               window_mode=getattr(args, "window_mode", "auto"),
+                               force=getattr(args, "force", False))
         except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累下一侧
             return {"编号": task["编号"], "folder": task["子文件夹名称"], "side": side,
                     "error": str(exc)[:300], "ok": False}
@@ -564,6 +886,9 @@ def _wanted(parent: Path, task: dict, side: str, args) -> bool:
     启动失败（startup_failed）算产物事实，默认不自动补录：修好再录就换了产物。
     确实要重录得显式加 --retry-startup-failed。
     """
+    if C.is_frozen(parent, task["子文件夹名称"]) and not getattr(args, "force", False):
+        # 已提交记录冻结：重录会换掉平台上那份证据，要重录得显式 --force
+        return False
     if not (getattr(args, "only_missing", False) or getattr(args, "retry_failed", False)):
         return True
     folder = task["子文件夹名称"]
@@ -571,12 +896,147 @@ def _wanted(parent: Path, task: dict, side: str, args) -> bool:
     target = records / "recording.mp4"
     if not target.exists():
         return True
+    info = C.read_json(records / "recording.json", {}) or {}
+    segments = info.get("segments") or {}
+    listening = (info.get("startup") or {}).get("listening")
+    if info.get("startup_failed") and not getattr(args, "retry_startup_failed", False):
+        # 产物起不来算产物事实，默认不自动补录：修好再录就换了产物
+        return False
+    if listening is True and (not segments.get("has_page")
+                              or segments.get("terminal_covers_ready") is False):
+        # 已有录屏缺页面段或没录到就绪时刻，按缺的补
+        return True
     if getattr(args, "retry_failed", False):
-        info = C.read_json(records / "recording.json", {}) or {}
-        if info.get("startup_failed") and not getattr(args, "retry_startup_failed", False):
-            return False
         return bool(info.get("failed_reason"))
     return False
+
+
+def recording_problems(info: dict, log: dict) -> list[str]:
+    """一段录屏合不合格：两段齐全、时长分辨率达标、启动段录到了就绪那一刻。"""
+    problems: list[str] = []
+    if info.get("duration", 0) > TOTAL_MAX:
+        problems.append(f"时长 {info.get('duration')} 秒超过 {TOTAL_MAX} 秒")
+    if (info.get("width"), info.get("height")) != (TARGET_W, TARGET_H):
+        problems.append(f"分辨率 {info.get('width')}x{info.get('height')} 不是 1280x720")
+    if log.get("failed_reason") and not log.get("startup_failed"):
+        problems.append(f"录屏本身失败: {log.get('failed_reason')}")
+    segments = log.get("segments") or {}
+    listening = (log.get("startup") or {}).get("listening")
+    terminal_seconds = segments.get("terminal_seconds") or 0
+    if terminal_seconds and float(terminal_seconds) < MIN_TERMINAL_SEGMENT:
+        problems.append(f"启动段只有 {terminal_seconds} 秒，太短")
+    if listening is True and not segments.get("has_page"):
+        problems.append("服务起得来却没有页面演示段，录屏不完整")
+    if listening is True and segments.get("terminal_covers_ready") is False:
+        problems.append("启动段没录到服务就绪那一刻，只有启动前半截")
+    return problems
+
+
+def terminal_automation_ok(*, probe_window: bool = False) -> tuple[bool, str]:
+    """能不能给 Terminal 发 Apple 事件（窗口录制要用）。
+
+    `get version` 这类只读查询不需要自动化授权就能过，所以体检要真开一次窗口：
+    `do script` 拿到窗口号再立刻关掉，才是录制时真正走的路径。
+    """
+    def denied(text: str) -> bool:
+        return "-1743" in text or "not allowed" in text.lower() or "未获得授权" in text
+
+    hint = ("没有把 Apple 事件发给 Terminal 的权限：系统设置 → 隐私与安全性 → "
+            "自动化 里给运行脚本的终端勾上控制 Terminal")
+    if not probe_window:
+        result = C.run_command(["osascript", "-e", 'tell application "Terminal" to get version'])
+        text = (result.stdout or result.stderr).strip()
+        if result.returncode == 0 and text:
+            return True, f"{text.splitlines()[0][:20]}（未试 do script）"
+        return False, hint if denied(text) else (text[:200] or "osascript 返回空")
+    opened = osascript('tell application "Terminal" to do script ""')
+    if denied(opened):
+        return False, hint
+    window_id = parse_window_id(opened)
+    if not window_id:
+        return False, f"do script 没返回窗口号: {opened[:160]}"
+    close_terminal_window(window_id)
+    return True, f"能开终端窗口（窗口号 {window_id}）"
+
+
+def screen_recording_ok() -> tuple[bool | None, str]:
+    """屏幕录制权限。拿不到检测接口就返回未知，交给真正录制时兜底。"""
+    try:
+        import Quartz
+    except ImportError:
+        return None, "没有 pyobjc，跳过检测"
+    checker = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
+    if checker is None:
+        return None, "系统没有提供检测接口，跳过"
+    try:
+        allowed = bool(checker())
+    except Exception as exc:  # noqa: BLE001
+        return None, f"检测失败: {exc}"
+    return allowed, "已授权" if allowed else "未授权，窗口录制拿不到画面"
+
+
+def document_window_ok() -> tuple[bool, str]:
+    """没有 Apple 事件授权时，.terminal 文档这条路能不能走。"""
+    if not shutil.which("open"):
+        return False, "找不到 open 命令"
+    terminals = ["/System/Applications/Utilities/Terminal.app",
+                 "/Applications/Utilities/Terminal.app"]
+    if not any(Path(path).exists() for path in terminals):
+        return False, "找不到 Terminal.app"
+    try:
+        import Quartz  # noqa: F401 - 用来按窗口标题反查 CGWindowID
+    except ImportError:
+        return False, "没有 pyobjc（Quartz），拿不到窗口号"
+    return True, "可以开 .terminal 文档并按窗口标题录"
+
+
+def doctor_report() -> dict:
+    """录屏前的体检：缺什么一次性说清，别让整批跑到一半才发现。"""
+    checks = []
+
+    def add(name: str, ok: bool | None, detail: str, *, blocking: bool = True) -> None:
+        checks.append({"check": name, "ok": ok, "blocking": blocking, "detail": detail})
+
+    try:
+        ffmpeg = C.ffmpeg_path()
+        add("ffmpeg", True, ffmpeg)
+    except Exception as exc:  # noqa: BLE001
+        add("ffmpeg", False, str(exc))
+    try:
+        import playwright  # noqa: F401
+
+        add("playwright", True, "已安装")
+    except ImportError as exc:
+        add("playwright", False, f"没装: {exc}")
+    ok, detail = terminal_automation_ok(probe_window=True)
+    if ok:
+        add("终端开窗", True, f"Apple 事件可用（{detail}）")
+    else:
+        doc_ok, doc_detail = document_window_ok()
+        add("终端开窗", doc_ok,
+            f"Apple 事件不可用（{detail}）；改用 .terminal 文档方式：{doc_detail}",
+            blocking=not doc_ok)
+    screen_ok, screen_detail = screen_recording_ok()
+    add("屏幕录制权限", screen_ok, screen_detail)
+    if shutil.which("caffeinate"):
+        add("caffeinate", True, shutil.which("caffeinate") or "")
+    else:
+        add("caffeinate", False, "找不到 caffeinate，屏幕睡着时窗口录制会挂死")
+    asleep = display_asleep()
+    add("屏幕状态", None if asleep is None else (not asleep),
+        "屏幕睡着了，录屏前会被唤醒" if asleep else "屏幕醒着", blocking=False)
+    blocking_bad = [c for c in checks if c["blocking"] and c["ok"] is False]
+    return {"ok": not blocking_bad, "checks": checks,
+            "blocking": [c["check"] for c in blocking_bad]}
+
+
+def cmd_doctor(args) -> None:
+    report = doctor_report()
+    C.print_json(report)
+    if not report["ok"]:
+        C.die("录屏体检没过： " + "；".join(
+            f"{c['check']}: {c['detail']}" for c in report["checks"]
+            if c["blocking"] and c["ok"] is False))
 
 
 def cmd_check(args) -> None:
@@ -591,21 +1051,37 @@ def cmd_check(args) -> None:
             records = C.side_dir(parent, folder, side, "records")
             path = records / "recording.mp4"
             log = C.read_json(records / "recording.json", {}) or {}
+            latest = C.read_json(records / "attempts" / "latest.json", {}) or {}
             if not path.exists():
                 rows.append({"folder": folder, "side": side, "missing": True,
-                             "failed_reason": log.get("failed_reason", "")})
+                             "failed_reason": log.get("failed_reason", ""),
+                             "last_attempt": latest.get("failed_reason", "")})
                 continue
             info = probe_mp4(path)
+            segments = log.get("segments") or {}
+            listening = (log.get("startup") or {}).get("listening")
+            problems = recording_problems(info, log)
+            old_format = not segments
+            notes = []
+            if log.get("startup_failed"):
+                notes.append("产物起不来，按事实写进理由，不要修好再补录")
+            if old_format:
+                notes.append("老格式录屏，没有两段与就绪记录，必要时用 --force 重录")
+            if log.get("terminal_fallback"):
+                notes.append("这一版是退回定时录制的，不保证录到就绪时刻")
+            elif listening is True and segments.get("terminal_covers_ready") is None:
+                notes.append("看不出是否录到就绪时刻，必要时重录")
             rows.append({
                 "folder": folder, "side": side, "duration": info["duration"],
                 "size": f"{info['width']}x{info['height']}",
                 "failed_reason": log.get("failed_reason", ""),
                 "startup_failed": log.get("startup_failed", ""),
-                "note": ("产物起不来，按事实写进理由，不要修好再补录"
-                         if log.get("startup_failed") else ""),
-                "ok": (info["duration"] <= TOTAL_MAX
-                       and (info["width"], info["height"]) == (TARGET_W, TARGET_H)
-                       and not log.get("failed_reason")),
+                "segments": segments,
+                "old_format": old_format,
+                "last_attempt": latest.get("failed_reason", ""),
+                "note": "；".join(notes),
+                "problems": problems,
+                "ok": not problems,
             })
     C.print_json({"parent": str(parent), "results": rows,
                   "bad": [r for r in rows if r.get("missing") or not r.get("ok")]})
@@ -614,11 +1090,14 @@ def cmd_check(args) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 录屏")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "run", "check"):
+    for name in ("plan", "run", "check", "doctor"):
         p = sub.add_parser(name)
-        p.add_argument("--parent", required=True)
+        p.add_argument("--parent", default="." if name == "doctor" else None,
+                       required=name != "doctor")
         p.add_argument("--range", default="")
         if name == "run":
+            p.add_argument("--skip-doctor", action="store_true",
+                           help="跳过开跑前的录屏体检（不推荐）")
             p.add_argument("--side", choices=["A", "B", "both"], default="both")
             p.add_argument("--parallel", type=int, default=1,
                            help="并发录制数，默认 1（串行，最稳）")
@@ -630,6 +1109,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="setup_cmd 的秒级上限")
             p.add_argument("--total-timeout", type=int, default=DEFAULT_RECORD_TIMEOUT,
                            help="单侧录屏的总墙钟上限")
+            p.add_argument("--terminal-mode", choices=["auto", "fixed"], default="auto",
+                           help="auto 一直录到服务就绪；fixed 退回按固定秒数定时录制")
+            p.add_argument("--window-mode", choices=["auto", "applescript", "document"],
+                           default="auto",
+                           help="开终端窗口的方式；没有 Apple 事件授权时会自动用 document")
+            p.add_argument("--force", action="store_true",
+                           help="已有合格录屏时也重新录，默认失败不覆盖旧录屏")
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")
     return parser
@@ -639,7 +1125,8 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.command == "run" and args.execute and args.confirm != "RECORD":
         C.die("录屏 --execute 需要 --confirm RECORD")
-    handler = {"plan": cmd_plan, "run": cmd_run, "check": cmd_check}[args.command]
+    handler = {"plan": cmd_plan, "run": cmd_run, "check": cmd_check,
+               "doctor": cmd_doctor}[args.command]
     try:
         handler(args)
     except C.GsbError as exc:

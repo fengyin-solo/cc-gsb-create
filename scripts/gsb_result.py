@@ -176,11 +176,23 @@ def validate_row(parent: Path, row: dict) -> list[str]:
             problems.append(f"缺 {column}")
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
-    problems.extend(R.check_one(str(row.get("GSB 理由", "")), str(row.get("GSB 结论", ""))))
-    problems.extend(f"备注: {p}" for p in R.check_note(str(row.get("备注", ""))))
+    folder = str(row.get("子文件夹名称", "") or "")
+    paths = C.task_paths(parent, folder) if folder else None
+    facts = (C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}) if paths else {}
+    frozen = bool(folder) and C.is_frozen(parent, folder)
+    if folder:
+        reason = C.read_json(paths["verify"] / "round-1.reason.json", {}) or {
+            "结论": row.get("GSB 结论", ""), "理由": row.get("GSB 理由", ""),
+            "备注": row.get("备注", ""),
+        }
+        problems.extend(R.row_problems(parent, folder, reason, facts)[0])
+    else:
+        problems.extend(R.check_one(str(row.get("GSB 理由", "")), str(row.get("GSB 结论", ""))))
+        problems.extend(f"备注: {p}" for p in R.check_note(str(row.get("备注", ""))))
     base_sha = SHA_RE.search(str(row.get("初始环境快照", "")))
     if not base_sha:
         problems.append("初始环境快照不是 40 位 commit permalink")
+    base_commit = base_sha.group(1) if base_sha else ""
     for side in C.SIDES:
         sha = SHA_RE.search(str(row.get(f"{side}-产物快照", "")))
         if not sha:
@@ -188,12 +200,50 @@ def validate_row(parent: Path, row: dict) -> list[str]:
         trace = Path(str(row.get(f"{side}-轨迹文件", "")))
         if not trace.exists():
             problems.append(f"{side}-轨迹文件不存在: {trace}")
+        elif f"/traces/{side}/" not in str(trace):
+            problems.append(f"{side}-轨迹文件不是 {side} 侧的轨迹: {trace}")
         recording = Path(str(row.get(f"{side}-运行录屏", "")))
         if not recording.exists():
             problems.append(f"{side}-运行录屏不存在: {recording}")
+        # 产物快照的父提交必须是初始环境快照
+        if sha and base_commit and paths:
+            repos = [paths[f"workspace{side}"], paths[f"origin{side}"]]
+            repo = next((item for item in repos if (item / ".git").exists()), None)
+            if repo is None:
+                if not frozen:
+                    problems.append(f"{side}-产物快照无法核对父提交：本地没有仓库")
+            else:
+                exists = C.run_command(
+                    ["git", "-C", str(repo), "cat-file", "-e", f"{sha.group(1)}^{{commit}}"])
+                if exists.returncode != 0:
+                    problems.append(f"{side}-产物快照在本地仓库里找不到: {sha.group(1)[:12]}")
+                else:
+                    artifact_parent = C.git_parent(sha.group(1), repo)
+                    if artifact_parent and artifact_parent != base_commit:
+                        problems.append(
+                            f"{side}-产物快照的父提交 {artifact_parent[:12]} 不等于初始环境快照 "
+                            f"{base_commit[:12]}")
+        side_facts = (facts.get(side) or {}) if facts else {}
+        fact_session = str(side_facts.get("session_id") or "")
+        if fact_session and str(row.get(f"{side}-SessionID", "")) != fact_session:
+            problems.append(f"{side}-SessionID 与事实卡不一致")
     if row.get("A-SessionID") and row.get("A-SessionID") == row.get("B-SessionID"):
         problems.append("A、B 的 SessionID 相同")
     return problems
+
+
+def row_warnings(parent: Path, row: dict) -> list[str]:
+    """提示级问题：不拦写表，但列出来让人核。"""
+    folder = str(row.get("子文件夹名称", "") or "")
+    if not folder:
+        return []
+    paths = C.task_paths(parent, folder)
+    reason = C.read_json(paths["verify"] / "round-1.reason.json", {}) or {
+        "结论": row.get("GSB 结论", ""), "理由": row.get("GSB 理由", ""),
+        "备注": row.get("备注", ""),
+    }
+    facts = C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}
+    return R.row_warnings(parent, folder, reason, facts)
 
 
 def cmd_validate(args) -> None:
@@ -202,11 +252,18 @@ def cmd_validate(args) -> None:
     if not rows:
         C.print_json({"parent": str(parent), "ok": False, "error": f"没有 {C.RESULT_NAME}"})
         return
-    report = [{"编号": r.get("编号"), "问题": validate_row(parent, r)} for r in rows]
-    texts = [{"folder": str(r.get("子文件夹名称")), "理由": str(r.get("GSB 理由", ""))} for r in rows]
+    report = [{"编号": r.get("编号"), "问题": validate_row(parent, r),
+               "警告": row_warnings(parent, r)} for r in rows]
+    # 已提交冻结的记录不参与批级查重与初始环境配额：平台上那份改不了
+    frozen = C.submitted_status(parent)
+    texts = [{"folder": str(r.get("子文件夹名称")), "理由": str(r.get("GSB 理由", "")),
+              "group": C.project_group(parent)}
+             for r in rows if str(r.get("子文件夹名称")) not in frozen]
     batch = R.cross_record_problems(texts) if len(texts) >= 2 else []
+    batch.extend(R.baseline_issue_batch_problems(texts))
     C.print_json({"parent": str(parent), "rows": len(rows),
                   "bad": [r for r in report if r["问题"]], "batch_problems": batch,
+                  "warnings": [r for r in report if r["警告"]],
                   "ok": not any(r["问题"] for r in report) and not batch})
 
 

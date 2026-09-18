@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -23,7 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsb_common as C  # noqa: E402
 
 VERDICTS = {"A 更好", "Same", "B 更好"}
-MIN_HAN, MAX_HAN = 200, 600
+MIN_HAN, MAX_HAN = 200, 500
+HAN_WARN = 470
 FORBIDDEN = "“”‘’《》〈〉（）【】〔〕「」『』——……*`"
 AI_PHRASES = ["首先", "其次", "综上所述", "整体而言", "值得注意的是", "总的来说",
               "无疑", "显著提升", "在整体上", "不难看出", "从整体上看"]
@@ -59,7 +61,69 @@ TRACE_METRIC_PATTERNS = [
     (re.compile(r"\d+\s*次失败"), "轨迹里的失败次数"),
     (re.compile(r"\d+\s*个事件"), "轨迹里的事件条数"),
     (re.compile(r"\d+\s*(个)?\s*tokens?\b", re.IGNORECASE), "轨迹里的 token 数"),
+    (re.compile(r"(退出码|退出状态|[Ee]xit\s*(code|码)?)\s*[:：=是以为]?\s*-?\d+"),
+     "轨迹里的退出码，改成这条命令报错退出这类说法"),
+    (re.compile(r"(增|删|新增|修改|改动|增加|减少|变更).{0,4}\d+\s*行"),
+     "产物 diff 的增删行数，只写改了哪些文件"),
+    (re.compile(r"\d+\s*行\s*(代码|改动|变更|新增|删除)"), "产物 diff 的增删行数，只写改了哪些文件"),
+    (re.compile(r"\d+\s*(insertions?|deletions?|files?\s+changed)", re.IGNORECASE),
+     "产物 diff 的增删行数，只写改了哪些文件"),
 ]
+
+# 跑题时遇到的网络与依赖类问题不是模型差异，不许进理由；产物本身对依赖的处理照旧可以写
+DEP_NET_TERMS = ["依赖", "网络", "pip", "npm install", "node_modules", "requirements",
+                 "registry", "镜像源", "代理", "证书", "包版本", "安装"]
+DEP_NET_FAILURE_HINTS = ["失败", "报错", "卡住", "卡在", "卡了", "超时", "连不上", "装不上",
+                         "装不起来", "找不到", "缺失", "冲突", "不可用", "被拒", "断开",
+                         "下不下来", "挂在", "没装", "起不来", "崩"]
+DEP_NET_SIGNATURES = [
+    (re.compile(r"ensurepip", re.IGNORECASE), "装依赖时的现场报错"),
+    (re.compile(r"command not found"), "装依赖时的现场报错"),
+    (re.compile(r"No matching distribution|Could not find a version", re.IGNORECASE),
+     "依赖源里找不到可安装的版本"),
+    (re.compile(r"npm ERR!", re.IGNORECASE), "装依赖时的现场报错"),
+    (re.compile(r"\b(ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET)\b"), "网络类报错"),
+    (re.compile(r"\bTLS\b|certificate|proxy", re.IGNORECASE), "网络类报错"),
+]
+
+# 初始环境问题：同一个项目最多一条文案围绕它展开，多了就是任务与运行环境没准备好
+BASELINE_TERMS = ["本来", "原有", "原先", "初始", "之前就", "老问题", "自带的"]
+BASELINE_PROBLEM_HINTS = ["就不", "不支持", "缺失", "缺", "卡住", "卡在", "报错",
+                          "失败", "不可用", "有问题", "异常", "不生效", "不显示", "打不开",
+                          "坏掉"]
+BASELINE_ISSUE_CAP = 1
+
+SIDE_BOTH_RE = re.compile(r"两边|双方|两侧|A 和 B|A 与 B")
+SIDE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])A(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])B(?![A-Za-z0-9_])")
+
+# 理由里声称跑过的动作 → 该侧轨迹里应该有的命令
+ACTION_CLAIMS = [
+    (re.compile(r"npm run build"), "npm run build",
+     re.compile(r"npm run build|vite build|next build|go build|cargo build|\bmake\b")),
+    (re.compile(r"类型检查|类型校验"), "类型检查",
+     re.compile(r"\btsc\b|vue-tsc|\bmypy\b|pyright|类型检查")),
+    (re.compile(r"构建"),
+     "构建", re.compile(r"npm run build|vite build|next build|go build|cargo build|\bmake\b")),
+    (re.compile(r"单元测试|\bpytest\b|跑了测试|跑过测试"), "测试",
+     re.compile(r"\bpytest\b|npm (run )?test|jest|vitest|go test|cargo test|unittest")),
+    (re.compile(r"\beslint\b|代码规范检查"), "代码规范检查",
+     re.compile(r"\beslint\b|\bruff\b|\bflake8\b|golangci-lint")),
+    (re.compile(r"\bcurl\b"), "curl", re.compile(r"\bcurl\b")),
+]
+
+FILE_EVIDENCE_RE = re.compile(
+    r"[\w./\-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml)")
+
+FILE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:文件|源文件)")
+CASE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:场景|用例|测试用例)")
+
+CN_NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+              "七": 7, "八": 8, "九": 9, "十": 10}
+
+STARTUP_FAILURE_WORDS = ["起不来", "启动失败", "没起来", "没有监听", "启动不了", "无法启动",
+                         "打不开", "进不去", "报错退出", "没能启动", "启动不起来"]
+
+ENV_NOISE_THRESHOLD = 3   # 与 gsb_facts.ENV_NOISE_THRESHOLD 保持一致
 
 
 # 能写成中文却留在文案里的英文词，只收不是代码标识的那些
@@ -142,12 +206,16 @@ def cmd_brief(args) -> None:
                 "只写 A、B 两次模型运行的产物与过程差异；录屏、录制时长、分辨率、帧率、"
                 "演示步骤路径、页面无报错这些验收现场读数一律不许出现",
                 "跑题环境也不许写：容器、镜像、宿主机、挂载、网关、env-file、跑题脚本都是 harness 的词。"
-                "装依赖失败就写它跑了什么、报了什么错，例如 A 装依赖时 ensurepip 没装起来、找不到 pip，"
-                "不要写在哪跑",
+                "网络与依赖类的问题同样不许写：装依赖失败、找不到 pip 或 node、下载超时、连不上源、"
+                "包版本冲突这些是环境现场，记到备注里，理由只写产物和行为差异；"
+                "产物本身对依赖的处理可以写，例如脚本会按顺序装前后端依赖、把依赖写进 requirements",
+                "出了具体数字就必须能核对：文件数要和产物 diff 对得上；"
+                "不许写增删行数、退出码，也不许写工具调用次数、失败次数这类从轨迹里数出来的量",
                 "过程写成发生了什么：卡在哪个文件、试了什么、失败成什么样；"
                 "线索里的工具调用次数、失败次数、事件条数、token、session id 只当参考，不许抄进文案",
                 "某一侧产物起不来就照实写，写成产物的性质：哪条启动命令、报了什么错、"
-                "用户会遇到什么；不许写验收或录制时启动失败，也不许替它修好再跑",
+                "用户会遇到什么；不许写验收或录制时启动失败，也不许替它修好再跑。"
+                "如果起不来的原因是网络或依赖，这条不写理由，判无效轮，修好环境重跑",
                 "口吻像人在说话：先说用户看到什么变化、哪里坏了，再点两边的差异；"
                 "不要逐项罗列属性名、类名、函数名和 px 值，每 100 汉字里的代码标识不超过 4 个，"
                 "不要反复用 A 在……；B 只在…… 这种对仗句，也别用处于、从而、进而这类书面词",
@@ -155,8 +223,21 @@ def cmd_brief(args) -> None:
                 "直接说哪一步失败、用户会碰到什么结果",
                 "能用中文就用中文：page_error 写页面报错、console 写控制台；文件名、命令、"
                 "报错原文、代码标识与结论枚举 Same 保留原样",
-                "每个数字与结论都要能在事实卡或产物里找到出处",
+                "每个数字与结论都要能在事实卡或产物里找到出处；"
+                "说某一侧跑过某条验证命令，那一侧的轨迹里必须真有这条命令且跑通了",
             ],
+            "evidence_fingerprint": facts.get("evidence_fingerprint", ""),
+            "写作示例": (
+                "两边都把测量结果存了下来，差别在清不清得干净。用户点清除测量点之后，"
+                "A 只清当前点集与读数，之前存下的历史条目还在；B 顺手把这条数据的全部历史"
+                "一起删了，刚存下几条记录的用户会直接丢掉。过程上 A 改动集中在存储层，"
+                "B 多花了几步在刷新后恢复筛选条件，两边收尾都跑过构建。"
+                "历史本来就是要留着的，A 的处理更贴题面，所以给 A。"
+            ),
+            "写作门槛": (
+                "先把用户看到的变化说清楚，过程只留一到两句；500 字装不下时删过程，"
+                "不删差异。写法细节见 references/gsb-reason.md。"
+            ),
             "A": {
                 "session_id": facts.get("A", {}).get("session_id", ""),
                 "permalink": facts.get("A", {}).get("permalink", ""),
@@ -181,8 +262,48 @@ def cmd_brief(args) -> None:
 
 # ---------------------------------------------------------------- check
 
-def forbidden_style_problems(text: str) -> list[str]:
-    """录屏读数与能写成中文的英文词：理由和备注都不许出现。"""
+def dependency_network_soft(text: str) -> list[str]:
+    """小句里同时出现依赖/网络的对象和失败字眼：提示级，不直接判不合格。
+
+    产物本身对依赖的处理（脚本按顺序装依赖、把依赖写进 requirements）是允许写的，
+    所以这条只能当提醒；明确的报错原文交给 `dependency_network_hard`。
+    """
+    problems: list[str] = []
+    for clause in re.split(r"[。；，,;]", text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        has_object = [term for term in DEP_NET_TERMS if term in clause]
+        has_failure = [term for term in DEP_NET_FAILURE_HINTS if term in clause]
+        if has_object and has_failure:
+            problems.append(
+                f"疑似网络或依赖类的问题（{'、'.join(has_object)} + {'、'.join(has_failure)}），"
+                "这类现场记到备注里，理由只写产物与行为差异"
+            )
+            break
+    return problems
+
+
+def dependency_network_hard(text: str) -> list[str]:
+    """明确的装依赖/网络报错原文：命中直接判不合格。"""
+    problems: list[str] = []
+    for pattern, label in DEP_NET_SIGNATURES:
+        found = pattern.search(text)
+        if found:
+            problems.append(f"出现{label}: {found.group(0).strip()}")
+    return problems
+
+
+def dependency_network_problems(text: str) -> list[str]:
+    """硬命中 + 疑似，一起返回；批级的初始环境配额用这个口径。"""
+    return dependency_network_hard(text) + dependency_network_soft(text)
+
+
+def forbidden_style_problems(text: str, *, for_reason: bool = True) -> list[str]:
+    """录屏读数与能写成中文的英文词：理由和备注都不许出现。
+
+    `for_reason=False` 用于备注：备注是本地留档，网络与依赖类现场可以写进去。
+    """
     problems: list[str] = []
     hit = sorted({ch for ch in FORBIDDEN if ch in text})
     if hit:
@@ -220,6 +341,8 @@ def forbidden_style_problems(text: str) -> list[str]:
         found = pattern.search(text)
         if found:
             problems.append(f"出现可用中文表达的英文词: {found.group(0)}（建议写 {suggestion}）")
+    if for_reason:
+        problems.extend(dependency_network_hard(text))
     return problems
 
 
@@ -247,10 +370,247 @@ def tone_problems(text: str) -> list[str]:
 
 
 def check_note(text: str) -> list[str]:
-    """备注比理由宽松：不卡长度与证据，但同样不许写录屏、不许中英混用。"""
+    """备注比理由宽松：不卡长度与证据，也不拦网络与依赖现场，但同样不许写录屏、不许中英混用。"""
     if not str(text or "").strip():
         return []
-    return forbidden_style_problems(str(text))
+    return forbidden_style_problems(str(text), for_reason=False)
+
+
+# ---------------------------------------------------------------- 与证据核对
+
+def _attributed_clauses(text: str) -> list[tuple[str, set[str]]]:
+    """把理由拆成小句，并判断每一句在说哪一侧。
+
+    同一句里先出现的侧别往后带：`A 改了 X，跑 npm run build 通过` 整句算 A 的。
+    没法判断侧别的小句记为集合空，后面的核对直接跳过，避免误伤。
+    """
+    out: list[tuple[str, set[str]]] = []
+    for sentence in re.split(r"[。！？\n]", str(text)):
+        if not sentence.strip():
+            continue
+        carry: set[str] = set()
+        for clause in re.split(r"[；;，,]", sentence):
+            clause = clause.strip()
+            if not clause:
+                continue
+            sides: set[str] = set()
+            both = SIDE_BOTH_RE.search(clause)
+            tokens = list(SIDE_TOKEN_RE.finditer(clause))
+            named = {token.group(0) for token in tokens}
+            if len(named) == 2:
+                # 同一小句里同时点了 A 和 B（例如 A 的 a.ts 与 B 的 b.ts），整句算两边
+                sides = {"A", "B"}
+            elif tokens:
+                last = tokens[-1]
+                if both and both.start() >= last.start():
+                    sides = {"A", "B"}
+                else:
+                    sides = {last.group(0)}
+            elif both:
+                sides = {"A", "B"}
+            if not sides:
+                sides = set(carry)
+            else:
+                carry = set(sides)
+            out.append((clause, sides))
+    return out
+
+
+def _side_commands(facts: dict, side: str) -> list[dict]:
+    return list((facts.get(side, {}).get("trace_summary") or {}).get("commands") or [])
+
+
+def _side_paths(facts: dict, side: str) -> set[str]:
+    data = facts.get(side, {}) or {}
+    summary = data.get("trace_summary") or {}
+    paths = {str(item.get("path") or "") for item in (summary.get("edits") or [])}
+    paths |= {str(item.get("path") or "") for item in (summary.get("reads") or [])}
+    for item in data.get("diff", {}).get("files", []) or []:
+        paths.add(str(item.get("path") or ""))
+    return {p for p in paths if p}
+
+
+def _path_in_side(path: str, side: str, facts: dict) -> bool:
+    known = _side_paths(facts, side)
+    base = path.rsplit("/", 1)[-1]
+    if path in known or base in known:
+        return True
+    if any(known_path.endswith(path) or path.endswith(known_path) for known_path in known if known_path):
+        return True
+    return any(path in str(cmd.get("command") or "") or base in str(cmd.get("command") or "")
+               for cmd in _side_commands(facts, side))
+
+
+def consistency_problems(text: str, facts: dict) -> list[str]:
+    """逐句核对理由里声称的动作、结果、文件与报错能不能在证据里找到。"""
+    problems: list[str] = []
+    if not facts:
+        return problems
+    clauses = _attributed_clauses(text)
+
+    # 1) 声称跑过某类验证命令，那一侧轨迹里得真有，而且得跑通
+    for clause, sides in clauses:
+        for pattern, label, command_pattern in ACTION_CLAIMS:
+            if not pattern.search(clause):
+                continue
+            for side in sorted(sides):
+                commands = _side_commands(facts, side)
+                matched = [cmd for cmd in commands if command_pattern.search(str(cmd.get("command") or ""))]
+                if not matched:
+                    problems.append(
+                        f"说 {side} 跑过 {label}，但 {side} 的轨迹里找不到这类命令，"
+                        "要么补出处要么改掉这句"
+                    )
+                    continue
+                codes = [cmd.get("exit_code") for cmd in matched]
+                if codes and all(code not in (0, None) for code in codes):
+                    problems.append(
+                        f"说 {side} 跑过 {label}，但 {side} 轨迹里这几条命令都是报错退出的，"
+                        "不要写成跑通过"
+                    )
+
+    # 2) 某一侧产物起不来，理由里必须写到；反过来这侧能起来就别写成起不来
+    for side in C.SIDES:
+        startup = (facts.get(side, {}) or {}).get("startup") or {}
+        if not startup:
+            continue
+        failed = str(startup.get("startup_failed") or "")
+        listening = startup.get("listening")
+        side_failure = any(side in sides and any(word in clause for word in STARTUP_FAILURE_WORDS)
+                           for clause, sides in clauses)
+        if failed and not side_failure:
+            problems.append(
+                f"{side} 的产物起不来（{failed[:60]}），理由里必须写成产物的性质；"
+                "如果起不来的原因是网络或依赖，这条不写理由，判无效轮重跑"
+            )
+        if not failed and listening is True and side_failure:
+            problems.append(f"{side} 的启动复核是通过的，理由里却写成起不来，先核对启动结果")
+
+    # 2b) 动手改代码前反复撞网络或依赖问题、或者装依赖就没过：这条运行本身不干净
+    for side in C.SIDES:
+        data = facts.get(side, {}) or {}
+        noise = (data.get("trace_summary") or {}).get("env_noise") or {}
+        if noise.get("heavy") or int(noise.get("before_edit_count") or 0) >= ENV_NOISE_THRESHOLD:
+            problems.append(
+                f"{side} 在动手改代码之前反复撞网络或依赖类报错"
+                f"（{noise.get('before_edit_count')} 次），这条按无效轮重跑，不要写理由"
+            )
+        setup_rc = (data.get("startup") or {}).get("setup_rc")
+        if setup_rc not in (0, None):
+            problems.append(
+                f"{side} 的启动复核卡在准备环境那一步（setup 退出码 {setup_rc}），"
+                "先确认是不是网络或依赖问题，是就按无效轮重跑，不要写理由"
+            )
+
+    # 3) 点名的文件要落在那一侧的改动或碰过的文件里
+    for clause, sides in clauses:
+        for path in FILE_EVIDENCE_RE.findall(clause):
+            if not sides:
+                continue
+            if not any(_path_in_side(path, side, facts) for side in sorted(sides)):
+                problems.append(
+                    f"说 {'/'.join(sorted(sides))} 动了 {path}，但这一侧的产物 diff 和轨迹里都没有这个文件，"
+                    "先核对再来写"
+                )
+
+    # 4) 引用报错原文要能在那一侧的轨迹或启动报错里找到
+    error_hits = re.findall(r"[A-Za-z][A-Za-z0-9_.]*(?:Error|Exception)\b|No such file|not found|Cannot find|Traceback|EADDRINUSE", text)
+    for token in sorted(set(error_hits)):
+        if not any(token.lower() in json.dumps(facts.get(side, {}), ensure_ascii=False).lower()
+                   for side in C.SIDES):
+            problems.append(f"引用了报错 {token}，但两侧的证据里都找不到，先核对原文")
+    return problems
+
+
+def _as_int(text: str) -> int | None:
+    text = str(text)
+    if text.isdigit():
+        return int(text)
+    if not text or any(char not in CN_NUMBERS for char in text):
+        return None
+    if "十" in text:
+        head, _, tail = text.partition("十")
+        tens = CN_NUMBERS[head] if head else 1
+        ones = CN_NUMBERS[tail] if tail else 0
+        return tens * 10 + ones
+    return CN_NUMBERS[text]
+
+
+def numeric_claims(text: str, facts: dict) -> tuple[list[str], list[dict]]:
+    """核对文案里的文件数、用例数：能对上就给出处，对不上就拦下来。"""
+    problems: list[str] = []
+    evidence: list[dict] = []
+    scale_markers = ("改动", "集中", "涉及", "一共", "新增", "修改", "动了", "覆盖", "改了")
+    relative_words = ("多", "比", "超", "同", "仅")
+    for clause, sides in _attributed_clauses(text):
+        if not sides:
+            continue
+        for regex, noun, source_key in ((FILE_COUNT_RE, "文件", "file_count"),
+                                        (CASE_COUNT_RE, "用例", "test_case_count")):
+            for match in regex.finditer(clause):
+                head = clause[max(0, match.start() - 6):match.start()]
+                if source_key == "file_count":
+                    # 「都落在同一个文件里」「比 A 多了两个文件」不是改动规模的计数
+                    if not any(marker in clause for marker in scale_markers):
+                        continue
+                    if any(word in head for word in relative_words):
+                        continue
+                claimed = _as_int(match.group(1))
+                if claimed is None:
+                    continue
+                for side in sorted(sides):
+                    actual = ((facts.get(side, {}) or {}).get("diff") or {}).get(source_key)
+                    source = f"{side}.diff.{source_key}"
+                    if actual is None:
+                        continue
+                    if int(actual) != claimed:
+                        problems.append(
+                            f"文案里说 {side} 有 {claimed} 个{noun}，"
+                            f"但事实卡里 {source} 是 {actual}，对不上"
+                        )
+                    else:
+                        evidence.append({"claim": match.group(0), "side": side,
+                                         "source": source, "value": actual})
+    return problems, evidence
+
+
+def baseline_issue(text: str) -> bool:
+    """这条理由是不是在拿初始环境问题当差异写。"""
+    if dependency_network_problems(text):
+        return True
+    for clause in re.split(r"[。；，,\n]", str(text)):
+        if any(term in clause for term in BASELINE_TERMS) and any(
+                hint in clause for hint in BASELINE_PROBLEM_HINTS):
+            return True
+    return False
+
+
+def freshness_problem(parent: Path, folder: str, facts: dict) -> list[str]:
+    """事实卡必须和当前证据对得上，否则先重跑 gsb_facts.py 再写理由。"""
+    if not facts:
+        return [f"{folder} 还没有事实卡，先跑 gsb_facts.py --execute"]
+    expected = facts.get("evidence_fingerprint")
+    if not expected:
+        return [f"{folder} 的事实卡是旧版，没有证据指纹，先重跑 gsb_facts.py --execute"]
+    task = {"编号": facts.get("编号"), "子文件夹名称": folder, "任务类型": facts.get("任务类型", ""),
+            "提示词": facts.get("prompt", "")}
+    actual = FACTS_MODULE.evidence_fingerprint(parent, task)
+    if actual != expected:
+        return [f"{folder} 的事实卡已过期（证据在写卡之后变过），先重跑 gsb_facts.py --execute，"
+                "理由和结果表都要按新证据重新核对"]
+    return []
+
+
+class _FactsModule:
+    """延迟导入 gsb_facts，避免与 gsb_result 形成环形导入。"""
+
+    def __getattr__(self, item):
+        import gsb_facts
+
+        return getattr(gsb_facts, item)
+
+
+FACTS_MODULE = _FactsModule()
 
 
 def check_one(text: str, verdict: str) -> list[str]:
@@ -271,6 +631,108 @@ def check_one(text: str, verdict: str) -> list[str]:
     if "A" not in text or "B" not in text:
         problems.append("没有分别写 A 与 B")
     return problems
+
+
+def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[list[str], list[dict]]:
+    """一条记录的全部闸门：风格 + 事实卡新鲜度 + 与证据核对 + 数字出处。"""
+    text = str(reason.get("理由", ""))
+    verdict = str(reason.get("结论", ""))
+    problems = check_one(text, verdict)
+    problems.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
+    evidence: list[dict] = []
+    if C.is_frozen(parent, folder):
+        # 已提交记录冻结：平台那份证据不能换，这里的风格问题只当提示，不再拦住
+        return [], evidence
+    stale = freshness_problem(parent, folder, facts)
+    if stale:
+        # 旧版或过期的事实卡没有命令与文件索引，接着核对只会刷出一堆假问题
+        problems.extend(stale)
+        return problems, evidence
+    problems.extend(consistency_problems(text, facts))
+    numeric_problems, evidence = numeric_claims(text, facts)
+    problems.extend(numeric_problems)
+    return problems, evidence
+
+
+def unattributed_claim_warnings(text: str, facts: dict) -> list[str]:
+    """归属不到单侧的动作与文件断言：提示写手补侧别，不直接判不合格。"""
+    out: list[str] = []
+    for clause, sides in _attributed_clauses(text):
+        if sides:
+            continue
+        for pattern, label, _ in ACTION_CLAIMS:
+            if pattern.search(clause):
+                out.append(f"这句说跑过 {label}，但看不出是哪一侧跑的，写清侧别再核对")
+        for path in FILE_EVIDENCE_RE.findall(clause):
+            out.append(f"这句提到 {path}，但看不出是哪一侧动的，写清侧别再核对")
+    return out
+
+
+def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[str]:
+    """提示级问题：不拦，但打印出来让人核。"""
+    text = str(reason.get("理由", ""))
+    if C.is_frozen(parent, folder):
+        # 冻结记录：风格问题也只提示
+        style = check_one(text, str(reason.get("结论", "")))
+        style.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
+        return [f"已提交冻结，只提示：{item}" for item in style]
+    out = dependency_network_soft(text)
+    if facts and not freshness_problem(parent, folder, facts):
+        out.extend(unattributed_claim_warnings(text, facts))
+    return out
+
+
+def baseline_issue_batch_problems(items: list[dict]) -> list[str]:
+    """同一个项目允许一条理由围绕初始环境问题，多出来的必须重写或重跑。"""
+    groups: dict[str, list[str]] = {}
+    for item in items:
+        if baseline_issue(item["理由"]):
+            groups.setdefault(str(item.get("group", "")), []).append(item["folder"])
+    problems = []
+    for group, flagged in groups.items():
+        if len(flagged) > BASELINE_ISSUE_CAP:
+            label = f"{group} " if group else ""
+            problems.append(f"{label}同一个项目有 {len(flagged)} 条理由在讲初始环境问题（{flagged}），"
+                            f"最多允许 {BASELINE_ISSUE_CAP} 条；"
+                            "多出来的按无效轮重跑或改写成本次改动的差异")
+    return problems
+
+
+def scan_reason_status(parent: Path, tasks: list[dict]) -> dict:
+    """按三类扫一遍文案状态：缺理由 / 事实卡过期 / 被闸门拦下。"""
+    frozen = C.submitted_status(parent)
+    missing: list[dict] = []
+    stale: list[dict] = []
+    blocked: list[dict] = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        item = {"编号": task["编号"], "folder": folder}
+        if folder in frozen:
+            continue
+        reason = load_reason(parent, folder)
+        text = str(reason.get("理由", ""))
+        if not text.strip():
+            missing.append(item)
+            continue
+        facts = C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.facts.json", {}) or {}
+        problems, _ = row_problems(parent, folder, reason, facts)
+        stale_hits = [p for p in problems if "事实卡" in p]
+        if stale_hits:
+            stale.append({**item, "原因": stale_hits[0]})
+        others = [p for p in problems if "事实卡" not in p]
+        if others:
+            blocked.append({**item, "problems": others})
+    return {"missing": missing, "stale": stale, "blocked": blocked,
+            "pending": missing + stale + blocked}
+
+
+def write_reason_todo(parent: Path, tasks: list[dict] | None = None) -> dict:
+    payload = scan_reason_status(parent, tasks or C.select_tasks(parent, None))
+    payload["updated_at"] = C.now_iso()
+    C.write_json(Path(parent) / "runs" / "reason-todo.json", payload)
+    return payload
 
 
 def cross_record_problems(items: list[dict]) -> list[str]:
@@ -300,6 +762,7 @@ def cross_record_problems(items: list[dict]) -> list[str]:
 def cmd_check(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    frozen = C.submitted_status(parent)
     items, report = [], []
     for task in tasks:
         if C.is_skipped(task):
@@ -311,14 +774,39 @@ def cmd_check(args) -> None:
         if not text:
             report.append({"folder": folder, "problems": ["还没有写理由（缺 verify/round-1.reason.json）"]})
             continue
-        problems = check_one(text, verdict)
-        problems.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
-        report.append({"folder": folder, "han": han_count(text),
-                       "verdict": verdict, "problems": problems})
-        items.append({"folder": folder, "理由": text})
+        facts = C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.facts.json", {}) or {}
+        problems, evidence = row_problems(parent, folder, reason, facts)
+        entry = {"folder": folder, "han": han_count(text), "verdict": verdict, "problems": problems}
+        if evidence:
+            entry["数字出处"] = evidence
+        soft = row_warnings(parent, folder, reason, facts)
+        if soft:
+            entry["warnings"] = soft
+        if folder in frozen:
+            entry["frozen"] = frozen[folder]
+            entry["note"] = "已提交记录冻结：只查风格，不再要求重跑事实卡；要改先清掉提交状态"
+        report.append(entry)
+        if folder not in frozen:
+            # 冻结记录不进批级查重与初始环境配额
+            items.append({"folder": folder, "理由": text, "group": C.project_group(parent)})
     batch = cross_record_problems(items) if len(items) >= 2 else []
+    batch.extend(baseline_issue_batch_problems(items))
     C.print_json({"parent": str(parent), "rows": report, "batch_problems": batch,
+                  "warnings": [{"folder": r["folder"], "warnings": r["warnings"]}
+                               for r in report if r.get("warnings")],
                   "ok": not any(r["problems"] for r in report) and not batch})
+
+
+def cmd_todo(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    payload = scan_reason_status(parent, tasks)
+    if args.execute:
+        payload = write_reason_todo(parent, tasks)
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "missing": [item["folder"] for item in payload["missing"]],
+                  "stale": [item["folder"] for item in payload["stale"]],
+                  "blocked": [item["folder"] for item in payload["blocked"]]})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,13 +820,17 @@ def build_parser() -> argparse.ArgumentParser:
     check = sub.add_parser("check")
     check.add_argument("--parent", required=True)
     check.add_argument("--range", default="")
+    todo = sub.add_parser("todo")
+    todo.add_argument("--parent", required=True)
+    todo.add_argument("--range", default="")
+    todo.add_argument("--execute", action="store_true")
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
     try:
-        {"brief": cmd_brief, "check": cmd_check}[args.command](args)
+        {"brief": cmd_brief, "check": cmd_check, "todo": cmd_todo}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

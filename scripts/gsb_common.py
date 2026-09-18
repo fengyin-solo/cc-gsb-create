@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +49,19 @@ TASK_TYPE_MAP = {
 KEEPALIVE = (
     "trap 'pkill -TERM -x claude 2>/dev/null; sleep 3; exit 0' TERM INT; sleep infinity & wait"
 )
+
+# 网络与依赖类的现场报错：装依赖、找不到解释器、源不可达这些都算环境噪声
+DEP_NET_ERROR_RE = re.compile(
+    r"command not found|ensurepip|No matching distribution|Could not find a version|"
+    r"npm ERR!|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET|"
+    r"certificate|proxy|Could not fetch URL|Temporary failure in name resolution",
+    re.IGNORECASE,
+)
+
+
+def looks_like_env_failure(text: str) -> bool:
+    """一段报错是不是网络或依赖这类环境现场，不是模型改出来的问题。"""
+    return bool(DEP_NET_ERROR_RE.search(str(text or "")))
 
 CLAUDE_FLAGS = [
     "--safe-mode",
@@ -91,6 +106,31 @@ def write_json(path: Path, payload) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+
+def sha256_file(path: Path) -> str:
+    """文件内容的短哈希，拿不到文件时返回空串。"""
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def fingerprint(payload) -> str:
+    """把一段结构化证据压成短指纹；顺序固定，内容不变指纹就不变。"""
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def skill_fingerprint() -> str:
+    """这套脚本当前版本的指纹：日志里留一份，事后能对上跑的是哪版逻辑。"""
+    files = sorted((SKILL_DIR / "scripts").glob("*.py"))
+    return fingerprint({f.name: sha256_file(f) for f in files})
 
 
 def run_command(cmd: list[str], *, check: bool = False, cwd: Path | None = None,
@@ -168,6 +208,51 @@ def select_tasks(parent: Path, numbers: list[int] | None) -> list[dict]:
             raise GsbError(f"编号 {number} 不在 {WORKBOOK_NAME} 里")
         chosen.append(by_number[number])
     return chosen
+
+
+def submitted_status(parent: Path) -> dict[str, str]:
+    """结果表里已经写了提交状态的记录：这些编号冻结，不再重录、重写或重新取证。
+
+    已提交的证据换了（重跑模型、重录屏、重写理由）就会和平台上那份对不上，
+    所以冻结以后只允许保留原样；确实要改就先把表里的提交状态清掉。
+    """
+    import openpyxl
+
+    path = Path(parent) / RESULT_NAME
+    if not path.exists():
+        return {}
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True)
+    except Exception:  # noqa: BLE001 - 结果表读不了就当没有冻结记录
+        return {}
+    ws = wb[RESULT_SHEET] if RESULT_SHEET in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return {}
+    header = [str(c).strip() if c is not None else "" for c in rows[0]]
+    if "提交状态" not in header:
+        return {}
+    out: dict[str, str] = {}
+    for raw in rows[1:]:
+        record = dict(zip(header, raw))
+        status = str(record.get("提交状态") or "").strip()
+        folder = str(record.get("子文件夹名称") or "").strip()
+        if status and folder:
+            out[folder] = status
+    return out
+
+
+def is_frozen(parent: Path, folder: str) -> bool:
+    return str(folder) in submitted_status(parent)
+
+
+def project_group(parent: Path) -> str:
+    """这批题来自哪个源项目：初始环境问题是项目级的，配额按这个分组算。
+
+    清单里没写 source_project 就退回父目录名（当前用法是一父目录一项目）。
+    """
+    manifest = read_json(Path(parent) / REPO_MANIFEST, {}) or {}
+    return str(manifest.get("source_project") or manifest.get("source") or Path(parent).name)
 
 
 def is_skipped(task: dict) -> bool:

@@ -173,6 +173,7 @@ class Heartbeat:
             "updated_at": C.now_iso(),
             "pid": os.getpid(),
             "elapsed": round(time.time() - self.started_at, 1),
+            "skill_fingerprint": C.skill_fingerprint(),
             "running": self.board.snapshot(),
         }
         payload.update(self.state_fn())
@@ -895,7 +896,11 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
                 record["verdict"] = "push_failed"
 
     if not record.get("ok"):
-        kind, fingerprint = classify_failure(record, finished, stream_tail(paths["stream"]))
+        # stream 在侧目录下，不在 task_paths 里；直接用 task_paths 取会 KeyError，
+        # 把每一次失败都误判成 crashed|KeyError。
+        kind, fingerprint = classify_failure(
+            record, finished, stream_tail(side_paths(parent, folder, side)["stream"])
+        )
         record.update({"kind": kind, "fingerprint": fingerprint})
     if board:
         board.drop(folder, side)
@@ -990,8 +995,8 @@ class DownstreamRunner:
                 }
             except Exception as exc:  # noqa: BLE001 - 这一侧录屏失败不影响下一侧
                 entry["recording"][side] = f"failed: {str(exc)[:200]}"
-                C.write_json(C.side_dir(self.parent, folder, side, "records") / "recording.json",
-                             {"folder": folder, "side": side, "failed_reason": str(exc)[:400]})
+                # 录屏失败只留 attempt，不覆盖已有的合格 recording.json 与 mp4
+                REC.note_failed_attempt(self.parent, folder, side, str(exc))
                 print(f"[downstream] {folder}-{side} 录屏失败：{str(exc)[:160]}", flush=True)
         try:
             facts = FACTS.build_facts(self.parent, task)
@@ -1006,11 +1011,17 @@ class DownstreamRunner:
         print(f"[downstream] {folder} 完成：{entry['recording']} {entry['facts']}", flush=True)
 
     def _write_reason_todo(self) -> None:
-        C.write_json(Path(self.parent) / "runs" / "reason-todo.json", {
-            "updated_at": C.now_iso(),
-            "pending": sorted(self.pending_reason(), key=lambda item: item["编号"]),
-            "note": "事实卡已就绪、还缺 verify/round-1.reason.json 的题",
-        })
+        """三类都列出来：缺理由 / 事实卡过期 / 被闸门拦下。"""
+        import gsb_reason as R
+
+        try:
+            R.write_reason_todo(Path(self.parent), list(self.tasks.values()))
+        except Exception as exc:  # noqa: BLE001 - 清单写不出来不能拖垮批次
+            C.write_json(Path(self.parent) / "runs" / "reason-todo.json", {
+                "updated_at": C.now_iso(),
+                "pending": sorted(self.pending_reason(), key=lambda item: item["编号"]),
+                "error": str(exc)[:200],
+            })
 
 
 def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
@@ -1187,6 +1198,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         heartbeat.stop({"phase": "finished", "done": sorted(results), "deferred": sorted(deferred)})
 
     return {
+        "skill_fingerprint": C.skill_fingerprint(),
         "results": results,
         "deferred": deferred,
         "downstream": downstream_runner.results if downstream_runner else [],
@@ -1392,6 +1404,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     command = args.command
+    if getattr(args, "execute", False):
+        # 跑的是哪一版脚本留个痕：改了脚本之后在跑的批次不会互相误判
+        print(f"[skill] 脚本指纹 {C.skill_fingerprint()}（scripts/*.py）", flush=True)
     if command in ("run", "collect", "pipeline", "cleanup", "resume") and args.execute:
         expected = {"run": "RUN", "pipeline": "PIPELINE", "collect": "COLLECT",
                     "cleanup": "CLEANUP", "resume": "RUN"}[command]

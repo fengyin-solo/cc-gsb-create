@@ -597,7 +597,15 @@ def cmd_submit(args) -> None:
         if is_discarded(row):
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "数据状态是废弃，永不提交"})
             continue
-        data, _, _ = build_payload(row, fields)
+        data, payload_problems, _ = build_payload(row, fields)
+        # 提交前再过一遍本地闸门：风格、事实卡过期、与证据核对、数字出处
+        gate_problems = R.validate_row(parent, row) + payload_problems
+        if gate_problems:
+            results.append({"编号": row.get("编号"), "ok": False,
+                            "skipped": "本地闸门没过，先修再提交",
+                            "问题": gate_problems[:10]})
+            print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+            continue
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "平台上已有同 Session 的记录"})
             continue
