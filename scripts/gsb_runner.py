@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -30,12 +31,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsb_common as C  # noqa: E402
 
 
-# 默认预算：一轮跑不完就重排队，别让一条卡住占着槽位不放
-DEFAULT_FIRST_TIMEOUT = 45 * 60          # 每侧第 1 轮硬上限
-DEFAULT_RETRY_TIMEOUT = 25 * 60          # 第 2 轮起的硬上限
+# 默认预算：一轮跑不完就重排队，别让一条卡住占着槽位不放。
+#
+# 2026-09-19 用 cc-02051 的 51 次成功轮复算过时长分布：中位 33.7 分钟，
+# 超过 25 分钟的 41/51（80%），超过 45 分钟的 15/51（29%）。
+# 也就是说"重试轮只给 25 分钟"等于让绝大多数重试注定再失败一次，
+# 而重跑一轮的成本（中位 34 分钟）比多占 15 分钟槽位贵得多。
+# 真正的"卡住"归 `--stall-minutes`（8 分钟没事件 / 16 分钟只有 thinking）管，
+# 硬超时只兜底"一直在动但永远做不完"的病态轮，所以两轮给同样的额度。
+DEFAULT_FIRST_TIMEOUT = 60 * 60          # 每侧每轮硬上限
+DEFAULT_RETRY_TIMEOUT = 60 * 60          # 重试轮同样额度：轮次不说明还剩多少活
 DEFAULT_STALL_MINUTES = 8                # 这么久没有干活事件就判卡住
 DEFAULT_RETRY_BUDGET = 15                # 连续这么多次 api_retry 都没有落地动作才判网关不可用
-DEFAULT_SIDE_BUDGET_MINUTES = 75         # 单侧累计墙钟预算，超了转 deferred
+DEFAULT_SIDE_BUDGET_MINUTES = 120        # 单侧累计墙钟预算，超了转 deferred（够两轮整额）
 DEFAULT_BATCH_BUDGET_MINUTES = 360       # 整批墙钟预算，到点只收尾不开新轮
 INFRA_PAUSE_MAX_SECONDS = 10 * 60        # 网关不可达时最多冻这么久，别把整批按小时冻住
 INFRA_PROBE_SECONDS = 45                 # 等待期间的探活间隔
@@ -48,13 +56,54 @@ MAX_PUSH_RETRIES = 4                     # 推送反复失败就停手，别无�
 REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免整批同一秒再撞网关
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
+PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
+# 2026-09-19 实测：网关 `llm.jzxhnh.com` 的并发上限是 8，而且是同一把 key 的整机共享额度，
+# 不是每个项目各一份。所以默认跑 6，最多允许压到 8；再往上只会互相挤成 429。
+GATEWAY_CONCURRENCY_CEILING = 8
 
-# 这些字样指向网关 / 网络 / 镜像，不是模型的锅，不按模型失败烧重试次数
-INFRA_MARKERS = (
-    "ssl_error", "libressl", "tls", "401", "403", "authentication_failed",
-    "connection refused", "could not resolve host", "no such host", "i/o timeout",
-    "dial tcp", "unexpected eof", "502 bad gateway", "503 service", "504 gateway",
-    "manifest unknown", "no such image", "tls handshake timeout",
+# 网关 / 网络 / 镜像类故障的现场特征：只认带上下文的写法，不认裸数字。
+#
+# 2026-09-19 实测教训：老版本把 "401" / "403" 当裸子串匹配，52 个 stream 里 37 个含
+# "401"、10 个含 "403"，逐个看上下文全是 uuid（"uuid":"ab768851-ee19-4016-…"）和
+# 消息 id（"id":"msg_95c6ef4039082a59…"），而真正的 `"error_status":401` 一处都没有。
+# 结果 101 次失败尝试里 62 次被贴上假的 401/403 指纹，其中 31 次本该按模型失败处理，
+# 却去暂停整批、探活网关、还占掉 infra 熔断次数。
+# 所以顺序固定为：先抹掉标识符与模型自述 → 再按结构化写法匹配。
+NOISE_PATTERNS = (
+    re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I),
+    re.compile(r"\bmsg_[0-9a-z]{6,}\b", re.I),
+    re.compile(r"\b[0-9a-f]{24,}\b", re.I),
+    re.compile(r'"(?:uuid|session_id|request_id|trace_id)"\s*:\s*"[^"]*"', re.I),
+    # 模型自己的思考文本里会引用报错原文（"connection refused confirmed"），
+    # 那是它对现场的复述，不是网关的报文；工具结果里的同一句话照旧保留。
+    re.compile(r'"thinking"\s*:\s*"(?:[^"\\]|\\.)*"', re.I),
+)
+
+INFRA_PATTERNS = (
+    ("authentication_failed", re.compile(r'"error_status"\s*:\s*40[13]\b')),
+    ("authentication_failed", re.compile(r'"status(?:_code)?"\s*:\s*40[13]\b')),
+    # 不收裸的 unauthorized / forbidden：模型抓网页拿到 403 页面也会带这个词，
+    # 那是模型的现场，不是网关的锅。也不收 `401 unauthorized` / `http 401` 这类
+    # 散文写法——2026-09-19 实测，改认证的题里模型会自己讨论 "http 401/403"，
+    # 这种文本会把干净的运行判成网关故障。只认带引号的字段名。
+    ("authentication_failed",
+     re.compile(r"authentication[_ ]failed|invalid[_ ]api[_ ]key|\bapi key\b.*\binvalid\b")),
+    # 重试事件里的 5xx 一样是网关侧的：这个字段名只在 api_retry 报文里出现，
+    # 不像裸数字那样会撞上模型自己的输出。
+    ("5xx_error_status", re.compile(r'"error_status"\s*:\s*5\d\d\b')),
+    ("5xx_error_status", re.compile(r'"status(?:_code)?"\s*:\s*5\d\d\b')),
+    ("ssl_error", re.compile(r"ssl[ _-]?error|libressl|\bssl\b.*\berror\b")),
+    ("tls", re.compile(r"tls handshake|tls: |certificate (?:verify|expired|has expired)")),
+    ("connection refused", re.compile(r"connection refused|econnrefused")),
+    ("dns", re.compile(r"could not resolve host|no such host|name or service not known|eai_again")),
+    ("i/o timeout", re.compile(r"i/o timeout|dial tcp|connection timed out|etimedout")),
+    ("unexpected eof",
+     re.compile(r"unexpected eof|connection reset by peer|econnreset|broken pipe")),
+    ("502 bad gateway", re.compile(r"bad gateway|\bhttp[/ ]502\b")),
+    ("503 service", re.compile(r"service unavailable|\bhttp[/ ]503\b")),
+    ("504 gateway", re.compile(r"gateway time-?out|\bhttp[/ ]504\b")),
+    ("manifest unknown", re.compile(r"manifest unknown")),
+    ("no such image", re.compile(r"no such image|pull access denied")),
 )
 
 
@@ -330,6 +379,43 @@ echo $? > {_q(str(paths['exitcode']))}
             "launched_at": time.time()}
 
 
+class ClaudeSlots:
+    """模型并发闸门：只圈住"claude 真正在跑"的那一段。
+
+    2026-09-19 实测：旧实现用 `len(running) < parallel` 控制并发，而一个 future
+    从铺工作区一路做到推送，收轨迹与推送（单次最慢 108 分钟、累计 7 小时）也占着
+    模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, int(limit))
+        self._sem = threading.Semaphore(self.limit)
+        self._lock = threading.Lock()
+        self._in_use = 0
+
+    @property
+    def in_use(self) -> int:
+        with self._lock:
+            return self._in_use
+
+    def try_acquire(self) -> bool:
+        """非阻塞拿一个槽位；拿不到就返回 False，让调度去跑别的侧。"""
+        if not self._sem.acquire(blocking=False):
+            return False
+        with self._lock:
+            self._in_use += 1
+        return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._in_use <= 0:
+                # 重复归还是并发路径写错了：宁可少放一个槽位，也不要凭空把并发抬上去
+                print("[slots] 收到重复归还，忽略（并发口径保守处理）", flush=True)
+                return
+            self._in_use -= 1
+        self._sem.release()
+
+
 class StreamWatcher:
     """按字节增量扫流式输出，判断这一轮还在不在往前走。
 
@@ -452,14 +538,21 @@ def workspace_changed(parent: Path, folder: str, side: str) -> bool:
     return bool(C.git_status(workspace))
 
 
-def archive_attempt(parent: Path, folder: str, side: str) -> str:
+def archive_attempt(parent: Path, folder: str, side: str,
+                    keys: tuple[str, ...] = ("stream", "stderr", "exitcode",
+                                             "session_id", "trace")) -> str:
+    """把上一轮的现场挪到 attempts/try-N/ 归档。
+
+    `keys` 默认把轨迹一起归档；重跑一个**已经推送过**的侧时要少归档轨迹——
+    那一份是结果表里引用着的证据，留在原位直到新一轮的轨迹把它替换掉。
+    """
     paths = side_paths(parent, folder, side)
     index = 1
     while (paths["attempts"] / f"try-{index}").exists():
         index += 1
     target = paths["attempts"] / f"try-{index}"
     target.mkdir(parents=True, exist_ok=True)
-    for key in ("stream", "stderr", "exitcode", "session_id", "trace"):
+    for key in keys:
         source = paths[key]
         if source.exists():
             source.replace(target / source.name)
@@ -478,6 +571,16 @@ def settle_previous_attempt(parent: Path, folder: str, side: str, *, timeout: fl
     return {"killed": killed, "exitcode_present": paths["exitcode"].exists()}
 
 
+def has_leftover_evidence(paths: dict) -> bool:
+    """桌上有没有上一轮留下的现场（流、退出码、会话号）。
+
+    2026-09-19 实测：旧口径按 `attempt > 1` 决定要不要清理与归档，而 infra / throttle
+    重排队不递增 attempt，结果 152 次跑里 149 次都当"第 1 轮"处理——
+    失败轮的 stream 被下一轮直接覆盖，取证没了。现在只看桌上有没有残留。
+    """
+    return any(paths[key].exists() for key in ("stream", "exitcode", "stderr", "session_id"))
+
+
 # ---------------------------------------------------------------- 失败分类
 
 def stream_tail(path: Path, limit: int = 40000) -> str:
@@ -492,11 +595,23 @@ def stream_tail(path: Path, limit: int = 40000) -> str:
         return ""
 
 
+def scrub_noise(text: str) -> str:
+    """把 uuid / 消息 id / 会话 id 与模型自述抹掉，只留真正的报错现场。
+
+    不抹的话，串流里的随机 id 会撞上 `401` `403` 这种短数字，判据就变成掷骰子。
+    """
+    cleaned = str(text or "")
+    for pattern in NOISE_PATTERNS:
+        cleaned = pattern.sub("<id>", cleaned)
+    return cleaned
+
+
 def infra_marker(text: str) -> str:
-    lowered = (text or "").lower()
-    for marker in INFRA_MARKERS:
-        if marker in lowered:
-            return marker
+    """这段输出是不是网关 / 网络 / 镜像故障，是的话给出判据名。"""
+    lowered = scrub_noise(text).lower()
+    for name, pattern in INFRA_PATTERNS:
+        if pattern.search(lowered):
+            return name
     return ""
 
 
@@ -957,11 +1072,14 @@ def unit_key(task: dict, side: str) -> str:
 
 
 def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post: bool,
-                timeout: int, board: ProgressBoard | None = None, mode: str = "run") -> dict:
+                timeout: int, board: ProgressBoard | None = None, mode: str = "run",
+                slots: ClaudeSlots | None = None) -> dict:
     """跑一轮，不负责重试也不负责排队。
 
     mode="run" 正常跑一轮 claude；mode="push" 只把已有的提交重推一遍，不重跑模型。
     返回里的 ok / verdict / seconds / kind / fingerprint 是调度器的判据。
+    `slots` 是模型并发槽位：由调度器在提交前拿好，这一轮模型跑完（wait_side 返回）
+    就立刻归还，后面的收轨迹与推送不再占用模型并发。
     """
     folder = task["子文件夹名称"]
     started = time.time()
@@ -982,20 +1100,24 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     base_commit = manifest.get("base_commit", "")
     repo_url = _repo_url(manifest, folder)
 
+    # 只要桌上有上一轮的残留就先收干净再铺工作区：归档失败轮的 stream 是取证的一部分，
+    # 不能因为"这次算第几轮"就跳过（infra / throttle 的重排队以前就踩了这个坑）。
+    # 已经推送过的侧要重跑时，轨迹留在原位：结果表引用的是那条路径，
+    # 归档走会让表里的链接失效（新轨迹收下来时才会替换它）。
+    pushed_before = load_side_state(parent, folder, side).get("status") == "pushed"
     settled, archived = {}, ""
-    if attempt > 1:
+    if has_leftover_evidence(side_paths(parent, folder, side)):
         settled = settle_previous_attempt(parent, folder, side)
-        archived = archive_attempt(parent, folder, side)
+        archived = archive_attempt(
+            parent, folder, side,
+            keys=("stream", "stderr", "exitcode", "session_id")
+            if pushed_before else ("stream", "stderr", "exitcode", "session_id", "trace"))
     C.seed_workspace(paths[f"origin{side}"], paths[f"workspace{side}"], base_commit, repo_url)
     save_side_state(parent, folder, side, {
         "folder": folder, "side": side, "number": task["编号"], "status": "seeded",
         "seeded_at": C.now_iso(), "attempt": attempt,
     })
     record: dict = {"attempt": attempt, "mode": "run", "archived": archived, "settled": settled}
-    launch = launch_side(parent, task, side, image=args.image, key_file=key_file)
-    record.update(launch)
-    print(f"[{folder}-{side}] 第 {attempt} 轮起跑 {C.now_iso()}", flush=True)
-
     hook = None
     if board:
         board.set(folder, side, {"attempt": attempt, "phase": "running", "started_at": C.now_iso(),
@@ -1005,11 +1127,20 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
                  _attempt: int = attempt) -> None:
             board.patch(_folder, _side, {"phase": "running", "attempt": _attempt, **snapshot})
 
-    finished = wait_side(parent, task, side, timeout=timeout,
-                         since=launch.get("launched_at"),
-                         stall_seconds=max(0, args.stall_minutes) * 60,
-                         tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
-                         retry_budget=max(0, args.retry_budget), progress_hook=hook)
+    try:
+        launch = launch_side(parent, task, side, image=args.image, key_file=key_file)
+        record.update(launch)
+        print(f"[{folder}-{side}] 第 {attempt} 轮起跑 {C.now_iso()}", flush=True)
+        finished = wait_side(parent, task, side, timeout=timeout,
+                             since=launch.get("launched_at"),
+                             stall_seconds=max(0, args.stall_minutes) * 60,
+                             tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
+                             retry_budget=max(0, args.retry_budget), progress_hook=hook)
+    finally:
+        if slots is not None:
+            # 模型跑完了（或者这一轮炸了）：收轨迹、提交、推送都走网络，
+            # 不该继续占着模型并发。异常路径也要还，否则槽位会漏。
+            slots.release()
     record.update(finished)
     record["seconds"] = round(time.time() - started, 1)
 
@@ -1132,13 +1263,39 @@ class DownstreamRunner:
         task = self.tasks[folder]
         started = time.time()
         entry: dict = {"folder": folder, "recording": {}, "facts": ""}
+        wanted = [side for side in C.SIDES
+                  if not ((C.side_dir(self.parent, folder, side, "records")
+                           / "recording.mp4").exists() and not self.args.rerun)]
+        prepared: dict = {}
+        if wanted:
+            # setup（docker compose down -v + 重建镜像，实测一条 350 秒左右）不碰屏幕：
+            # 先让 A / B 并行准备，再一条条串行录，屏幕独占的时间只剩录终端与录页面。
+            try:
+                plan = REC.load_plan(self.parent, folder)
+                if (str(plan.get("setup_cmd", "")).strip()
+                        and plan.get("prepare_parallel") is not False):
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+                        futures = {
+                            side: pool.submit(REC.prepare_side, self.parent, task, side, plan,
+                                              setup_timeout=REC.DEFAULT_SETUP_TIMEOUT)
+                            for side in wanted}
+                        prepared = {side: future.result() for side, future in futures.items()}
+                else:
+                    prepared = {}
+            except Exception as exc:  # noqa: BLE001 - 预准备失败退回到"录制时自己准备"
+                prepared = {}
+                entry["prepare_error"] = str(exc)[:200]
+                print(f"[downstream] {folder} 预准备跳过：{str(exc)[:160]}", flush=True)
         for side in C.SIDES:
             target = C.side_dir(self.parent, folder, side, "records") / "recording.mp4"
             if target.exists() and not self.args.rerun:
                 entry["recording"][side] = "已有"
                 continue
             try:
-                info = REC.record_side(self.parent, task, side, execute=True)
+                info = REC.record_side(self.parent, task, side, execute=True,
+                                       prepared=prepared.get(side))
                 entry["recording"][side] = {
                     "ok": bool(info.get("recording")),
                     "duration": (info.get("recording") or {}).get("duration"),
@@ -1320,11 +1477,19 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             return True
         return False
 
-    pool = ThreadPoolExecutor(max_workers=max(1, args.parallel))
+    # 线程池只是"工人"，真正的模型并发由槽位管：收轨迹与推送走网络，可能几十上百秒，
+    # 不该继续占着 claude 的并发额度（2026-09-19 实测单次推送最慢 108 分钟）。
+    claude_slots = ClaudeSlots(max(1, args.parallel))
+    args.claude_slots = claude_slots
+    pool_capacity = max(1, args.parallel) + PUSH_WORKERS
+    pool = ThreadPoolExecutor(max_workers=pool_capacity)
     try:
         while queue or running:
             pressure.relax()
-            while queue and len(running) < pressure.parallel:
+            while queue:
+                if len(running) >= pool_capacity:
+                    # 工人都派出去了：等一个回来再继续起
+                    break
                 if time.time() >= deadline:
                     while queue:
                         task, side, _attempt, _mode, _ready = queue.popleft()
@@ -1349,8 +1514,21 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     defer(task, side, f"单侧预算 {args.side_budget_minutes} 分钟用尽")
                     continue
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
-                future = pool.submit(run_attempt, parent, task, side, args, attempt,
-                                     post=post, timeout=timeout, board=board, mode=mode)
+                if mode == "run":
+                    # 两道闸都要过：pressure.parallel 是动态档位（撞限流会降到 4/3/2），
+                    # claude_slots 是硬上限。只查槽位会把降档丢掉。
+                    if claude_slots.in_use >= pressure.parallel or not claude_slots.try_acquire():
+                        # 模型槽位满：把这一侧放回队首，等有槽位再起
+                        queue.appendleft(picked)
+                        break
+                try:
+                    future = pool.submit(run_attempt, parent, task, side, args, attempt,
+                                         post=post, timeout=timeout, board=board, mode=mode,
+                                         slots=claude_slots if mode == "run" else None)
+                except BaseException:
+                    if mode == "run":
+                        claude_slots.release()
+                    raise
                 running[future] = {"task": task, "side": side, "attempt": attempt,
                                    "mode": mode, "key": key}
 
@@ -1409,7 +1587,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     snapshot = pressure.throttle(limit=record.get("gateway_limit"))
                     print(f"[throttle] {key} 撞上网关限流，并发降到 {snapshot['parallel']}"
                           f"（基准 {snapshot['base_parallel']}），退避后重排", flush=True)
-                    requeue(task, side, info["attempt"], "run")
+                    requeue(task, side, info["attempt"] + 1, "run")
                     continue
                 if kind == "infra":
                     infra_rounds[key] = infra_rounds.get(key, 0) + 1
@@ -1431,7 +1609,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                             print(f"[pause] 整批暂停次数到 {MAX_INFRA_PAUSES} 次上限，"
                                   "之后只按侧退避重排，不再冻结整批", flush=True)
                         print(f"[{key}] 基础设施故障，只把这一侧退避重排", flush=True)
-                    requeue(task, side, info["attempt"], "run")
+                    requeue(task, side, info["attempt"] + 1, "run")
                     continue
 
                 # 模型侧失败：同类连续多次就熔断，零改动另算
@@ -1467,6 +1645,10 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
 
 def cmd_run(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    if args.parallel > GATEWAY_CONCURRENCY_CEILING:
+        C.die(f"--parallel {args.parallel} 超过实测的网关共享次数上限 "
+              f"{GATEWAY_CONCURRENCY_CEILING}：同一把 key 的并发是整台机器共享的，"
+              "超了只会互相挤成 429，并不会更快")
     # --detach 只有和 --execute 一起才真的起后台；单独给 --detach 仍然只出计划
     if args.detach and args.execute:
         return _detach_self(args)

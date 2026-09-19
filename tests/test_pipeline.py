@@ -780,8 +780,8 @@ def test_infra_cap_no_longer_mass_defers_the_queue(tmp_path: Path, monkeypatch) 
     """暂停次数到上限后只按侧重排，不能把整批还没跑的侧一次性 deferred。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
     calls = _patch_scheduler(monkeypatch, {
-        ("t1-A", 1): {"verdict": "gateway_degraded", "kind": "infra",
-                      "fingerprint": "infra|gateway_degraded"},
+        ("t1-A", None): {"verdict": "gateway_degraded", "kind": "infra",
+                         "fingerprint": "infra|gateway_degraded"},
         ("t2-A", 1): {"ok": True, "verdict": "pushed"},
     })
     monkeypatch.setattr(RUN, "MAX_INFRA_PAUSES", 1)
@@ -1152,29 +1152,35 @@ def _patch_scheduler(monkeypatch, script):
     """用脚本化的 run_attempt 替掉真的跑题，记录调用顺序。
 
     script 的值给 list 时按顺序取，取完重复最后一条；给 dict 时每次都返回它。
+    键写成 `(单元, None)` 表示"这一侧每一轮都返回这个"，与轮次无关。
     """
     calls: list[tuple[str, int, str]] = []
     pending = {key: (list(value) if isinstance(value, list) else [value])
                for key, value in script.items()}
 
     def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
-                     board=None, mode="run"):
-        key = RUN.unit_key(task, side)
-        calls.append((key, attempt, mode))
-        queue = pending.get((key, attempt))
-        if not queue:
-            # 没写的轮次默认成功；但重推默认继续失败，好测次数上限
-            record = ({"ok": False, "verdict": "push_failed", "kind": "push",
-                       "fingerprint": "push|network"}
-                      if mode == "push" else {"ok": True, "verdict": "pushed"})
-        elif len(queue) == 1:
-            record = dict(queue[0])
-        else:
-            record = dict(queue.pop(0))
-        record.setdefault("seconds", 1.0)
-        record.setdefault("ok", False)
-        record.update({"attempt": attempt, "mode": mode})
-        return record
+                     board=None, mode="run", slots=None):
+        try:
+            key = RUN.unit_key(task, side)
+            calls.append((key, attempt, mode))
+            queue = pending.get((key, attempt)) or pending.get((key, None))
+            if not queue:
+                # 没写的轮次默认成功；但重推默认继续失败，好测次数上限
+                record = ({"ok": False, "verdict": "push_failed", "kind": "push",
+                           "fingerprint": "push|network"}
+                          if mode == "push" else {"ok": True, "verdict": "pushed"})
+            elif len(queue) == 1:
+                record = dict(queue[0])
+            else:
+                record = dict(queue.pop(0))
+            record.setdefault("seconds", 1.0)
+            record.setdefault("ok", False)
+            record.update({"attempt": attempt, "mode": mode})
+            return record
+        finally:
+            # 真的 run_attempt 会在模型跑完后归还槽位，替身也得还，否则调度会卡住
+            if slots is not None:
+                slots.release()
 
     monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
     monkeypatch.setattr(RUN.C, "kill_side_claude", lambda name, **kw: {})
@@ -1230,10 +1236,10 @@ def test_same_failure_twice_circuit_breaks(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_infra_failure_pauses_then_resumes(tmp_path: Path, monkeypatch) -> None:
-    """基础设施故障不烧模型重试次数：暂停、探活、恢复后按原轮次接着跑。"""
+    """基础设施故障不烧模型重试次数：暂停、探活、恢复后重排这一侧。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
     calls = _patch_scheduler(monkeypatch, {
-        ("t1-A", 1): [
+        ("t1-A", None): [
             {"verdict": "gateway_degraded", "kind": "infra",
              "fingerprint": "infra|gateway_degraded"},
             {"ok": True, "verdict": "pushed"},
@@ -1250,8 +1256,8 @@ def test_infra_failure_pauses_then_resumes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
     batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=1), post=True)
     assert probes["count"] >= 2
-    # 重新排队时轮次不变，说明没吃模型的重试次数
-    assert [call[:2] for call in calls] == [("t1-A", 1), ("t1-A", 1)]
+    # 轮次照样递增（这是第几次尝试，用来决定预算与归档），但不进模型失败计数
+    assert [call[:2] for call in calls] == [("t1-A", 1), ("t1-A", 2)]
     assert "t1-A" in batch["results"]
     assert batch["deferred"] == {}
 
@@ -1260,8 +1266,8 @@ def test_infra_repeats_get_deferred(tmp_path: Path, monkeypatch) -> None:
     """网关一直不好就停下这一侧，别在探活与失败之间无限打转。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
     calls = _patch_scheduler(monkeypatch, {
-        ("t1-A", 1): {"verdict": "gateway_degraded", "kind": "infra",
-                      "fingerprint": "infra|gateway_degraded"},
+        ("t1-A", None): {"verdict": "gateway_degraded", "kind": "infra",
+                         "fingerprint": "infra|gateway_degraded"},
     })
     monkeypatch.setattr(RUN, "probe_gateway_quick", lambda args: {"ok": True})
     monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
@@ -2160,3 +2166,442 @@ def test_preview_server_supports_http_range(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------- 失败判据与重排口径
+
+def test_infra_marker_ignores_random_ids_and_model_prose() -> None:
+    """网关判据只认结构化报错现场。
+
+    2026-09-19 实测：老版本把 "401"/"403" 当裸子串，52 个 stream 里 37 个含 401、
+    10 个含 403，逐个看全是 uuid 与消息 id；真正的 `"error_status":401` 一处都没有。
+    101 次失败里 62 次因此被贴上假的 401/403 指纹。
+    """
+    # 随机 id 里的数字不算
+    assert RUN.infra_marker('{"uuid":"ab768851-ee19-4016-89b4-35643729f607"}') == ""
+    assert RUN.infra_marker('{"id":"msg_95c6ef4039082a59b0cbc235","model":"urm"}') == ""
+    assert RUN.infra_marker('{"session_id":"aaaabbbb-4033-4c50-9c15-111122223333"}') == ""
+    assert RUN.infra_marker('{"estimated_tokens":502,"log_bytes":401}') == ""
+    # 模型自己在讨论 HTTP 状态码，不算网关故障
+    assert RUN.infra_marker("so http 401/403 with body code works, i'll set both") == ""
+    assert RUN.infra_marker('{"type":"thinking","thinking":"connection refused confirmed"}') == ""
+    # 真的报错照样认
+    assert RUN.infra_marker('{"type":"system","subtype":"api_retry","error_status":401}') \
+        == "authentication_failed"
+    assert RUN.infra_marker('{"error_status": 403}') == "authentication_failed"
+    assert RUN.infra_marker('{"type":"result","is_error":true,"status":504}') == "5xx_error_status"
+    assert RUN.infra_marker("502 bad gateway") == "502 bad gateway"
+    assert RUN.infra_marker("curl: (7) Failed to connect: Connection refused") == "connection refused"
+    assert RUN.infra_marker("could not resolve host: llm.jzxhnh.com") == "dns"
+    # 工具结果里的真实报错不能被"抹噪声"顺手抹掉
+    assert RUN.infra_marker('{"type":"tool_result","is_error":true,'
+                            '"content":"curl: (7) Connection refused"}') == "connection refused"
+
+
+def test_leftover_evidence_triggers_archive_path(tmp_path: Path) -> None:
+    """只要桌上有上一轮的现场，就该走清理+归档，与"这是第几轮"无关。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    paths = RUN.side_paths(parent, "t1", "A")
+    paths["runs"].mkdir(parents=True, exist_ok=True)
+    assert RUN.has_leftover_evidence(paths) is False
+    paths["stream"].write_text("{}", encoding="utf-8")
+    assert RUN.has_leftover_evidence(paths) is True
+    archived = RUN.archive_attempt(parent, "t1", "A")
+    assert Path(archived).name == "try-1"
+    assert not paths["stream"].exists()
+    assert (Path(archived) / "round-1.stream.jsonl").exists()
+
+
+def test_archive_can_keep_trace_for_pushed_side(tmp_path: Path) -> None:
+    """重跑已推送的侧：轨迹留在原位（结果表引用它），只归档会被覆盖的现场。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    paths = RUN.side_paths(parent, "t1", "A")
+    paths["runs"].mkdir(parents=True, exist_ok=True)
+    paths["trace"].parent.mkdir(parents=True, exist_ok=True)
+    paths["stream"].write_text("{}", encoding="utf-8")
+    paths["trace"].write_text("{}", encoding="utf-8")
+    archived = RUN.archive_attempt(parent, "t1", "A",
+                                   keys=("stream", "stderr", "exitcode", "session_id"))
+    assert not paths["stream"].exists()
+    assert paths["trace"].exists()                     # 结果表引用还在
+    assert not (Path(archived) / "round-1.jsonl").exists()
+
+
+def test_budget_defaults_in_docs_and_supervise_match_runner() -> None:
+    """守护脚本的告警阈值、文档里的数字必须和 runner 的默认值一致。"""
+    assert SUP.BUDGET_DEFAULTS["timeout"] == RUN.DEFAULT_FIRST_TIMEOUT // 60
+    assert SUP.BUDGET_DEFAULTS["retry_timeout"] == RUN.DEFAULT_RETRY_TIMEOUT // 60
+    assert SUP.BUDGET_DEFAULTS["stall_minutes"] == RUN.DEFAULT_STALL_MINUTES
+    assert SUP.BUDGET_DEFAULTS["side_budget_minutes"] == RUN.DEFAULT_SIDE_BUDGET_MINUTES
+    assert SUP.BUDGET_DEFAULTS["batch_budget_minutes"] == RUN.DEFAULT_BATCH_BUDGET_MINUTES
+    doc = (SKILL / "references" / "run-and-retry.md").read_text(encoding="utf-8")
+    assert f"{RUN.DEFAULT_FIRST_TIMEOUT // 60} 分钟" in doc
+    assert f"{RUN.DEFAULT_SIDE_BUDGET_MINUTES} 分钟" in doc
+
+
+def test_claude_slots_bound_concurrency() -> None:
+    """模型槽位就是并发上限：拿满了就拿不到，还回去才能再拿。"""
+    slots = RUN.ClaudeSlots(2)
+    assert (slots.in_use, slots.limit) == (0, 2)
+    assert slots.try_acquire() is True
+    assert slots.try_acquire() is True
+    assert slots.in_use == 2
+    assert slots.try_acquire() is False          # 满员：调度该去跑别的侧
+    slots.release()
+    assert slots.in_use == 1
+    assert slots.try_acquire() is True
+
+
+def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
+    """限流降档必须继续生效：档位是 1 时就只跑 1 个，别被固定槽位绕过。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
+    live = {"now": 0, "peak": 0}
+
+    def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
+                     board=None, mode="run", slots=None):
+        live["now"] += 1
+        live["peak"] = max(live["peak"], live["now"])
+        try:
+            time.sleep(0.05)
+            return {"ok": True, "verdict": "pushed", "attempt": attempt, "mode": mode,
+                    "seconds": 0.0}
+        finally:
+            live["now"] -= 1
+            if slots is not None:
+                slots.release()
+
+    class FakePressure:
+        parallel = 1
+
+        def __init__(self, parent, limit):
+            self.base = limit
+
+        def relax(self):
+            return None
+
+        def snapshot(self):
+            return {"parallel": 1}
+
+        def throttle(self, limit=None):
+            return {"parallel": 1, "base_parallel": 3, "limit": limit}
+
+    monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
+    monkeypatch.setattr(RUN, "GatewayPressure", FakePressure)
+    batch = RUN.run_batch(parent, [(t, "A") for t in tasks], _fake_args(parallel=3), post=True)
+    assert sorted(batch["results"]) == ["t1-A", "t2-A", "t3-A"]
+    assert live["peak"] == 1
+
+
+def test_parallel_above_gateway_ceiling_is_refused(tmp_path: Path, monkeypatch) -> None:
+    """同一把 key 的并发是整机共享的，超过实测上限直接拦下。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    args = _fake_args(parallel=RUN.GATEWAY_CONCURRENCY_CEILING + 2, execute=True,
+                      confirm="RUN", range="1", detach=False, skip_preflight=True,
+                      key_file="unused", image="unused", rerun=False)
+    args.parent = str(parent)
+    with pytest.raises(SystemExit):
+        RUN.cmd_run(args)
+
+
+def test_run_attempt_returns_slot_before_push(tmp_path: Path, monkeypatch) -> None:
+    """模型跑完就还槽位：收轨迹与推送不再占 claude 的并发。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    slots = RUN.ClaudeSlots(2)
+    assert slots.try_acquire() is True
+    seen: dict = {}
+
+    monkeypatch.setattr(RUN.C, "require_key_file", lambda text: Path("/dev/null"))
+    monkeypatch.setattr(RUN.C, "load_manifest", lambda p: {"base_commit": "0" * 40, "tasks": []})
+    monkeypatch.setattr(RUN.C, "seed_workspace", lambda *a, **kw: {"head": "0" * 40})
+    monkeypatch.setattr(RUN, "launch_side",
+                        lambda *a, **kw: {"started": True, "launched_at": time.time()})
+
+    def fake_wait(*a, **kw):
+        seen["during_run"] = slots.in_use
+        return {"exit_code": 0, "progress": {}}
+
+    monkeypatch.setattr(RUN, "wait_side", fake_wait)
+    monkeypatch.setattr(RUN, "collect_side", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(RUN, "save_side_state", lambda *a, **kw: {})
+
+    def fake_push(*a, **kw):
+        seen["during_push"] = slots.in_use
+        return {"ok": True, "commit": "c" * 40, "permalink": "u"}
+
+    monkeypatch.setattr(RUN, "commit_and_push", fake_push)
+
+    record = RUN.run_attempt(parent, tasks[0], "A", _fake_args(), 1,
+                             post=True, timeout=60, slots=slots)
+    assert record["ok"] is True
+    assert seen == {"during_run": 1, "during_push": 0}
+    assert slots.in_use == 0                     # 本来占着的那一个也还了
+
+
+def test_run_attempt_returns_slot_even_when_it_blows_up(tmp_path: Path, monkeypatch) -> None:
+    """异常路径也要还槽位，否则并发槽位会慢慢漏光。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    slots = RUN.ClaudeSlots(2)
+    assert slots.try_acquire() is True
+    monkeypatch.setattr(RUN.C, "require_key_file", lambda text: Path("/dev/null"))
+    monkeypatch.setattr(RUN.C, "load_manifest", lambda p: {"base_commit": "0" * 40, "tasks": []})
+    monkeypatch.setattr(RUN.C, "seed_workspace", lambda *a, **kw: {"head": "0" * 40})
+    monkeypatch.setattr(RUN, "launch_side",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("容器起不来")))
+    monkeypatch.setattr(RUN, "save_side_state", lambda *a, **kw: {})
+    with pytest.raises(RuntimeError):
+        RUN.run_attempt(parent, tasks[0], "A", _fake_args(), 1,
+                        post=True, timeout=60, slots=slots)
+    assert slots.in_use == 0
+
+
+# ---------------------------------------------------------------- 录屏：setup 没过 ≠ 产物起不来
+
+def _recording_stub(tmp_path: Path, folder: str, side: str):
+    """铺一个最小的任务目录，够 _record_side_body 用。"""
+    parent = tmp_path / "parent"
+    records = parent / folder / "records" / side
+    (records / "segments").mkdir(parents=True, exist_ok=True)
+    (parent / folder / "verify").mkdir(parents=True, exist_ok=True)
+    return parent, records
+
+
+def test_setup_failed_records_short_clip_and_marks_invalid(tmp_path: Path,
+                                                          monkeypatch) -> None:
+    """setup 没过：录一小段报错就够，别白等 150 秒，而且这条不算有效录屏。"""
+    folder, side = "t1", "A"
+    parent, records = _recording_stub(tmp_path, folder, side)
+    task = {"子文件夹名称": folder, "编号": 1, "任务类型": "代码生成"}
+    calls: list[dict] = []
+
+    monkeypatch.setattr(REC.C, "run_command",
+                        lambda cmd, **kw: types.SimpleNamespace(returncode=124,
+                                                                stdout="build 超时", stderr=""))
+
+    def fake_terminal(command, out_path, **kw):
+        calls.append(kw)
+        out_path.write_bytes(b"0")
+        return {"seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
+                "tty": "", "mode": "fixed", "window_mode": "auto"}
+
+    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "normalize",
+                        lambda src, dst, **kw: {"duration": 14.0, "width": 1280, "height": 720})
+    monkeypatch.setattr(REC, "concat", lambda parts, target: {})
+    monkeypatch.setattr(REC, "probe_mp4",
+                        lambda path: {"width": 1280, "height": 720, "duration": 14.0})
+    monkeypatch.setattr(REC, "stop_service", lambda *a, **kw: {})
+    monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **kw: True)
+
+    entry = REC._record_side_body(
+        parent, task, side, {"serve_cmd": "bash serve.sh", "setup_cmd": "bash setup.sh"}, {}, records,
+        records / "recording.mp4", "bash serve.sh", "http://127.0.0.1:1/", 1, 600, 900)
+
+    assert calls and calls[0].get("seconds") == REC.SETUP_FAILED_TERMINAL_SECONDS
+    assert "max_seconds" not in calls[0]          # 不再等 150 秒启动
+    assert entry["setup_failed"] is True
+    assert entry["startup"]["listening"] is False
+    assert entry["segments"]["has_page"] is False
+    assert REC.setup_failed_flag(entry) is True
+    problems = REC.recording_problems(entry["recording"], entry)
+    assert any("setup 没过" in p for p in problems)
+
+
+def test_recording_state_keeps_startup_failure_as_valid_evidence(tmp_path: Path) -> None:
+    """产物自己起不来是要写进理由的事实，不算缺录屏；setup 没过才算无效。"""
+    parent = tmp_path / "parent"
+    folder = "t1"
+    for side in ("A", "B"):
+        records = parent / folder / "records" / side
+        records.mkdir(parents=True, exist_ok=True)
+        (records / "recording.mp4").write_bytes(b"0")
+        log = {"recording": {"width": 1280, "height": 720, "duration": 20.0},
+               "segments": {"terminal_seconds": 16.6, "page_seconds": None, "has_page": False,
+                            "ready_seconds": None, "terminal_covers_ready": False},
+               "startup": {"listening": False}}
+        if side == "A":
+            # 新格式：setup 没过
+            log["setup_failed"] = True
+            log["startup_failed"] = "setup_cmd 退出码 124: 命令超时（600 秒）"
+        else:
+            # 存量格式：没有 setup_failed 字段，但 startup_failed 写着 setup 超时
+            log["startup_failed"] = "setup_cmd 退出码 124: 命令超时（600 秒）"
+        C.write_json(records / "recording.json", log)
+
+    a = REC.recording_state(parent, folder, "A")
+    b = REC.recording_state(parent, folder, "B")
+    assert (a["ok"], a["retryable"]) == (False, True)   # 两种写法都要认出来
+    assert b["ok"] is False
+
+    # 没有 setup_failed、只是服务起不来：算有效证据（理由里必须写到）
+    records = parent / folder / "records" / "B"
+    C.write_json(records / "recording.json",
+                 {"recording": {"width": 1280, "height": 720, "duration": 20.0},
+                  "segments": {"terminal_seconds": 16.6, "page_seconds": None, "has_page": False,
+                               "ready_seconds": None, "terminal_covers_ready": False},
+                  "startup": {"listening": False},
+                  "startup_failed": "启动命令等了 150 秒，端口没有监听，服务没起来"})
+    c = REC.recording_state(parent, folder, "B")
+    assert c["ok"] is True and c["retryable"] is False
+
+
+def test_recording_state_gives_up_after_max_attempts(tmp_path: Path) -> None:
+    """setup 一直没过：补到上限就停手，交给守护脚本报人工处理。"""
+    parent = tmp_path / "parent"
+    folder, side = "t1", "A"
+    records = parent / folder / "records" / side
+    (records / "attempts").mkdir(parents=True, exist_ok=True)
+    (records / "recording.mp4").write_bytes(b"0")
+    C.write_json(records / "recording.json",
+                 {"setup_failed": True, "startup_failed": "setup_cmd 退出码 124",
+                  "recording": {"width": 1280, "height": 720, "duration": 14.0},
+                  "segments": {"terminal_seconds": 14.0, "has_page": False},
+                  "startup": {"listening": False}})
+    for stamp in ("a", "b", "c"):
+        C.write_json(records / "attempts" / f"20260919-{stamp}.json", {"stamp": stamp})
+    C.write_json(records / "attempts" / "latest.json", {"stamp": "c"})
+    state = REC.recording_state(parent, folder, side)
+    assert state["attempts"] == 3 and state["ok"] is False and state["retryable"] is False
+
+
+def _recording_commons(monkeypatch, calls: list):
+    def fake_terminal(command, out_path, **kw):
+        calls.append(kw)
+        out_path.write_bytes(b"0")
+        return {"seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
+                "tty": "", "mode": "fixed", "window_mode": "auto"}
+
+    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "normalize",
+                        lambda src, dst, **kw: {"duration": 14.0, "width": 1280, "height": 720})
+    monkeypatch.setattr(REC, "concat", lambda parts, target: {})
+    monkeypatch.setattr(REC, "probe_mp4",
+                        lambda path: {"width": 1280, "height": 720, "duration": 14.0})
+    monkeypatch.setattr(REC, "stop_service", lambda *a, **kw: {})
+    monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **kw: True)
+
+
+def test_prepare_side_runs_setup_without_screen(tmp_path: Path, monkeypatch) -> None:
+    """预准备只跑 setup_cmd，不碰屏幕、不录东西。"""
+    parent, _ = _recording_stub(tmp_path, "t1", "A")
+    task = {"子文件夹名称": "t1", "编号": 1}
+    seen: list = []
+
+    monkeypatch.setattr(REC, "record_terminal",
+                        lambda *a, **kw: pytest.fail("预准备阶段不该录屏"))
+    monkeypatch.setattr(REC.C, "run_command",
+                        lambda cmd, **kw: (seen.append((cmd, kw)), types.SimpleNamespace(
+                            returncode=0, stdout="构建完成", stderr=""))[1])
+    plan = {"setup_cmd": "bash setup.sh", "serve_cmd": "bash serve.sh"}
+    prepared = REC.prepare_side(parent, task, "A", plan, setup_timeout=600)
+    assert prepared["rc"] == 0 and prepared["failed"] == ""
+    assert seen and seen[0][0][:2] == ["bash", "-lc"] and seen[0][0][2] == "bash setup.sh"
+
+    monkeypatch.setattr(REC.C, "run_command",
+                        lambda cmd, **kw: types.SimpleNamespace(returncode=124,
+                                                                stdout="", stderr="超时"))
+    failed = REC.prepare_side(parent, task, "A", plan, setup_timeout=600)
+    assert failed["rc"] == 124 and "setup_cmd 退出码 124" in failed["failed"]
+    # execute=False（只看计划）不跑任何命令
+    assert REC.prepare_side(parent, task, "A", plan, execute=False)["tail"] == ""
+
+
+def test_prepared_setup_is_not_run_twice(tmp_path: Path, monkeypatch) -> None:
+    """预准备过就把结论带进录制，录制阶段不再跑第二遍 setup。"""
+    folder, side = "t1", "A"
+    parent, records = _recording_stub(tmp_path, folder, side)
+    task = {"子文件夹名称": folder, "编号": 1, "任务类型": "代码生成"}
+    calls: list = []
+    _recording_commons(monkeypatch, calls)
+    ran: list = []
+    monkeypatch.setattr(REC.C, "run_command",
+                        lambda cmd, **kw: (ran.append(cmd), types.SimpleNamespace(
+                            returncode=0, stdout="", stderr=""))[1])
+
+    entry = REC._record_side_body(
+        parent, task, side, {"serve_cmd": "bash serve.sh", "setup_cmd": "bash setup.sh"},
+        {}, records, records / "recording.mp4", "bash serve.sh", "http://127.0.0.1:1/",
+        1, 600, 900,
+        prepared={"cmd": "bash setup.sh", "rc": 0, "tail": "构建完成",
+                  "seconds": 350.0, "failed": ""})
+
+    assert ran == []                                  # 没再跑 setup
+    assert entry["setup"]["seconds"] == 350.0         # 用的是预准备那份结论
+    assert "setup_failed" not in entry
+
+
+def test_recorder_run_prepares_then_records(tmp_path: Path, monkeypatch) -> None:
+    """串行录制的入口：先把 A / B 的 setup 并行准备，再一条条录。"""
+    import openpyxl
+
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    folder = "t1"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.WORKBOOK_SHEET
+    ws.append(["子文件夹名称", "任务类型", "编号", "提示词", "提示词类型", "状态", "备注", "更新时间"])
+    ws.append([folder, "代码生成", 1, "x", "主提示词", "已生成", "", ""])
+    wb.save(parent / C.WORKBOOK_NAME)
+    C.write_json(parent / folder / "verify" / "recording-plan.json",
+                 {"setup_cmd": "bash setup.sh", "serve_cmd": "bash serve.sh",
+                  "url": "http://127.0.0.1:{port}/"})
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(REC, "doctor_report", lambda: {"ok": True, "checks": []})
+    monkeypatch.setattr(REC, "prepare_side",
+                        lambda p, t, s, plan, **kw: (calls.append(("prepare", s)),
+                                                     {"cmd": "bash setup.sh", "rc": 0,
+                                                      "tail": "", "seconds": 1.0,
+                                                      "failed": ""})[1])
+
+    def fake_record(p, t, s, **kw):
+        calls.append(("record", s, kw.get("prepared") is not None))
+        return {"ok": True, "side": s, "folder": folder}
+
+    monkeypatch.setattr(REC, "record_side", fake_record)
+    args = types.SimpleNamespace(execute=True, skip_doctor=True, range="1", side="both",
+                                 parallel=1, setup_timeout=600, total_timeout=900,
+                                 terminal_mode="auto", window_mode="auto", force=False,
+                                 only_missing=False, retry_failed=False,
+                                 retry_startup_failed=False)
+    REC._cmd_run_locked(args, parent)
+
+    assert [c[0] for c in calls] == ["prepare", "prepare", "record", "record"]
+    assert [c[1] for c in calls[:2]] == ["A", "B"]          # 两侧都先准备好
+    assert all(c[2] is True for c in calls if c[0] == "record")   # 录制带着准备结论
+
+
+def test_recorder_skips_parallel_prepare_when_plan_says_so(tmp_path: Path,
+                                                           monkeypatch) -> None:
+    """方案写 prepare_parallel: false 时，setup 交回录制阶段自己跑。"""
+    import openpyxl
+
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    folder = "t1"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.WORKBOOK_SHEET
+    ws.append(["子文件夹名称", "任务类型", "编号", "提示词", "提示词类型", "状态", "备注", "更新时间"])
+    ws.append([folder, "代码生成", 1, "x", "主提示词", "已生成", "", ""])
+    wb.save(parent / C.WORKBOOK_NAME)
+    C.write_json(parent / folder / "verify" / "recording-plan.json",
+                 {"setup_cmd": "bash setup.sh", "serve_cmd": "bash serve.sh",
+                  "prepare_parallel": False})
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(REC, "doctor_report", lambda: {"ok": True, "checks": []})
+    monkeypatch.setattr(REC, "prepare_side",
+                        lambda *a, **kw: pytest.fail("关掉并行准备时不该预准备"))
+
+    def fake_record(p, t, s, **kw):
+        calls.append(("record", s, kw.get("prepared")))
+        return {"ok": True, "side": s, "folder": folder}
+
+    monkeypatch.setattr(REC, "record_side", fake_record)
+    args = types.SimpleNamespace(execute=True, skip_doctor=True, range="1", side="both",
+                                 parallel=1, setup_timeout=600, total_timeout=900,
+                                 terminal_mode="auto", window_mode="auto", force=False,
+                                 only_missing=False, retry_failed=False,
+                                 retry_startup_failed=False)
+    REC._cmd_run_locked(args, parent)
+    assert [c[0] for c in calls] == ["record", "record"]
+    assert all(c[2] is None for c in calls)      # 传 None：录制阶段自己跑 setup

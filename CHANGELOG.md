@@ -1,5 +1,75 @@
 # 变更记录
 
+## 2026-09-19 按实测数据修判据、预算与调度（P1-P4 / S1-S5）
+
+这一轮先用真实跑批证据把问题定位清楚，再改。样本：`cc-02051` 的 52 侧 / 152 次 run /
+116 个 stream，`solo-6600035` 的在跑记录，以及三个项目的 `recording.json`。
+
+**1）网关判据不再认裸数字**（`gsb_runner.py`）
+
+- 老版本 `INFRA_MARKERS` 里有裸子串 `"401"` `"403"`。52 个 stream 里 37 个含 "401"、
+  10 个含 "403"，逐个看上下文全是 uuid（`"uuid":"ab768851-ee19-4016-…"`）与消息 id
+  （`"id":"msg_95c6ef4039082a59…"`），真正的 `"error_status":401` 一处都没有；
+  101 次失败尝试里 62 次被贴上假的 401/403 指纹，其中 **31 次本该按模型失败处理**。
+- 现在先抹掉噪声（uuid / msg id / 长十六进制 / 会话 id / 模型 thinking 正文），
+  再按结构化写法匹配（`"error_status":401`、`"status":5xx`、`connection refused`、
+  `could not resolve host`、`manifest unknown` …）。不收 `401 unauthorized`、`http 401`
+  这种散文写法——改认证的题里模型会自己讨论这些状态码。
+- 复算：116 个真实 stream 从 47 次命中降到 1 次，剩下的那次是真的
+  `{"subtype":"api_retry","error_status":504}`。
+
+**2）`attempt` 只记"第几次尝试"，不再决定预算与归档**（`gsb_runner.py`）
+
+- 老口径按 `attempt > 1` 决定要不要 `settle` + `archive`，而 infra / throttle 重排队
+  不递增 attempt：152 次跑里 149 次都按"第 1 轮"处理，失败轮的 stream 被下一轮直接
+  覆盖，取证丢了一大半。现在只要桌上有 stream / 退出码 / 会话号就清理+归档，
+  重排队一律 `attempt + 1`。
+- 预算按实测重定：成功轮时长中位 33.7 分钟、**超过 25 分钟的占 80%**，
+  旧口径"重试轮只给 25 分钟"等于让绝大多数重试注定再失败一次。
+  现在 `--timeout` 与 `--retry-timeout` 都是 60 分钟，`--side-budget-minutes` 75 → 120，
+  stall 判据（8 / 16 分钟）保持不动——真正防"卡住占位"的是它，硬超时只是兜底。
+
+**3）录屏：setup 没过 ≠ 产物起不来**（`gsb_recorder.py`、`gsb_supervise.py`）
+
+- 老口径只在 `listening is True` 时要求页面段，于是 `setup_cmd` 超时录出来的
+  16 秒"启动失败片段"被标成 `ok=true`，`check` 也不报，`missing_recordings` 只看文件
+  在不在 → 被当成已交付不再补录（存量项目里已有 4 条）。写理由那层（`setup_rc != 0`）
+  会拦住，所以坏数据没进结果表，但工具口径与文档不一致。
+- 现在 `setup_failed` 单独成标记：算无效录屏、自动补录（`MAX_AUTO_RECORD_ATTEMPTS=3`）、
+  补不动就进 `stuck_recordings` 报人工；`startup_failed`（setup 正常但服务起不来）
+  仍然是"照实写进理由"的产物事实。`recording_state()` 成为守护脚本与批量入口的统一判据，
+  存量记录按 `startup_failed` 的写法兼容。
+
+**4）录屏不再白等 150 秒**（`gsb_recorder.py`）
+
+- setup 没过时不再走 150 秒启动复核，直接录 14 秒报错现场（实测每条省 136 秒）。
+
+**5）准备与录制分开：setup 并行、录制串行**（`gsb_recorder.py`、`gsb_runner.py`）
+
+- 实测 `0205126-engineering-26-B` 整条录屏 382.5 秒，屏上素材只有 30 秒，其余都是
+  `docker compose down -v` + 重建镜像。现在 `prepare_side()` 在录制前把 A / B 的 setup
+  并行跑完，录制阶段带上结论不再跑第二遍（方案里可写 `prepare_parallel: false` 关掉）。
+
+**6）模型并发与推送解耦**（`gsb_runner.py`）
+
+- 老实现用 `len(running) < parallel` 控制并发，而一个 future 从铺工作区一路做到推送：
+  单次推送最慢 108 分钟、累计 7 小时，这些都占着模型槽位。现在 `ClaudeSlots` 只圈
+  "claude 真正在跑"的那段，`wait_side` 一返回就归还；动态降档
+  （`pressure.parallel`，撞限流降到 4/3/2）仍然生效，线程池另留 4 个推送工人。
+
+**7）并发上限写进口径**（`gsb_runner.py`）
+
+- `GATEWAY_CONCURRENCY_CEILING = 8`：实测网关 8 路是同一把 key 的整机共享额度，
+  所以默认仍跑 6，压测最多到 8，超过直接拦下。
+
+**8）多项目入口补两处**（`gsb_batch.py`）
+
+- 全局 `--range` 套到多个项目上时，先把"哪个项目没有哪些编号"一次性报清楚，
+  不再跑到那个项目才由 `select_tasks` 抛错。
+
+口径同步写进 [references/run-and-retry.md](references/run-and-retry.md) 与
+[references/recording.md](references/recording.md)；本轮新增 12 个测试（共 136 个）。
+
 ## 2026-09-19 新增多项目批量入口 `gsb_batch.py`
 
 **背景**：以前一个批次只能对着一个项目（`--parent`）。要跑 `ccGsb/` 下的 cc-01642 与

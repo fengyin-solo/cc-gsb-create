@@ -36,12 +36,15 @@ RUNNER = SKILL_DIR / "scripts" / "gsb_runner.py"
 RECORDER = SKILL_DIR / "scripts" / "gsb_recorder.py"
 FACTS = SKILL_DIR / "scripts" / "gsb_facts.py"
 
+REC = None  # 录屏模块按需加载：它带着 playwright / Quartz 这些重依赖
+
 # 这几项放大默认值就会显著拉长墙钟，显式告警而不是默默照做
 BUDGET_DEFAULTS = {
-    "timeout": 45,
-    "retry_timeout": 25,
+    # 必须与 gsb_runner.py 的 DEFAULT_* 保持一致，否则告警阈值算错
+    "timeout": 60,
+    "retry_timeout": 60,
     "stall_minutes": 8,
-    "side_budget_minutes": 75,
+    "side_budget_minutes": 120,
     "batch_budget_minutes": 360,
 }
 
@@ -71,18 +74,48 @@ def pending_sides(parent: Path, tasks: list[dict]) -> list[str]:
 
 
 def missing_recordings(parent: Path, tasks: list[dict]) -> list[int]:
-    """只挑「两侧都推送完、还缺录屏」的编号：没跑完的侧不能录，否则录到半成品。"""
+    """只挑「两侧都推送完、录屏还缺或还无效」的编号：没跑完的侧不能录，否则录到半成品。
+
+    「无效」指的是 setup 没过这类我们自己的准备步骤没跑通的情况（补录有次数上限）；
+    「产物起不来」不算缺——那是要写进理由的产物事实，修好再录就换了产物。
+    """
     need = []
     for task in tasks:
         folder = task["子文件夹名称"]
-        pushed, recorded = [], []
+        pushed, states = [], {}
         for side in C.SIDES:
             state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
             pushed.append(state.get("status") == "pushed")
-            recorded.append((C.side_dir(parent, folder, side, "records") / "recording.mp4").exists())
-        if all(pushed) and not all(recorded) and not C.is_frozen(parent, folder):
+            states[side] = recording_state(parent, folder, side)
+        if not all(pushed) or C.is_frozen(parent, folder):
+            continue
+        bad = [side for side in C.SIDES if not states[side]["ok"]]
+        if bad and all(states[side]["retryable"] for side in bad):
             need.append(task["编号"])
     return need
+
+
+def stuck_recordings(parent: Path, tasks: list[dict]) -> list[dict]:
+    """录屏补了多次还是不行、已经停手等人工的侧：报出来，别默默卡着。"""
+    stuck = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        for side in C.SIDES:
+            state = recording_state(parent, folder, side)
+            if not state["ok"] and not state["retryable"]:
+                stuck.append({"编号": task["编号"], "unit": f"{folder}-{side}",
+                              "原因": state["reason"], "尝试次数": state["attempts"]})
+    return stuck
+
+
+def recording_state(parent: Path, folder: str, side: str) -> dict:
+    """录屏状态：这里才 import gsb_recorder（它带着 playwright / Quartz 这些重依赖）。"""
+    global REC
+    if REC is None:
+        import gsb_recorder as _recorder
+
+        REC = _recorder
+    return REC.recording_state(parent, folder, side)
 
 
 def run_step(argv: list[str], parent: Path) -> int:
@@ -140,17 +173,27 @@ def supervise(args) -> dict:
             run_step([sys.executable, str(RECORDER), "run", "--parent", str(parent),
                       "--range", ",".join(str(n) for n in missing), "--side", "both",
                       "--only-missing", "--execute", "--confirm", "RECORD"], parent)
+        stuck = stuck_recordings(parent, tasks)
+        if stuck:
+            log(parent, "这些侧的录屏补了多次还是不行，已停手等人工处理："
+                        + "；".join(f"{item['unit']}（{item['原因']}，试过 {item['尝试次数']} 次）"
+                                    for item in stuck))
+        # 每轮都刷事实卡：录屏失败重录、或者外部手动补录，都会让证据指纹变化，
+        # 不刷的话 `gsb_reason.py check` 会报"事实卡过期"，而操作者看不出为什么。
+        facts_cmd = [sys.executable, str(FACTS), "--parent", str(parent)]
         if args.range:
-            run_step([sys.executable, str(FACTS), "--parent", str(parent),
-                      "--range", args.range, "--execute"], parent)
+            facts_cmd += ["--range", args.range]
+        run_step(facts_cmd + ["--execute"], parent)
         history.append({"round": rounds, "pending": len(pending)})
         time.sleep(10)
 
     pending = pending_sides(parent, tasks)
     missing = missing_recordings(parent, tasks)
+    stuck = stuck_recordings(parent, tasks)
     summary = {"parent": str(parent), "rounds": rounds, "pending_sides": pending,
-               "missing_recordings": missing, "history": history}
-    log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条")
+               "missing_recordings": missing, "stuck_recordings": stuck, "history": history}
+    log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条，"
+                f"人工待处理录屏 {len(stuck)} 条")
     C.print_json(summary)
     return summary
 

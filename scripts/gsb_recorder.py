@@ -45,6 +45,8 @@ DEFAULT_SETUP_TIMEOUT = 600       # 装依赖 / 起服务最多给 10 分钟
 DEFAULT_RECORD_TIMEOUT = 900      # 单侧录屏总墙钟上限，超了记失败继续下一个
 STARTUP_WAIT_SECONDS = 150        # 启动复核最多等这么久，还不起就判启动失败
 MIN_TERMINAL_SEGMENT = 8          # 收上来的启动段短于这个数就不算合格
+SETUP_FAILED_TERMINAL_SECONDS = TERMINAL_SECONDS  # setup 没过就别再等 150 秒启动
+MAX_AUTO_RECORD_ATTEMPTS = 3      # 同一侧自动重录到这个次数就停手，交人工判断
 
 
 # ---------------------------------------------------------------- 工具
@@ -675,11 +677,41 @@ def load_plan(parent: Path, folder: str) -> dict:
     return C.read_json(path, {}) or {}
 
 
+def prepare_side(parent: Path, task: dict, side: str, plan: dict, *,
+                 setup_timeout: int = DEFAULT_SETUP_TIMEOUT,
+                 execute: bool = True) -> dict:
+    """只跑 `setup_cmd`（装依赖 / 造演示数据 / 构建），完全不碰屏幕。
+
+    拆出来的原因：这一段实测占一条录屏的绝大部分时间——`0205126-engineering-26-B`
+    整条录屏 382.5 秒，屏上的素材只有 30 秒，其余都在 docker compose down -v
+    与重建后端镜像。它跟屏幕无关，于是可以在录制之前先把 A / B 两侧**并行**准备好，
+    真正需要独占屏幕的就只剩录终端与录页面那几十秒。
+
+    方案里写 `"prepare_parallel": false` 可以关掉并行准备（两侧共用一个 compose
+    项目名或共享数据卷的项目必须关）。
+    """
+    folder = task["子文件夹名称"]
+    setup_cmd = str(plan.get("setup_cmd", "")).strip()
+    prepared: dict = {"cmd": setup_cmd, "rc": 0, "tail": "", "seconds": 0.0, "failed": ""}
+    if not setup_cmd or not execute:
+        return prepared
+    workspace = C.task_paths(parent, folder)[f"workspace{side}"]
+    started = time.time()
+    result = C.run_command(["bash", "-lc", setup_cmd], cwd=workspace, timeout=setup_timeout)
+    prepared.update({"rc": result.returncode,
+                     "tail": (result.stdout or result.stderr)[-400:],
+                     "seconds": round(time.time() - started, 1)})
+    if result.returncode != 0:
+        prepared["failed"] = (f"setup_cmd 退出码 {result.returncode}: "
+                              f"{prepared['tail'][-200:]}")
+    return prepared
+
+
 def record_side(parent: Path, task: dict, side: str, *, execute: bool,
                 setup_timeout: int = DEFAULT_SETUP_TIMEOUT,
                 total_timeout: int = DEFAULT_RECORD_TIMEOUT,
                 terminal_mode: str = "auto", window_mode: str = "auto",
-                force: bool = False) -> dict:
+                force: bool = False, prepared: dict | None = None) -> dict:
     folder = task["子文件夹名称"]
     records = C.side_dir(parent, folder, side, "records")
     records.mkdir(parents=True, exist_ok=True)
@@ -711,7 +743,7 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
     try:
         result = _record_side_body(parent, task, side, plan, entry, records, staging,
                                    serve_cmd, url, port, setup_timeout, total_timeout,
-                                   terminal_mode, window_mode)
+                                   terminal_mode, window_mode, prepared=prepared)
     except Exception as exc:  # noqa: BLE001 - 失败要落盘，别把整批带停
         entry.setdefault("failed_reason", str(exc)[:400])
         entry["seconds"] = round(time.time() - started, 1)
@@ -731,7 +763,9 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
     adopt = usable and (force or not had_recording
                         or not (result.get("startup_failed") and old_healthy))
     result["adopted"] = adopt
-    result["ok"] = adopt
+    # setup 没过的那一版只当现场证据留着，不算"这一侧录好了"：
+    # 否则守护脚本与批量入口都会以为不用补录了。
+    result["ok"] = adopt and not setup_failed_flag(result)
     _save_attempt(records, attempts, stamp, result)
     if adopt:
         shutil.move(str(staging), str(target))
@@ -769,20 +803,34 @@ def note_failed_attempt(parent: Path, folder: str, side: str, reason: str,
 def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: dict,
                       records: Path, target: Path, serve_cmd: str, url: str, port: int,
                       setup_timeout: int, total_timeout: int,
-                      terminal_mode: str = "auto", window_mode: str = "auto") -> dict:
+                      terminal_mode: str = "auto", window_mode: str = "auto",
+                      prepared: dict | None = None) -> dict:
     started = time.time()
     folder = task["子文件夹名称"]
     workspace = C.task_paths(parent, folder)[f"workspace{side}"]
     setup_cmd = str(plan.get("setup_cmd", "")).strip()
     setup_failed = ""
-    if setup_cmd:
-        prepared = C.run_command(["bash", "-lc", setup_cmd], cwd=workspace, timeout=setup_timeout)
-        entry["setup"] = {"cmd": setup_cmd, "rc": prepared.returncode,
-                          "tail": (prepared.stdout or prepared.stderr)[-400:]}
-        if prepared.returncode != 0:
-            # 装依赖失败也照样把启动失败录下来，但不修代码、不重来
-            setup_failed = f"setup_cmd 退出码 {prepared.returncode}: {entry['setup']['tail'][-200:]}"
+    if prepared is not None:
+        # 录制之前已经（可以并行地）准备过了：直接用结论，不再跑第二遍
+        entry["setup"] = {"cmd": prepared.get("cmd", setup_cmd), "rc": prepared.get("rc", 0),
+                          "tail": prepared.get("tail", ""), "seconds": prepared.get("seconds")}
+        setup_failed = str(prepared.get("failed") or "")
+        if setup_failed:
             entry["startup_failed"] = setup_failed
+            entry["setup_failed"] = True
+            print(f"[{folder}-{side}] 预准备阶段 setup 没过，录一段现场：{setup_failed[:160]}",
+                  flush=True)
+    elif setup_cmd:
+        ran = C.run_command(["bash", "-lc", setup_cmd], cwd=workspace, timeout=setup_timeout)
+        entry["setup"] = {"cmd": setup_cmd, "rc": ran.returncode,
+                          "tail": (ran.stdout or ran.stderr)[-400:]}
+        if ran.returncode != 0:
+            # 装依赖失败也照样把启动失败录下来，但不修代码、不重来
+            setup_failed = f"setup_cmd 退出码 {ran.returncode}: {entry['setup']['tail'][-200:]}"
+            entry["startup_failed"] = setup_failed
+            # setup 没过和"产物起不来"是两件事：前者是环境/我们的锅，按无效轮重跑；
+            # 后者是产物的事实，要照实写进理由。下面用这个标记区分，别再混在一起。
+            entry["setup_failed"] = True
             print(f"[{folder}-{side}] setup_cmd 失败，直接录启动失败片段：{setup_failed[:160]}",
                   flush=True)
     command = f"cd {shlex.quote(str(workspace))} && {serve_cmd}"
@@ -795,10 +843,18 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
     start_seg = work / "start.mov"
     # 启动段一直录到端口起来（或等到超时），ready 日志与失败报错都要在画面里
     try:
-        terminal = record_terminal(command, start_seg, stop_when=lambda: port_in_use(port),
-                                   min_seconds=TERMINAL_MIN_SECONDS,
-                                   max_seconds=STARTUP_WAIT_SECONDS, mode=terminal_mode,
-                                   window=window_mode)
+        if setup_failed:
+            # setup 都没过就别再等 150 秒：服务不可能起来，画面里只要有报错即可。
+            # 2026-09-19 实测，这里每条白等 150 秒（4 条共 10 分钟）。
+            terminal = record_terminal(command, start_seg,
+                                       seconds=SETUP_FAILED_TERMINAL_SECONDS, mode="fixed",
+                                       window=window_mode)
+            terminal["listening"] = False
+        else:
+            terminal = record_terminal(command, start_seg, stop_when=lambda: port_in_use(port),
+                                       min_seconds=TERMINAL_MIN_SECONDS,
+                                       max_seconds=STARTUP_WAIT_SECONDS, mode=terminal_mode,
+                                       window=window_mode)
     except C.GsbError as exc:
         if terminal_mode != "auto":
             raise
@@ -974,6 +1030,37 @@ def _cmd_run_locked(args, parent: Path) -> None:
             return {"编号": task["编号"], "folder": task["子文件夹名称"], "side": side,
                     "error": str(exc)[:300], "ok": False}
 
+    def prepare_pair(task: dict, pair_sides: tuple[str, ...]) -> dict:
+        """A / B 的 setup 并行做——它不碰屏幕，只有录制那段才需要独占。"""
+        plan = load_plan(parent, task["子文件夹名称"])
+        if not str(plan.get("setup_cmd", "")).strip() or plan.get("prepare_parallel") is False:
+            # 不并行准备：交回给 record_side 自己跑（传 None 才是"没准备过"）
+            return {side: None for side in pair_sides}
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=len(pair_sides)) as pool:
+            futures = {side: pool.submit(prepare_side, parent, task, side, plan,
+                                         setup_timeout=args.setup_timeout)
+                       for side in pair_sides}
+            return {side: future.result() for side, future in futures.items()}
+
+    def run_paired(task: dict, pair_sides: tuple[str, ...]) -> list[dict]:
+        prepared = prepare_pair(task, pair_sides)
+        out = []
+        for side in pair_sides:
+            try:
+                out.append(record_side(parent, task, side, execute=args.execute,
+                                       setup_timeout=args.setup_timeout,
+                                       total_timeout=args.total_timeout,
+                                       terminal_mode=getattr(args, "terminal_mode", "auto"),
+                                       window_mode=getattr(args, "window_mode", "auto"),
+                                       force=getattr(args, "force", False),
+                                       prepared=prepared[side]))
+            except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累另一侧
+                out.append({"编号": task["编号"], "folder": task["子文件夹名称"], "side": side,
+                            "error": str(exc)[:300], "ok": False})
+        return out
+
     results: list[dict] = []
     if args.execute and args.parallel > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -983,14 +1070,79 @@ def _cmd_run_locked(args, parent: Path) -> None:
                 results.append(entry)
                 print(f"录屏 {len(results)}: {entry}", flush=True)
     else:
+        # 串行录制：A / B 的 setup 先并行准备好，再一条条录屏幕——
+        # 屏幕只有一个，但装依赖与构建不占屏幕，没必要排在同一条队里。
+        by_task: dict[str, tuple[dict, list[str]]] = {}
         for task, side in units:
-            entry = run_one(task, side)
-            results.append(entry)
-            print(f"录屏 {len(results)}: {entry}", flush=True)
+            key = task["子文件夹名称"]
+            if key not in by_task:
+                by_task[key] = (task, [])
+            by_task[key][1].append(side)
+        for task, pair_sides in by_task.values():
+            if len(pair_sides) > 1:
+                entries = run_paired(task, tuple(pair_sides))
+            else:
+                entries = [run_one(task, pair_sides[0])]
+            for entry in entries:
+                results.append(entry)
+                print(f"录屏 {len(results)}: {entry}", flush=True)
     C.print_json({"parent": str(parent), "execute": args.execute,
                   "parallel": args.parallel if args.execute else 1,
                   "planned": len(units), "results": results,
                   "bad": [r for r in results if r.get("ok") is False or r.get("error")]})
+
+
+def setup_failed_flag(log: dict) -> bool:
+    """这一版录屏是不是"setup 没过"。
+
+    新记录直接看 `setup_failed` 标记；2026-09-19 之前写的记录没有这个字段，
+    按 `startup_failed` 的写法认（存量项目里已经有 4 条这样的记录）。
+    """
+    if log.get("setup_failed"):
+        return True
+    text = str(log.get("startup_failed") or "")
+    return "setup_cmd 退出码" in text or "setup_cmd 失败" in text
+
+
+def recording_attempt_count(parent: Path, folder: str, side: str) -> int:
+    """这一侧录过几次（含失败）：attempts/ 下除 latest.json 之外的记录数。"""
+    attempts = C.side_dir(parent, folder, side, "records") / "attempts"
+    if not attempts.exists():
+        return 0
+    files = list(attempts.glob("*.json"))
+    return max(0, len(files) - (1 if (attempts / "latest.json").exists() else 0))
+
+
+def recording_state(parent: Path, folder: str, side: str) -> dict:
+    """这一侧的录屏算不算有效证据：守护脚本与批量入口拿它决定要不要补录。
+
+    与 `check` 的分工：这里不 probe 文件（一次批量几十条 ffprobe 太慢），
+    只读 `recording.json` 里已经落下的 probe 结果；`check` 仍然逐条真 probe。
+    口径分三种，别混：
+
+    - 缺文件 / 老格式（没有两段记录）：缺文件要补，老格式文件在就算有；
+    - `setup_failed`：我们的准备步骤没过（装依赖超时、构建失败），**不是有效录屏**，
+      按无效轮重跑，自动补录（有次数上限）；
+    - `startup_failed`（setup 正常但服务起不来）：产物的事实，照实写进理由即可，
+      不算缺录屏，也不自动补录（修好再录就换了产物）。
+    """
+    records = C.side_dir(parent, folder, side, "records")
+    target = records / "recording.mp4"
+    log = C.read_json(records / "recording.json", {}) or {}
+    attempts = recording_attempt_count(parent, folder, side)
+    retryable = attempts < MAX_AUTO_RECORD_ATTEMPTS
+    if not target.exists():
+        return {"ok": False, "reason": "缺录屏", "attempts": attempts, "retryable": retryable}
+    if setup_failed_flag(log):
+        return {"ok": False, "reason": "setup 没过（按无效轮重跑）",
+                "attempts": attempts, "retryable": retryable}
+    segments = log.get("segments") or {}
+    info = log.get("recording") or {}
+    if not segments or not info:
+        return {"ok": True, "reason": "老格式录屏", "attempts": attempts, "retryable": False}
+    problems = recording_problems(info, log)
+    return {"ok": not problems, "reason": "；".join(problems[:2]), "attempts": attempts,
+            "retryable": bool(problems) and retryable}
 
 
 def _wanted(parent: Path, task: dict, side: str, args) -> bool:
@@ -998,6 +1150,7 @@ def _wanted(parent: Path, task: dict, side: str, args) -> bool:
 
     启动失败（startup_failed）算产物事实，默认不自动补录：修好再录就换了产物。
     确实要重录得显式加 --retry-startup-failed。
+    setup 没过是另一回事：那是环境问题，按无效轮重跑，自动补录（有次数上限）。
     """
     if C.is_frozen(parent, task["子文件夹名称"]) and not getattr(args, "force", False):
         # 已提交记录冻结：重录会换掉平台上那份证据，要重录得显式 --force
@@ -1012,6 +1165,8 @@ def _wanted(parent: Path, task: dict, side: str, args) -> bool:
     info = C.read_json(records / "recording.json", {}) or {}
     segments = info.get("segments") or {}
     listening = (info.get("startup") or {}).get("listening")
+    if setup_failed_flag(info):
+        return recording_attempt_count(parent, folder, side) < MAX_AUTO_RECORD_ATTEMPTS
     if info.get("startup_failed") and not getattr(args, "retry_startup_failed", False):
         # 产物起不来算产物事实，默认不自动补录：修好再录就换了产物
         return False
@@ -1027,6 +1182,11 @@ def _wanted(parent: Path, task: dict, side: str, args) -> bool:
 def recording_problems(info: dict, log: dict) -> list[str]:
     """一段录屏合不合格：两段齐全、时长分辨率达标、启动段录到了就绪那一刻。"""
     problems: list[str] = []
+    if setup_failed_flag(log):
+        # setup 没过 = 我们的准备步骤没跑通（装依赖超时、构建失败），
+        # 不是"产物起不来"那种要照实写进理由的事实。2026-09-19 实测有 4 条这样的
+        # 录屏被标成 ok、check 也不报，结果被当成已交付不再补录。
+        problems.append("setup 没过（装依赖/初始化没跑通），这条按无效轮重跑，不算有效录屏")
     if info.get("duration", 0) > TOTAL_MAX:
         problems.append(f"时长 {info.get('duration')} 秒超过 {TOTAL_MAX} 秒")
     if (info.get("width"), info.get("height")) != (TARGET_W, TARGET_H):

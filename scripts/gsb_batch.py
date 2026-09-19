@@ -108,6 +108,32 @@ def numbers_for(project: Path, args, range_map: dict[str, str]) -> list[int] | N
     return C.parse_range(text) if text.strip() else None
 
 
+def check_ranges(projects: list[Path], args, range_map: dict[str, str]) -> None:
+    """先把"编号对不上"报清楚。
+
+    全局 `--range` 会套到每个项目上，而各项目的编号集合并不一样；
+    以前是跑到那个项目才由 `select_tasks` 抛错，多项目批量里看不出是谁的问题。
+    """
+    problems: list[str] = []
+    for project in projects:
+        text = range_map.get(project.name) or args.range or ""
+        if not text.strip():
+            continue
+        try:
+            rows = C.load_workbook_rows(project)
+        except Exception as exc:  # noqa: BLE001 - 读不了工作簿就直说
+            problems.append(f"{project.name}: 读不了提示词工作簿（{str(exc)[:120]}）")
+            continue
+        have = {row["编号"] for row in rows
+                if str(row.get("提示词类型") or "").strip() in ("", "主提示词")}
+        missing = [n for n in C.parse_range(text) if n not in have]
+        if missing:
+            problems.append(f"{project.name}: 工作簿里没有编号 {missing}"
+                            f"（它有 {min(have) if have else 0}-{max(have) if have else 0}）")
+    if problems:
+        C.die("--range / --range-map 的编号对不上：\n  - " + "\n  - ".join(problems))
+
+
 # ---------------------------------------------------------------- 现状
 
 def live_lock(project: Path) -> dict | None:
@@ -354,6 +380,7 @@ def cmd_status(args) -> None:
 def cmd_plan(args) -> None:
     root = Path(args.root).expanduser().resolve()
     projects = select_projects(root, args.projects)
+    check_ranges(projects, args, parse_range_map(args.range_map))
     collision_check(projects)
     C.print_json(dry_run_plan(root, projects, parse_range_map(args.range_map), args))
 
@@ -361,6 +388,7 @@ def cmd_plan(args) -> None:
 def cmd_run(args) -> None:
     root = Path(args.root).expanduser().resolve()
     projects = select_projects(root, args.projects)
+    check_ranges(projects, args, parse_range_map(args.range_map))
     if not args.execute:
         C.print_json(dry_run_plan(root, projects, parse_range_map(args.range_map), args))
         return
