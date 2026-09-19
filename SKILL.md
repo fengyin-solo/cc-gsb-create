@@ -160,6 +160,9 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 
 默认全部 dry-run。`数据状态` 标了「废弃」的记录永不提交；轨迹（≤27MB）与录屏（≤500MB）
 在建单前先上传，录屏拿到对象存储链接再写进 `a_screencast` / `b_screencast`。
+提交节奏：一条接一条提，条目之间默认间隔 5 秒（`--delay` 可调）；**提交过程默认不等质检**
+出结论，全部提完后再统一 `sync-status --execute` 拉回每条的状态，对 `PENDING_FIX` 的记录
+再走 `fix`。要恢复"提一条等一条"的旧行为，加 `--poll`（`--poll-timeout` 是单条等待上限）。
 备注只在本地结果表留档，建单不带 `remark` 字段，别把备注里的内容送上平台。
 同一仓库的近似题先提交的当基准，后提交的会被规则 C 判废弃且不可返修，所以近似题要
 挑差异最大的那一条先提。`preview` 与 `submit` 都会先跑一遍本地闸门，没过的记录直接跳过并列原因；

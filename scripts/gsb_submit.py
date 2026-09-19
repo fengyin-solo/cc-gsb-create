@@ -592,8 +592,13 @@ def cmd_submit(args) -> None:
     else:
         existing, keys = [], set()
 
+    # 默认不等质检：一条接一条往下提，提完统一 sync-status 看结论。
+    # 只有显式 --poll 才在每条之后等平台质检出结果。
+    poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
+    delay = max(0.0, float(getattr(args, "delay", 0.0) or 0.0))
+    rows = list(select_rows(parent, args))
     results = []
-    for row in select_rows(parent, args):
+    for index, row in enumerate(rows):
         if is_discarded(row):
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "数据状态是废弃，永不提交"})
             continue
@@ -610,10 +615,13 @@ def cmd_submit(args) -> None:
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "平台上已有同 Session 的记录"})
             continue
         result = submit_one(api, parent, row, fields, fingerprint, schema, execute=args.execute,
-                            poll=not args.no_poll,
+                            poll=poll,
                             require_review=not getattr(args, "skip_review", False))
         results.append(result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
+        delivered = bool(result.get("ok")) and not result.get("skipped") and not result.get("dry_run")
+        if args.execute and delivered and delay and index + 1 < len(rows):
+            time.sleep(delay)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "will_submit": [r.get("编号") for r in results if r.get("ok") and not r.get("skipped") and not r.get("dry_run")],
                   "dry_run_rows": [r.get("编号") for r in results if r.get("dry_run")],
@@ -652,8 +660,10 @@ def cmd_fix(args) -> None:
     fingerprint = schema.get("fingerprint")
     records = platform_records(api)
     by_key = {record_key(r): r for r in records if any(record_key(r))}
+    rows = list(select_rows(parent, args))
+    delay = max(0.0, float(getattr(args, "delay", 0.0) or 0.0))
     results = []
-    for row in select_rows(parent, args):
+    for index, row in enumerate(rows):
         number = row.get("编号")
         key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
         record = by_key.get(key)
@@ -704,6 +714,8 @@ def cmd_fix(args) -> None:
                 results.append({**entry, "ok": True, "status": updated.get("status"),
                                 "status_label": updated.get("status_label")})
                 append_journal(parent, {**entry, "stage": "fix", "id": record["id"], "status": updated.get("status")})
+        if args.execute and delay and index + 1 < len(rows):
+            time.sleep(delay)
     C.print_json({"parent": str(parent), "execute": bool(args.execute), "results": results})
 
 
@@ -723,7 +735,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--execute", action="store_true")
         p.add_argument("--confirm", default="")
         p.add_argument("--poll-timeout", type=float, default=900)
-        p.add_argument("--no-poll", action="store_true")
+        p.add_argument("--poll", action="store_true",
+                       help="提交后等平台质检出结论再提下一条；默认不等，提完统一 sync-status")
+        p.add_argument("--no-poll", action="store_true",
+                       help="兼容旧参数；现在默认就不等质检")
+        p.add_argument("--delay", type=float, default=5.0,
+                       help="两条提交之间的间隔秒数，默认 5 秒")
         if name in ("preview", "submit", "fix"):
             p.add_argument("--skip-review", action="store_true",
                            help="跳过 GSB 理由逐句复核闸门，只在复核跑不动时用")
