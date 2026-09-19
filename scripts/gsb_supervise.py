@@ -199,10 +199,14 @@ def main() -> None:
     if args.detach:
         log_path = parent / "runs" / "gsb-supervise.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        # 子进程必须带上 --execute --confirm，否则它会退回 dry-run 立刻退出
+        # （2026-09-19 实测：不加这两项，--detach 起来的守护进程打完一份计划 JSON 就没了）。
+        child_argv = argv + ["--execute", "--confirm", "SUPERVISE"]
         with log_path.open("a", encoding="utf-8") as handle:
-            proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(child_argv, stdout=handle, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True)
-        C.print_json({"detached": True, "pid": proc.pid, "log": str(log_path), "argv": argv})
+        C.print_json({"detached": True, "pid": proc.pid, "log": str(log_path),
+                      "argv": child_argv})
         return
     lock_path = parent / "runs" / "supervise.lock"
     lock_held = False
