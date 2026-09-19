@@ -35,6 +35,7 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 RUNNER = SKILL_DIR / "scripts" / "gsb_runner.py"
 RECORDER = SKILL_DIR / "scripts" / "gsb_recorder.py"
 FACTS = SKILL_DIR / "scripts" / "gsb_facts.py"
+RESULT = SKILL_DIR / "scripts" / "gsb_result.py"
 
 REC = None  # 录屏模块按需加载：它带着 playwright / Quartz 这些重依赖
 
@@ -184,6 +185,13 @@ def supervise(args) -> dict:
         if args.range:
             facts_cmd += ["--range", args.range]
         run_step(facts_cmd + ["--execute"], parent)
+        # 每轮兜底补写结果表：理由写完并通过复核的记录不该在表外等着——
+        # 主路径是 `gsb_reason.py review` 通过时当场落表，这里补的是
+        # 「理由早就写好、复核也过了，但那一刻还没接上自动落表」的历史记录。
+        append_cmd = [sys.executable, str(RESULT), "append", "--parent", str(parent)]
+        if args.range:
+            append_cmd += ["--range", args.range]
+        run_step(append_cmd + ["--execute", "--confirm", "APPEND"], parent)
         history.append({"round": rounds, "pending": len(pending)})
         time.sleep(10)
 

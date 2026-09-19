@@ -2605,3 +2605,44 @@ def test_recorder_skips_parallel_prepare_when_plan_says_so(tmp_path: Path,
     REC._cmd_run_locked(args, parent)
     assert [c[0] for c in calls] == ["record", "record"]
     assert all(c[2] is None for c in calls)      # 传 None：录制阶段自己跑 setup
+
+
+# ---------------------------------------------------------------- 验收完一条写一条
+
+def test_append_ready_writes_single_record_and_skips_next_time(tmp_path: Path) -> None:
+    """写表入口按条走：够条件就写，写过的下次跳过。"""
+    parent = _build_fake_parent(tmp_path)
+    first = RES.append_ready(parent, [1], execute=True)
+    assert first["appended"] == [1] and first["skipped"] == []
+    assert [r["编号"] for r in RES.load_rows(parent)] == [1]
+    again = RES.append_ready(parent, [1], execute=True)
+    assert again["appended"] == [] and again["skipped"][0]["原因"] == "表里已有"
+
+
+def test_append_ready_reports_why_a_record_is_blocked(tmp_path: Path) -> None:
+    """没过的记录要带上原因，不能默默跳过。"""
+    parent = _build_fake_parent(tmp_path)
+    (parent / "99000031-codegen-1/verify/round-1.reason.json").unlink()
+    payload = RES.append_ready(parent, [1], execute=False)
+    assert payload["appended"] == []
+    assert any("GSB 理由" in p for p in payload["skipped"][0]["问题"])
+    assert not (parent / C.RESULT_NAME).exists()      # dry-run 不落盘
+
+
+def test_review_lands_row_as_soon_as_it_passes(tmp_path: Path) -> None:
+    """复核一通过就当场进表——这是"验收完一条写一条"的主路径。"""
+    parent = _build_fake_parent(tmp_path)
+    assert RES.load_rows(parent) == []
+    args = types.SimpleNamespace(parent=str(parent), range="1", execute=True, llm=False,
+                                 key_file="", no_append=False)
+    R.cmd_review(args)
+    rows = RES.load_rows(parent)
+    assert [r["编号"] for r in rows] == [1]
+
+
+def test_review_can_opt_out_of_writing_the_table(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    args = types.SimpleNamespace(parent=str(parent), range="1", execute=True, llm=False,
+                                 key_file="", no_append=True)
+    R.cmd_review(args)
+    assert RES.load_rows(parent) == []

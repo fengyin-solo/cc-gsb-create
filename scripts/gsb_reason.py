@@ -1185,6 +1185,21 @@ def cmd_todo(args) -> None:
                   "blocked": [item["folder"] for item in payload["blocked"]]})
 
 
+def append_reviewed(parent: Path, numbers: list[int]) -> dict:
+    """复核通过的记录立刻写进结果表：验收完一条就写一条，不等整批跑完。
+
+    延迟导入 gsb_result：它反过来 import 本模块，模块级导入会成环。
+    """
+    if not numbers:
+        return {"appended": [], "skipped": []}
+    try:
+        import gsb_result as RES
+
+        return RES.append_ready(parent, numbers, execute=True)
+    except Exception as exc:  # noqa: BLE001 - 落表失败不能把复核结果也丢回去
+        return {"appended": [], "skipped": [], "error": str(exc)[:200]}
+
+
 def cmd_review(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
@@ -1207,8 +1222,16 @@ def cmd_review(args) -> None:
                      for row in record["句子"] if row["判定"] != "通过"][:8],
             "模型复核备注": record["模型复核备注"],
         })
+    clean = [row["编号"] for row in results if not row["可疑句数"]]
+    landed = {"appended": [], "skipped": []}
+    if args.execute and clean and not getattr(args, "no_append", False):
+        # 怎么算"验收完"就到这里为止：复核没可疑句 + 逐条闸门过 = 立刻进表
+        landed = append_reviewed(parent, clean)
     C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": results,
-                  "ok": all(not row["可疑句数"] for row in results)})
+                  "ok": all(not row["可疑句数"] for row in results),
+                  "复核通过": clean, "已写表": landed.get("appended", []),
+                  "写表跳过": landed.get("skipped", []),
+                  "写表错误": landed.get("error", "")})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1232,6 +1255,8 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--execute", action="store_true")
     review.add_argument("--llm", action="store_true", help="用网关里的模型做逐句复核，缺 key 时退回规则模式")
     review.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
+    review.add_argument("--no-append", action="store_true",
+                        help="复核通过也不自动写结果表（默认写完就落表）")
     return parser
 
 

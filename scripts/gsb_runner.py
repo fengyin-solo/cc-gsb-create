@@ -1315,6 +1315,15 @@ class DownstreamRunner:
             self._write_reason_todo()
         except Exception as exc:  # noqa: BLE001
             entry["facts"] = f"failed: {str(exc)[:200]}"
+        try:
+            # 这一条要是理由与复核都齐了，就当场写进结果表：验收完一条写一条，
+            # 不等整批跑完（没写理由时这里只是个便宜的 no-op，跳过原因会记下来）。
+            import gsb_result as RES
+
+            landed = RES.append_ready(Path(self.parent), [task["编号"]], execute=True)
+            entry["result_row"] = landed["appended"] or landed["skipped"]
+        except Exception as exc:  # noqa: BLE001 - 写表失败不能拖垮这一条的下游
+            entry["result_row"] = f"failed: {str(exc)[:160]}"
         entry["seconds"] = round(time.time() - started, 1)
         self.results.append(entry)
         print(f"[downstream] {folder} 完成：{entry['recording']} {entry['facts']}", flush=True)

@@ -82,9 +82,10 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
 # 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
+# 复核通过的记录会**当场写进结果表**（验收完一条写一条，不等整批）；不想自动写加 --no-append
 python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
 
-# 6) 写本地结果表
+# 6) 写本地结果表：按条落盘，随时可以只补几条；已经写过的编号自动跳过
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
   --execute --confirm APPEND
 python3 scripts/gsb_result.py validate --parent "$PARENT"

@@ -143,9 +143,16 @@ def cmd_profile(args) -> None:
     C.print_json({"parent": str(parent), "execute": args.execute, "profile": profile})
 
 
-def cmd_append(args) -> None:
-    parent = Path(args.parent).expanduser().resolve()
-    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+def append_ready(parent: Path, numbers: list[int] | None = None, *,
+                 execute: bool = False, overwrite: bool = False) -> dict:
+    """把已经过闸门的记录写进结果表；没过的逐条列出原因。
+
+    这是**唯一**的写表入口：`gsb_result.py append`、`gsb_reason.py review`
+    通过后的自动落表、守护脚本每轮的补写都走这里，
+    保证"验收完一条就写一条，不等整批"和"哪条没过、为什么"口径一致。
+    """
+    parent = Path(parent)
+    tasks = C.select_tasks(parent, numbers)
     existing = {str(r.get("编号")) for r in load_rows(parent)}
     rows, skipped = [], []
     for task in tasks:
@@ -157,14 +164,20 @@ def cmd_append(args) -> None:
         if problems:
             skipped.append({"编号": task["编号"], "folder": task["子文件夹名称"], "问题": problems})
             continue
-        if str(row["编号"]) in existing and not args.overwrite:
+        if str(row["编号"]) in existing and not overwrite:
             skipped.append({"编号": task["编号"], "folder": task["子文件夹名称"], "原因": "表里已有"})
             continue
         rows.append(row)
-    if args.execute and rows:
-        write_rows(parent, rows, replace=args.overwrite)
-    C.print_json({"parent": str(parent), "execute": args.execute,
-                  "appended": [r["编号"] for r in rows], "skipped": skipped})
+    if execute and rows:
+        write_rows(parent, rows, replace=overwrite)
+    return {"parent": str(parent), "execute": execute,
+            "appended": [r["编号"] for r in rows], "skipped": skipped}
+
+
+def cmd_append(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    C.print_json(append_ready(parent, C.parse_range(args.range) if args.range else None,
+                              execute=args.execute, overwrite=args.overwrite))
 
 
 def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> list[str]:
