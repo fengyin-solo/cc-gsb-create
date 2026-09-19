@@ -695,6 +695,10 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
         return entry
     if not serve_cmd:
         raise C.GsbError(f"{folder} 的录制方案里没有 serve_cmd")
+    # 锁屏时 screencapture 会一直挂住：这里在跑 setup / 构建之前先快速失败，
+    # 否则每次都要白烧一次 docker build 才发现根本录不了。
+    if screen_locked():
+        raise C.GsbError("屏幕处于锁定状态，screencapture 会一直挂住；先解锁再录屏")
 
     # 新的一版先录到临时文件，成了才替换正式录屏；失败不覆盖已有的有效证据
     staging = records / "recording.new.mp4"
@@ -899,8 +903,48 @@ def cmd_plan(args) -> None:
                   "missing": [r["编号"] for r in rows if not r["plan_exists"]]})
 
 
+def other_recorder_pids() -> list[int]:
+    """除了自己，还有没有别的 recorder 在跑。
+
+    锁文件只能挡住"新版"进程；老版本进程不会上锁，所以再用 pgrep 兜一层，
+    免得升级过程中两个 recorder 同时抢屏幕。
+    """
+    result = C.run_command(["pgrep", "-f", "gsb_recorder.py run"], timeout=20)
+    pids: list[int] = []
+    for line in (result.stdout or "").splitlines():
+        text = line.strip()
+        if not text.isdigit():
+            continue
+        pid = int(text)
+        if pid != os.getpid():
+            pids.append(pid)
+    return pids
+
+
 def cmd_run(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    lock_path = parent / "runs" / "recorder.lock"
+    lock_held = False
+    if args.execute and not getattr(args, "allow_concurrent", False):
+        busy = other_recorder_pids()
+        if busy:
+            C.die(f"已经有一个录屏进程在跑（pid {busy}）：录屏要独占屏幕与终端窗口，"
+                  "等它跑完再来；确认要并行再加 --allow-concurrent")
+        lock = C.acquire_lock(lock_path, label=f"gsb_recorder --range {args.range or '全部'}")
+        if not lock["ok"]:
+            C.die(f"已经有一个录屏进程在跑（pid {lock['pid']}"
+                  f"{'，' + lock['label'] if lock.get('label') else ''}"
+                  f"，起于 {lock.get('started_at', '?')}）：录屏要独占屏幕与终端窗口，"
+                  "等它跑完再来；确认要并行再加 --allow-concurrent")
+        lock_held = True
+    try:
+        return _cmd_run_locked(args, parent)
+    finally:
+        if lock_held:
+            C.release_lock(lock_path)
+
+
+def _cmd_run_locked(args, parent: Path) -> None:
     if args.execute and not getattr(args, "skip_doctor", False):
         report = doctor_report()
         if not report["ok"]:
@@ -1170,6 +1214,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--side", choices=["A", "B", "both"], default="both")
             p.add_argument("--parallel", type=int, default=1,
                            help="并发录制数，默认 1（串行，最稳）")
+            p.add_argument("--allow-concurrent", action="store_true",
+                           help="允许第二个录屏进程同时跑（默认拒绝，抢屏幕会两边都变慢）")
             p.add_argument("--only-missing", action="store_true", help="只补缺录屏的侧")
             p.add_argument("--retry-failed", action="store_true", help="只补缺的与上次失败的")
             p.add_argument("--retry-startup-failed", action="store_true",

@@ -1,5 +1,59 @@
 # 变更记录
 
+## 2026-09-19 跑批提速：限流降档、只按进展熔断、推送自愈、产物闸门
+
+2026-09-19 复盘一批 52 侧的真实数据：墙钟 24.6 小时，155 次尝试里只有 50 次成功，
+**63.5% 的容器时间花在失败重跑上**，另有 3.9 小时完全空转。根因不是模型慢，而是四条放大链，
+这一轮逐条改掉：
+
+**1）卡住判定只看进展，不再杀有进展的长轮**（`gsb_runner.py`）
+
+- `--retry-budget` 从「单轮累计 api_retry」改成「**距上次落地动作之后连续**的重试数」：
+  只要还在出 `assistant` / `tool_use` / `result`，计数就清零。
+- 实测那晚被误杀的轮次：196 次工具调用/66 分钟、130 次/74 分钟、133 次/83 分钟，
+  全部因为累计重试到 15 被杀掉重跑。这一条是最大的时间黑洞。
+- `snapshot()` 增加 `retries_since_progress` 与 `throttled`，事后能分清是网关还是模型。
+
+**2）429 限流单独处理：降并发，不冻整批**（`gsb_runner.py`、`gsb_common.py`）
+
+- `check_gateway` 认识 `429 / max_parallel_requests / RateLimitError`，返回 `rate_limited` 与并发上限。
+- 调度器新增 `GatewayPressure`：撞限流并发降一档（6→4→3→2），带抖动退避重排；
+  安静 3 分钟后每档慢慢放回。档位落 `runs/gateway-pressure.json`，跨进程共享。
+- 起跑前的探活遇到限流先等 20/40 秒再探，仍限流就按降档并发起跑，不再把批次停在原地。
+- 实测：这把 key 的 `max_parallel_requests` 是 8 且多批次共享，本项目按 6 路跑就会撞 429。
+
+**3）网关不可用不再冻 2 小时、不再整批 deferred**（`gsb_runner.py`）
+
+- 暂停上限 `2 小时 → 10 分钟`，探活间隔 `5 分钟 → 45 秒`。
+- 到点**直接继续排队**；暂停次数到 12 次上限后只按侧退避重排，不再把队列里剩下的侧一次性
+  转 `deferred`。旧口径一晚产生 161 行「转 deferred」和多次整批重来。
+
+**4）推送自愈：回读失败 ≠ 推送失败**（`gsb_runner.py`）
+
+- `read_remote_sha` 把「读失败」和「分支确实不存在」分开，读失败重试 0/2/5/10 秒。
+- 远端 SHA 已经等于本地那一版 → 判「已交付」，不再重推。
+- 远端是本任务同一侧上一轮的快照（父提交也是 `base_commit`）→ `--force-with-lease` 钉住刚读到的
+  SHA 覆盖；别人动过分支就拒绝。实测这一条卡死过一条数据：push 其实成功了，被记成失败，
+  后面每次重推都撞 `non-fast-forward`。
+
+**5）产物闸门加宽 + 体积上限**（`gsb_common.py`、`gsb_runner.py`）
+
+- 黑名单补 `node_modules/` `.tools/` `.m2/` `.gradle/` `vendor/` `.venv/` `__pycache__/` 等
+  与 `.jar` `.war` `.zip` `.tar.gz` 一类后缀。
+- 暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑
+  （可用 `GSB_ARTIFACT_MAX_FILES` / `GSB_ARTIFACT_MAX_BYTES` 显式放宽）。
+- 实测：模型把 1.9 GB 的 Maven 工具链提交进产物，`.git` 涨到 1.4 GB，push 180 秒超时。
+
+**6）录屏与守护上单实例锁**（`gsb_recorder.py`、`gsb_supervise.py`、`gsb_common.py`）
+
+- 录屏前先查屏保状态，锁屏直接失败，不再先跑一遍 docker build 才发现录不了。
+- `gsb_recorder.py run` 拿 `runs/recorder.lock`：第二个 recorder 直接退出并报出对方 pid
+  （实测两个 recorder 抢屏幕，两边都变慢）。
+- 新增 `scripts/gsb_supervise.py`：按 skill 默认预算一轮轮推到全部交付，连续两轮没进展就停下报用户；
+  传了放大默认预算的参数会明确告警。以后不要手写外壳 supervisor。
+
+自测：`python3 -m pytest tests -q`（新增 16 个用例覆盖以上口径）。
+
 ## 2026-09-18 理由口径补充
 
 - 理由与备注里不许出现版本控制口径：提交、推送、仓库、快照、git、commit、push；交付物只写产物本身。

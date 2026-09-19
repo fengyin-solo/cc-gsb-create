@@ -107,9 +107,14 @@
 | `--timeout` | 45 分钟 | 每侧第 1 轮的硬上限，到点就停 |
 | `--retry-timeout` | 25 分钟 | 第 2 轮起的硬上限，重试轮不给满额 |
 | `--stall-minutes` | 8 分钟 | 这么久没有任何 `assistant` / `tool_use` / `thinking_tokens` / `result` 事件就判卡住 |
-| `--retry-budget` | 15 次 | 单轮累计这么多次 `api_retry` 就判网关这会儿不可用 |
+| `--retry-budget` | 15 次 | **距上次落地动作之后连续**这么多次 `api_retry` 才判网关这会儿不可用 |
 | `--side-budget-minutes` | 75 分钟 | 单侧累计墙钟预算，含重试；用尽转 `deferred` |
 | `--batch-budget-minutes` | 360 分钟 | 整批墙钟预算；到点不再开新轮，只收尾已完成的 |
+
+`--retry-budget` 看的是**连续重试**，不是整轮累计。2026-09-19 实测：一个跑了 60~90 分钟、
+做了一两百次工具调用的轮次，累计重试到 15 次几乎必然发生；按累计判会把这些有进展的轮
+直接杀掉重跑，那一晚光这一条就烧掉几十个容器小时。只要模型还在出
+`assistant` / `tool_use` / `result`，连续计数就清零，不会被误杀。
 
 三种判定都算这一轮失败、走重排（网络类失败不算模型责任），日志里会打成
 `stalled` / `gateway_degraded` / `timeout`，并把耗时、工具调用次数、重试次数、空闲秒数
@@ -127,8 +132,9 @@
 
 | 类型 | 判据 | 处理 |
 |---|---|---|
-| 基础设施 | TLS / SSL_ERROR / 401 / 403 / 网关不可达 / 镜像拉不到 / 全程没有工具调用且重试刷满 | 不算模型失败次数，这一侧按原轮次重排队；**整批暂停开新轮**，每 5 分钟探活一次，恢复后自动接着跑；最多等 2 小时，超了把排队的侧转 `deferred` |
-| 推送 | `push_failed`（预检、推送、回读失败） | 只重推，不重跑模型：模型那轮已经提交过，工作区里的 commit 直接重推；连续 4 次还失败就转 `deferred` 等 `resume` |
+| 限流 | 429 / `max_parallel_requests` / `RateLimitError` | 不是网关挂了：**整批并发降一档**（6→4→3→2），这一侧带抖动退避重排；安静 3 分钟后每档慢慢放回。不停批、不算模型失败次数 |
+| 基础设施 | TLS / SSL_ERROR / 401 / 403 / 网关不可达 / 镜像拉不到 / 全程没有工具调用且重试刷满 | 不算模型失败次数，这一侧按原轮次重排队；暂停开新轮、每 45 秒探活一次，恢复后自动接着跑；**最多冻 10 分钟**，到点直接继续排队（不再把剩下的侧一次性 `deferred`） |
+| 推送 | `push_failed`（预检、推送、回读失败） | 只重推，不重跑模型；**回读失败（推送已发出但读不到）不计失败次数**，只复核一次；连续 4 次真失败才转 `deferred` 等 `resume` |
 | 模型 | `timeout` / `stalled` / `no_changes` / 非基础设施的 `environment_failed` | 排到队尾重试；同类指纹连续 2 次就熔断这一侧转 `deferred` |
 
 这样做的理由是 2026-09-17 的真实教训：当天网关 TLS 全断，几个侧各自连烧 5 次
@@ -139,13 +145,34 @@
 
 调度器每 30 秒把在跑状态写进 `runs/heartbeat.json`：
 在跑的侧、第几轮、已跑秒数、空闲秒数、工具调用数、重试数、队列长度、是否暂停、已 defer 的侧、
-整批 deadline。看进度用：
+整批 deadline，以及网关并发的当前档位（`gateway`）。
+当前并发档位同时落在 `runs/gateway-pressure.json`，换进程也不会把并发重新拉满。看进度用：
 
 ```bash
 python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 ```
 
 一行一个侧，卡住的侧会露出很大的空闲秒数，不用去 tail 日志猜。
+
+## 批量守护：一轮一轮推到全部交付
+
+不要自己写外壳脚本去循环调 `pipeline`——2026-09-19 那批就是这么把墙钟拉长的：
+手写的 supervisor 用 `--timeout 7200 --stall-minutes 30 --batch-budget-minutes 1080`
+覆盖了默认预算。skill 自带守护脚本，按默认预算推：
+
+```bash
+python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
+  --parallel 6 --execute --confirm SUPERVISE
+# 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
+```
+
+每一轮：还有没推送的侧就起一轮 `pipeline`（默认预算），跑完补缺的录屏，再重跑事实卡；
+待交付数连续 `--max-stall-rounds`（默认 2）轮没有减少就停下来报用户，不空转。
+守护进程本身有单实例锁（`runs/supervise.lock`），录屏也有（`runs/recorder.lock`）：
+两个 recorder 抢同一个屏幕只会两边都变慢。
+
+同一把 key 同一时间只跑一个批次。网关的并发上限是按 key 算的（实测 `max_parallel_requests: 8`），
+而 key 在多个批次/项目之间共享，按 skill 默认的 6 路跑就可能在别人也在跑的时候撞 429。
 
 ## 重置工作区
 

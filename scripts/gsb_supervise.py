@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""批量守护：把「跑题 → 录屏 → 事实卡」一直推到全部交付，不用手写外壳脚本。
+
+为什么要有它：2026-09-19 实测，项目里手写的 supervisor 用
+`--timeout 7200 --stall-minutes 30 --batch-budget-minutes 1080` 覆盖默认预算跑了一整晚，
+一条卡住的侧能占住一个槽位两小时，整批墙钟从预期的 8 小时拉到 25 小时。
+这里按 skill 默认预算一轮一轮往下推，并在检测到预算被放大时明确告警。
+
+用法：
+  python3 scripts/gsb_supervise.py --parent <父目录> --range 1-26 \
+      --parallel 6 --execute --confirm SUPERVISE
+  # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
+
+每一轮的节拍：
+  1) 还有没推送的侧 → 起一轮 `gsb_runner.py pipeline`（默认预算），跑完等它退出；
+  2) 两侧都推送了但缺录屏的编号 → `gsb_recorder.py run --only-missing`（单实例）；
+  3) 重跑事实卡 `gsb_facts.py --execute`；
+  4) 待交付数没往下走就累计一次「没进展」，连续两次就停下来报给用户，不再空转。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gsb_common as C  # noqa: E402
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+RUNNER = SKILL_DIR / "scripts" / "gsb_runner.py"
+RECORDER = SKILL_DIR / "scripts" / "gsb_recorder.py"
+FACTS = SKILL_DIR / "scripts" / "gsb_facts.py"
+
+# 这几项放大默认值就会显著拉长墙钟，显式告警而不是默默照做
+BUDGET_DEFAULTS = {
+    "timeout": 45,
+    "retry_timeout": 25,
+    "stall_minutes": 8,
+    "side_budget_minutes": 75,
+    "batch_budget_minutes": 360,
+}
+
+
+def log(parent: Path, text: str) -> None:
+    line = f"[supervise] {text}"
+    print(line, flush=True)
+    path = parent / "runs" / "gsb-supervise.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{C.now_iso()} {line}\n")
+
+
+def selected_tasks(parent: Path, numbers: list[int] | None) -> list[dict]:
+    return [t for t in C.select_tasks(parent, numbers) if not C.is_skipped(t)]
+
+
+def pending_sides(parent: Path, tasks: list[dict]) -> list[str]:
+    pending = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        for side in C.SIDES:
+            state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+            if state.get("status") != "pushed":
+                pending.append(f"{folder}-{side}")
+    return sorted(pending)
+
+
+def missing_recordings(parent: Path, tasks: list[dict]) -> list[int]:
+    """只挑「两侧都推送完、还缺录屏」的编号：没跑完的侧不能录，否则录到半成品。"""
+    need = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        pushed, recorded = [], []
+        for side in C.SIDES:
+            state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+            pushed.append(state.get("status") == "pushed")
+            recorded.append((C.side_dir(parent, folder, side, "records") / "recording.mp4").exists())
+        if all(pushed) and not all(recorded) and not C.is_frozen(parent, folder):
+            need.append(task["编号"])
+    return need
+
+
+def run_step(argv: list[str], parent: Path) -> int:
+    log(parent, "执行：" + " ".join(argv))
+    proc = subprocess.run(argv, cwd=str(parent))
+    return int(proc.returncode)
+
+
+def warn_budgets(parent: Path, args) -> None:
+    for key, default in BUDGET_DEFAULTS.items():
+        value = getattr(args, key, None)
+        if value and value > default * 1.5:
+            log(parent, f"警告：{key}={value} 是默认 {default} 的 {value / default:.1f} 倍，"
+                        "会显著拉长墙钟时间；确认是有意为之再继续")
+
+
+def supervise(args) -> dict:
+    parent = Path(args.parent).expanduser().resolve()
+    numbers = C.parse_range(args.range) if args.range else None
+    tasks = selected_tasks(parent, numbers)
+    warn_budgets(parent, args)
+    rounds, no_progress, last_pending = 0, 0, None
+    history: list[dict] = []
+    while rounds < max(1, args.max_rounds):
+        rounds += 1
+        pending = pending_sides(parent, tasks)
+        if not pending:
+            break
+        if last_pending is not None and len(pending) >= last_pending:
+            no_progress += 1
+            log(parent, f"第 {rounds} 轮：待交付 {len(pending)} 侧，比上一轮没减少，"
+                        f"没进展计数 {no_progress}/{args.max_stall_rounds}")
+            if no_progress >= max(1, args.max_stall_rounds):
+                log(parent, "连续多轮没有推进，停下来报用户，不再空转")
+                break
+        else:
+            no_progress = 0
+        last_pending = len(pending)
+        log(parent, f"第 {rounds} 轮开始：待交付 {len(pending)} 侧 {pending[:8]}"
+                    f"{'…' if len(pending) > 8 else ''}")
+        cmd = [sys.executable, str(RUNNER), "pipeline", "--parent", str(parent),
+               "--parallel", str(args.parallel)]
+        if args.range:
+            cmd += ["--range", args.range]
+        for key in BUDGET_DEFAULTS:
+            value = getattr(args, key, None)
+            if value:
+                cmd += [f"--{key.replace('_', '-')}", str(value)]
+        cmd += ["--execute", "--confirm", "PIPELINE"]
+        run_step(cmd, parent)
+
+        missing = missing_recordings(parent, tasks)
+        if missing:
+            log(parent, f"第 {rounds} 轮补录屏：{missing}")
+            run_step([sys.executable, str(RECORDER), "run", "--parent", str(parent),
+                      "--range", ",".join(str(n) for n in missing), "--side", "both",
+                      "--only-missing", "--execute", "--confirm", "RECORD"], parent)
+        if args.range:
+            run_step([sys.executable, str(FACTS), "--parent", str(parent),
+                      "--range", args.range, "--execute"], parent)
+        history.append({"round": rounds, "pending": len(pending)})
+        time.sleep(10)
+
+    pending = pending_sides(parent, tasks)
+    missing = missing_recordings(parent, tasks)
+    summary = {"parent": str(parent), "rounds": rounds, "pending_sides": pending,
+               "missing_recordings": missing, "history": history}
+    log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条")
+    C.print_json(summary)
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CC GSB 批量守护：一直推到全部交付")
+    parser.add_argument("--parent", required=True)
+    parser.add_argument("--range", default="")
+    parser.add_argument("--parallel", type=int, default=6)
+    parser.add_argument("--max-rounds", type=int, default=12, help="最多推这么多轮")
+    parser.add_argument("--max-stall-rounds", type=int, default=2,
+                        help="连续这么多轮待交付数没减少就停下来报用户")
+    for key, default in BUDGET_DEFAULTS.items():
+        parser.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
+                            help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
+    parser.add_argument("--allow-concurrent", action="store_true",
+                        help="允许第二个守护进程同时跑（默认拒绝）")
+    parser.add_argument("--detach", action="store_true")
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--confirm", default="")
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    parent = Path(args.parent).expanduser().resolve()
+    argv = [sys.executable, os.path.abspath(__file__), "--parent", str(parent)]
+    if args.range:
+        argv += ["--range", args.range]
+    argv += ["--parallel", str(args.parallel), "--max-rounds", str(args.max_rounds),
+             "--max-stall-rounds", str(args.max_stall_rounds)]
+    for key in BUDGET_DEFAULTS:
+        value = getattr(args, key, None)
+        if value:
+            argv += [f"--{key.replace('_', '-')}", str(value)]
+    if not args.execute:
+        argv.append("--dry-run")
+    C.print_json({"parent": str(parent), "dry_run": not args.execute,
+                  "pending_sides": pending_sides(parent, selected_tasks(
+                      parent, C.parse_range(args.range) if args.range else None)),
+                  "parallel": args.parallel, "argv": argv})
+    if not args.execute:
+        return
+    if args.confirm != "SUPERVISE":
+        C.die("确认口令不对：--execute 要配 --confirm SUPERVISE")
+    if args.detach:
+        log_path = parent / "runs" / "gsb-supervise.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+        C.print_json({"detached": True, "pid": proc.pid, "log": str(log_path), "argv": argv})
+        return
+    lock_path = parent / "runs" / "supervise.lock"
+    lock_held = False
+    if not args.allow_concurrent:
+        lock = C.acquire_lock(lock_path, label="gsb_supervise")
+        if not lock["ok"]:
+            C.die(f"已经有一个守护进程在跑（pid {lock['pid']}，起于 {lock.get('started_at', '?')}）；"
+                  "确认要并行再加 --allow-concurrent")
+        lock_held = True
+    try:
+        supervise(args)
+    finally:
+        if lock_held:
+            C.release_lock(lock_path)
+
+
+if __name__ == "__main__":
+    main()

@@ -86,6 +86,15 @@ python3 scripts/gsb_recorder.py check --parent "$PARENT"
 
 `--parallel` 默认 1（串行）。窗口录制会占用用户桌面，只有确认环境干净时才考虑调大。
 
+录屏是**独占资源**：`run --execute` 会在 `<父目录>/runs/recorder.lock` 上拿单实例锁，
+已经有一个 recorder 在跑就直接退出并报出对方 pid。2026-09-19 实测两个 recorder 同时在跑，
+抢同一个屏幕和终端窗口，两边都变慢、还可能把对方的窗口录进画面。
+确认要并行再加 `--allow-concurrent`。
+
+**屏幕锁着时在跑 setup 之前就快速失败**：锁屏会让 `screencapture` 一直挂住，
+旧实现要先把 docker 镜像重新构建一遍才发现根本录不了，每次白烧几分钟。
+现在 `record_side` 一进来就先问屏保状态，锁着直接报「先解锁再录屏」。
+
 ## 三段式做法
 
 ### 第一段：终端启动

@@ -55,6 +55,7 @@ python3 scripts/gsb_runner.py status --parent "$PARENT"
 python3 scripts/gsb_runner.py seed --parent "$PARENT" --range 1-21 --execute
 
 # 2) 跑 A / B：滚动调度，一轮一提交，全局同时跑 claude 的容器数不超过 6
+#    （撞网关限流会自动降档到 4/3/2，不会再整批暂停）
 python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
 # 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
@@ -100,6 +101,17 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
 （它先归档旧证据，再重新铺工作区）。
+
+整批要一直推到全部交付，用 skill 自带的守护脚本，**不要自己写外壳去循环调 `pipeline`**
+（2026-09-19 那批就是被手写 supervisor 的 2 小时超时把墙钟从 8 小时拉到 25 小时）：
+
+```bash
+python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
+  --parallel 6 --execute --confirm SUPERVISE     # 加 --detach 后台跑
+```
+
+它每轮用 skill 默认预算起 `pipeline`、跑完补缺的录屏、重跑事实卡；连续两轮待交付数没减少
+就停下来报用户。守护与录屏各有单实例锁，同一把网关 key 同一时间只跑一个批次。
 
 被预算砍掉、熔断或被网关拖住而转成 `deferred` 的侧，用 `resume` 单独补，已交付的不动：
 
@@ -188,8 +200,13 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
 | 同提示词 / 同 Harness | `gsb_runner.py` run | 提示词逐字取自工作簿同一行，SessionID 必须不同，镜像与 claude 版本一致 |
 | 提交先于录屏 | `gsb_runner.py collect` | 先推产物快照再做装依赖与录屏，构建产物不许进 commit |
+| 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器 ≤6、录屏串行、装依赖与构建 ≤2；单侧 75 分钟、整批 6 小时、一轮 45 分钟、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补 |
+| 并发与预算 | `gsb_runner.py run` | claude 容器 ≤6、录屏串行、装依赖与构建 ≤2；单侧 75 分钟、整批 6 小时、一轮 45 分钟、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告 |
+| 限流降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` 判 `throttle`：并发降一档（6→4→3→2）、带抖动退避重排，不冻整批、不算模型失败；档位落 `runs/gateway-pressure.json` |
+| 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
+| 网关不可用 | `gsb_runner.py run` | 真·断网才暂停开新轮，探活 45 秒一次、最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
+| 单实例 | `gsb_recorder.py run`、`gsb_supervise.py` | 录屏与守护各有 `runs/recorder.lock` / `runs/supervise.lock`，第二个进程直接退出（确要并行加 `--allow-concurrent`） |
 | 录屏体检 | `gsb_recorder.py doctor` | ffmpeg / playwright / 终端开窗 / 屏幕录制权限 / 屏幕状态，`run --execute` 前自动跑 |
 | 录屏两段齐全 | `gsb_recorder.py check` | 服务起得来必须有页面段；启动段要录到就绪那一刻且不少于 8 秒；超 90 秒压段不丢段 |
 | 录屏可复现 | `gsb_recorder.py run` | 只起服务、只点界面，不改代码不改配置；失败不覆盖已有合格录屏，现场落 `attempts/` |

@@ -25,6 +25,7 @@ import gsb_result as RES  # noqa: E402
 import gsb_runner as RUN  # noqa: E402
 import gsb_preview as PREV  # noqa: E402
 import gsb_submit as SUB  # noqa: E402
+import gsb_supervise as SUP  # noqa: E402
 
 
 def test_parse_range() -> None:
@@ -587,6 +588,254 @@ def test_push_reports_zero_change_as_invalid_round(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------- GSB 提交组装
+
+
+# ---------------------------------------------------------------- 变慢的四个根因
+
+def test_artifact_path_blacklist_covers_dependency_dirs() -> None:
+    """依赖/工具目录与压缩包不许进产物快照（1.9 GB 的 .tools 就是这么进来的）。"""
+    assert C.is_artifact_path(".tools/apache-maven-3.9.6/bin/mvn")
+    assert C.is_artifact_path("backend/node_modules/left-pad/index.js")
+    assert C.is_artifact_path("lib/foo.jar")
+    assert C.is_artifact_path("dist/bundle.js")
+    assert C.is_artifact_path("build/output/a.txt")
+    assert not C.is_artifact_path("src/main/java/App.java")
+    assert not C.is_artifact_path("frontend-admin/js/admin-common.js")
+    # 大小写与 Windows 分隔符都要认
+    assert C.is_artifact_path("Backend\\Node_Modules\\x.js")
+
+
+def test_commit_and_push_blocks_oversized_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """产物里塞进大目录时当场拦下来，别拿几小时去撞 GitHub。"""
+    parent, task, ws, _ = _make_pushable_parent(tmp_path)
+    monkeypatch.setenv("GSB_ARTIFACT_MAX_BYTES", str(2000))
+    for index in range(5):
+        (ws / "src" / f"big{index}.ts").write_text("x" * 1024, encoding="utf-8")
+    out = RUN.commit_and_push(parent, task, "A", execute=True)
+    assert not out["ok"]
+    assert out["invalid_round"] == "too_large"
+    assert out["changed_bytes"] > 2000
+    # 拦下之后不该产生提交，也不该动远端
+    assert ws.joinpath(".git").exists()
+    assert _git(["rev-parse", "HEAD"], ws) == _git(["rev-parse", "HEAD"], ws)
+
+
+def test_read_remote_sha_retries_before_reporting_failure(tmp_path: Path, monkeypatch) -> None:
+    """回读读不到是"读失败"，要重试；只有一直读不到才报错。"""
+    calls = {"n": 0}
+    real = C.run_command
+
+    def flaky(cmd, **kw):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return subprocess.CompletedProcess(cmd, 128, "", "fatal: unable to access remote")
+        return subprocess.CompletedProcess(cmd, 0, "abc123\trefs/heads/A\n", "")
+
+    monkeypatch.setattr(RUN.C, "run_command", flaky)
+    out = RUN.read_remote_sha(tmp_path, "A")
+    assert out == {"ok": True, "sha": "abc123"}
+    assert calls["n"] >= 3
+    monkeypatch.setattr(RUN.C, "run_command", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 128, "", "fatal: unable to access remote"))
+    assert RUN.read_remote_sha(tmp_path, "A")["ok"] is False
+    monkeypatch.setattr(RUN.C, "run_command", real)
+
+
+def test_push_head_recognises_already_delivered(tmp_path: Path, monkeypatch) -> None:
+    """远端已经是这一版：上一次推送其实成功了，别再重推（否则撞 non-fast-forward）。"""
+    monkeypatch.setattr(RUN, "read_remote_sha", lambda ws, branch: {"ok": True, "sha": "deadbeef"})
+    monkeypatch.setattr(RUN.C, "run_command", lambda *a, **kw: pytest.fail("不该再推一次"))
+    out = RUN.push_head(tmp_path, "A", "deadbeef")
+    assert out["ok"] is True
+    assert out["already_delivered"] is True
+
+
+def test_push_head_readback_failure_is_not_push_failure(tmp_path: Path, monkeypatch) -> None:
+    """推送成功但回读失败：返回值要说清"别重推"，不要谎报推送失败。"""
+    monkeypatch.setattr(RUN, "read_remote_sha", lambda ws, branch: {"ok": False, "error": "抖动"})
+    monkeypatch.setattr(RUN.C, "run_command", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    out = RUN.push_head(tmp_path, "A", "abc")
+    assert out["ok"] is False
+    assert out["readback_failed"] is True
+    assert "别重推" in out["error"]
+
+
+def test_force_update_replaces_own_previous_snapshot(tmp_path: Path) -> None:
+    """远端已有本任务上一轮的快照时，用 --force-with-lease 覆盖成最新一版。"""
+    parent, task, ws, base = _make_pushable_parent(tmp_path)
+    (ws / "src" / "app.ts").write_text("export const a = 2\n", encoding="utf-8")
+    first = RUN.commit_and_push(parent, task, "A", execute=True)
+    assert first["ok"], first
+    # 模拟"又跑了一轮"：工作区回到基准，重新改一版
+    _git(["reset", "--hard", base], ws)
+    (ws / "src" / "app.ts").write_text("export const a = 3\n", encoding="utf-8")
+    second = RUN.commit_and_push(parent, task, "A", execute=True)
+    assert second["ok"], second
+    assert second.get("forced") is True
+    assert second["replaced_remote_sha"] == first["commit"]
+    assert _git(["rev-parse", "origin/A"], ws) == second["commit"]
+
+
+def test_wait_side_keeps_progressing_round_past_retry_budget(tmp_path: Path) -> None:
+    """有落地动作的长轮不能因为"累计重试多"被杀掉——这就是烧掉几十小时的那条。"""
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    runs = parent / folder / "runs" / "A"
+    runs.mkdir(parents=True)
+    lines = []
+    for index in range(30):
+        lines.append('{"type":"system","subtype":"api_retry","attempt":1}')
+        lines.append('{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}')
+    (runs / "round-1.stream.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    # timeout 给一点点：循环要先 poll 一次才能看到流里的内容（之后 sleep 5 秒才退出）
+    out = RUN.wait_side(parent, task, "A", timeout=0.2, since=time.time(),
+                        stall_seconds=600, tool_stall_seconds=900, retry_budget=15)
+    assert out.get("timeout") is True
+    assert not out.get("gateway_degraded")
+    assert out["progress"]["retries"] == 30
+    assert out["progress"]["retries_since_progress"] == 0
+
+
+def test_wait_side_still_flags_gateway_when_retries_are_consecutive(tmp_path: Path) -> None:
+    """连续重试仍然要判网关不可用，只是不再按累计算。"""
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    runs = parent / folder / "runs" / "A"
+    runs.mkdir(parents=True)
+    (runs / "round-1.stream.jsonl").write_text(
+        "\n".join('{"type":"system","subtype":"api_retry","attempt":1}' for _ in range(16)) + "\n",
+        encoding="utf-8")
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    out = RUN.wait_side(parent, task, "A", timeout=30, since=time.time(),
+                        stall_seconds=600, tool_stall_seconds=900, retry_budget=15)
+    assert out.get("gateway_degraded") is True
+
+
+def test_stream_watcher_marks_throttle(tmp_path: Path) -> None:
+    stream = tmp_path / "stream.jsonl"
+    stream.write_text(
+        '{"type":"system","subtype":"api_retry","error_status":429,'
+        '"error":"litellm.RateLimitError: max_parallel_requests"}\n',
+        encoding="utf-8")
+    watcher = RUN.StreamWatcher(stream)
+    watcher.poll()
+    assert watcher.throttled >= 1
+    assert watcher.snapshot(time.time())["throttled"] >= 1
+
+
+def test_classify_failure_marks_throttle_not_infra() -> None:
+    """429 限流不是网关故障：判 throttle，调度器好降并发而不是整批暂停。"""
+    record = {"verdict": "gateway_degraded"}
+    finished = {"progress": {"retries": 15, "tool_uses": 40}, "throttled": True}
+    assert RUN.classify_failure(record, finished, "")[0] == "throttle"
+    assert RUN.classify_failure(record, {"progress": {}}, "max_parallel_requests")[0] == "throttle"
+    # 真的断网仍然是 infra
+    assert RUN.classify_failure(
+        {"verdict": "timeout"}, {"progress": {}}, "ssl_error: unexpected eof")[0] == "infra"
+
+
+def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) -> None:
+    parent = tmp_path / "parent"
+    pressure = RUN.GatewayPressure(parent, 6)
+    assert pressure.parallel == 6
+    monkeypatch.setattr(RUN, "THROTTLE_COOLDOWN_SECONDS", 0)
+    first = pressure.throttle(limit=8)
+    assert first["parallel"] < 6
+    assert first["limit"] == 8
+    assert pressure.relax() is True
+    assert pressure.parallel == 6
+    # 档位落盘，换进程不会又拉满
+    assert RUN.pressure_path(parent).exists()
+
+
+def test_scheduler_throttle_lowers_parallel_without_pausing(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): [
+            {"verdict": "gateway_degraded", "kind": "throttle",
+             "fingerprint": "throttle|max_parallel_requests", "gateway_limit": 8},
+            {"ok": True, "verdict": "pushed"},
+        ],
+    })
+    monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    assert "t1-A" in batch["results"]
+    assert batch["deferred"] == {}
+    pressure = C.read_json(RUN.pressure_path(parent), {}) or {}
+    assert pressure["throttle_hits"] == 1
+    assert pressure["parallel"] < 6
+
+
+def test_infra_cap_no_longer_mass_defers_the_queue(tmp_path: Path, monkeypatch) -> None:
+    """暂停次数到上限后只按侧重排，不能把整批还没跑的侧一次性 deferred。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "gateway_degraded", "kind": "infra",
+                      "fingerprint": "infra|gateway_degraded"},
+        ("t2-A", 1): {"ok": True, "verdict": "pushed"},
+    })
+    monkeypatch.setattr(RUN, "MAX_INFRA_PAUSES", 1)
+    monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
+    monkeypatch.setattr(RUN, "probe_gateway_quick", lambda args: {"ok": True})
+    monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
+    monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
+    batch = RUN.run_batch(parent, [(tasks[0], "A"), (tasks[1], "A")], _fake_args(parallel=1),
+                          post=True)
+    assert sorted(batch["results"]) == ["t2-A"]
+    assert set(batch["deferred"]) == {"t1-A"}
+    assert any(call[0] == "t2-A" for call in calls)
+
+
+def test_budget_override_warns(capsys) -> None:
+    args = _fake_args(timeout=7200, stall_minutes=30, batch_budget_minutes=1080)
+    warnings = RUN.warn_budget_overrides(args)
+    assert len(warnings) == 3
+    assert "警告" in capsys.readouterr().out
+    assert RUN.warn_budget_overrides(_fake_args()) == []
+
+
+def test_lock_rejects_second_holder(tmp_path: Path) -> None:
+    """录屏/守护是独占资源，第二个进程要被挡住（实测两个 recorder 会互相拖慢）。"""
+    path = tmp_path / "runs" / "recorder.lock"
+    C.write_json(path, {"pid": 1, "label": "另一个 recorder", "started_at": C.now_iso()})
+    out = C.acquire_lock(path, label="我")
+    assert out["ok"] is False
+    assert out["label"] == "另一个 recorder"
+    # 不是自己拿的锁，不许删
+    C.release_lock(path)
+    assert path.exists()
+    path.unlink()
+    mine = C.acquire_lock(path, label="我")
+    assert mine["ok"] is True
+    C.release_lock(path)
+    assert not path.exists()
+
+
+def test_other_recorder_pids_ignores_self(monkeypatch) -> None:
+    """锁文件之外的兜底：老版本 recorder 没上锁，也要能被 pgrep 认出来。"""
+    output = f"{os.getpid()}\n4242\nnot-a-pid\n"
+    monkeypatch.setattr(REC.C, "run_command",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, output, ""))
+    assert REC.other_recorder_pids() == [4242]
+
+
+def test_supervise_counts_pending_and_missing_recordings(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    tasks = [{"子文件夹名称": "t1", "编号": 1}, {"子文件夹名称": "t2", "编号": 2}]
+    for folder in ("t1", "t2"):
+        for side in ("A", "B"):
+            (parent / folder / "runs" / side).mkdir(parents=True, exist_ok=True)
+    # t1 两侧都推送完，但 B 侧缺录屏
+    for side in ("A", "B"):
+        C.write_json(parent / "t1" / "runs" / side / "state.json", {"status": "pushed"})
+    (parent / "t1" / "records" / "A").mkdir(parents=True, exist_ok=True)
+    (parent / "t1" / "records" / "A" / "recording.mp4").write_bytes(b"x")
+    # t2 还没跑完
+    C.write_json(parent / "t2" / "runs" / "A" / "state.json", {"status": "pushed"})
+    C.write_json(parent / "t2" / "runs" / "B" / "state.json", {"status": "deferred"})
+    assert SUP.pending_sides(parent, tasks) == ["t2-B"]
+    assert SUP.missing_recordings(parent, tasks) == [1]
 
 GSB_FIELDS = [
     {"field_key": "user_prompt", "label": "User Prompt", "is_required": True, "options": [], "max_length": 0},

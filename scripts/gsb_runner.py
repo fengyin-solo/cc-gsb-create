@@ -34,17 +34,20 @@ import gsb_common as C  # noqa: E402
 DEFAULT_FIRST_TIMEOUT = 45 * 60          # 每侧第 1 轮硬上限
 DEFAULT_RETRY_TIMEOUT = 25 * 60          # 第 2 轮起的硬上限
 DEFAULT_STALL_MINUTES = 8                # 这么久没有干活事件就判卡住
-DEFAULT_RETRY_BUDGET = 15                # 单轮累计这么多次 api_retry 就判网关不可用
+DEFAULT_RETRY_BUDGET = 15                # 连续这么多次 api_retry 都没有落地动作才判网关不可用
 DEFAULT_SIDE_BUDGET_MINUTES = 75         # 单侧累计墙钟预算，超了转 deferred
 DEFAULT_BATCH_BUDGET_MINUTES = 360       # 整批墙钟预算，到点只收尾不开新轮
-INFRA_PAUSE_MAX_SECONDS = 2 * 60 * 60    # 基础设施故障最多等这么久恢复
-INFRA_PROBE_SECONDS = 5 * 60             # 等待期间的探活间隔
+INFRA_PAUSE_MAX_SECONDS = 10 * 60        # 网关不可达时最多冻这么久，别把整批按小时冻住
+INFRA_PROBE_SECONDS = 45                 # 等待期间的探活间隔
 MAX_INFRA_ROUNDS = 3                     # 同一侧反复撞基础设施故障就转 deferred
-MAX_INFRA_PAUSES = 12                    # 整批最多暂停这么多次，防止探活-失败来回打转
+MAX_INFRA_PAUSES = 12                    # 整批暂停到这里为止，之后只按侧重排，不再整批冻住
 HEARTBEAT_SECONDS = 30                   # 心跳落盘间隔
 PAUSE_POLL_SECONDS = 5                   # 暂停期间的轮询间隔
 MAX_SAME_FAILURE = 2                     # 同类失败连续这么多次就熔断这一侧
 MAX_PUSH_RETRIES = 4                     # 推送反复失败就停手，别无限重推
+REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免整批同一秒再撞网关
+THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
+PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 
 # 这些字样指向网关 / 网络 / 镜像，不是模型的锅，不按模型失败烧重试次数
 INFRA_MARKERS = (
@@ -331,11 +334,19 @@ class StreamWatcher:
     """按字节增量扫流式输出，判断这一轮还在不在往前走。
 
     只用来判活：真正干活的事件（assistant / tool_use / thinking_tokens / result）
-    多久没出现过，以及这一轮累计重试了多少次。
+    多久没出现过，以及"距上次落地动作之后连续重试了多少次"。
+
+    `retries` 是整轮累计（只用来看现场），`retries_since_progress` 才是判网关的依据：
+    2026-09-19 实测，长轮次累计 15 次重试几乎必然发生，按累计判会把跑了 60~90 分钟、
+    做了一两百次工具调用的轮直接杀掉，白烧几十小时。改成"连续重试"以后，只要模型还在
+    落地动作就永远不会被误判。
     """
 
     PROGRESS_TOKENS = ('"type":"assistant"', '"type":"tool_use"',
                        '"type":"thinking_tokens"', '"type":"result"')
+    LANDING_TOKENS = ('"type":"assistant"', '"type":"tool_use"', '"type":"result"')
+    THROTTLE_TOKENS = ('"error_status":429', '"error_status": 429',
+                       "max_parallel_requests", "rate_limit", "ratelimiterror")
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -344,6 +355,8 @@ class StreamWatcher:
         self.last_tool_progress = time.time()
         self.tool_uses = 0
         self.retries = 0
+        self.retries_since_progress = 0
+        self.throttled = 0
         self.bytes = 0
 
     def poll(self) -> None:
@@ -365,19 +378,27 @@ class StreamWatcher:
         self.bytes += len(chunk)
         text = chunk.decode("utf-8", "replace")
         self.tool_uses += text.count('"type":"tool_use"')
-        self.retries += text.count('"subtype":"api_retry"')
+        retries = text.count('"subtype":"api_retry"')
+        self.retries += retries
+        self.retries_since_progress += retries
+        lowered = text.lower()
+        if any(token in lowered for token in self.THROTTLE_TOKENS):
+            self.throttled += 1
         if any(token in text for token in self.PROGRESS_TOKENS):
             self.last_progress = time.time()
         # thinking 一直刷但没有任何落地动作，是另一种卡住
-        if any(token in text for token in ('"type":"assistant"', '"type":"tool_use"',
-                                           '"type":"result"')):
+        if any(token in text for token in self.LANDING_TOKENS):
             self.last_tool_progress = time.time()
+            # 有落地动作就说明网关还在供模型干活，连续重试计数清零
+            self.retries_since_progress = 0
 
     def snapshot(self, started: float) -> dict:
         now = time.time()
         return {"elapsed": round(now - started, 1), "idle": round(now - self.last_progress, 1),
                 "idle_tool": round(now - self.last_tool_progress, 1),
-                "tool_uses": self.tool_uses, "retries": self.retries, "stream_bytes": self.bytes}
+                "tool_uses": self.tool_uses, "retries": self.retries,
+                "retries_since_progress": self.retries_since_progress,
+                "throttled": self.throttled, "stream_bytes": self.bytes}
 
 
 def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float | None = None,
@@ -388,7 +409,8 @@ def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float
     `since` 是本次启动的时间戳：比它旧的 round-1.exitcode 属于上一轮残留的进程，
     不能拿来当作本轮已结束的证据。
     `stall_seconds` 是判死线：这么久没有任何干活事件就认为这一轮卡住了；
-    `retry_budget` 是重试预算：一轮里累计这么多 api_retry 就认为网关这会儿不可用，
+    `retry_budget` 是重试预算：**距上次落地动作之后连续**这么多 api_retry 才认为
+    网关这会儿不可用。按累计算会把有进展的长轮误杀（实测烧掉过几十小时）。
     两种都提前结束，不等满 timeout。
     `tool_stall_seconds` 是另一种卡住：thinking 一直在刷，但这么久没有一次
     assistant / tool_use / result 落地动作。
@@ -414,8 +436,12 @@ def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float
             return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
                     "stall_reason": "thinking_only", "progress": watcher.snapshot(started)}
         if retry_budget and watcher.retries >= retry_budget:
-            return {"folder": folder, "side": side, "exit_code": None, "gateway_degraded": True,
-                    "progress": watcher.snapshot(started)}
+            # 老口径：整轮累计，留在这里只为兼容显式传 retry_budget 的老调用
+            if watcher.retries_since_progress >= retry_budget:
+                return {"folder": folder, "side": side, "exit_code": None,
+                        "gateway_degraded": True,
+                        "throttled": bool(watcher.throttled),
+                        "progress": watcher.snapshot(started)}
         time.sleep(5)
     return {"folder": folder, "side": side, "exit_code": None, "timeout": True,
             "progress": watcher.snapshot(started)}
@@ -475,19 +501,25 @@ def infra_marker(text: str) -> str:
 
 
 def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]:
-    """把一轮失败分成三类：infra（等网关）/ push（只重推）/ model（重跑模型）。
+    """把一轮失败分成四类：throttle（降并发重排）/ infra（等网关）/ push / model。
 
     返回 (kind, fingerprint)。infra 不计入模型失败次数，push 也不重跑模型。
+    throttle 是网关按并发限流（429），既不是网关挂了也不是模型的锅：
+    处置是降并发 + 退避重排，绝不整批冻住。
     """
     verdict = str(record.get("verdict") or "unknown")
     marker = infra_marker(tail)
     progress = finished.get("progress") or {}
     retries = int(progress.get("retries") or 0)
+    throttled = bool(finished.get("throttled") or progress.get("throttled")
+                     or C.looks_like_throttle(tail))
     tool_uses = int(progress.get("tool_uses") or 0)
     exit_code = finished.get("exit_code")
     # 交接网络的失败：推送预检 / 回读 / 进度里全是重试
     if verdict == "push_failed":
         return "push", f"push|{marker or 'network'}"
+    if throttled:
+        return "throttle", f"throttle|{marker or 'max_parallel_requests'}"
     if marker or verdict == "gateway_degraded":
         return "infra", f"infra|{marker or 'gateway_degraded'}"
     if verdict == "environment_failed" and tool_uses == 0 and retries >= 5:
@@ -567,8 +599,7 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
         out["error"] = "没有任何代码变更，属于无效轮，应重跑"
         out["invalid_round"] = "no_changes"
         return out
-    suspicious = [line for line in status.splitlines()
-                  if any(token in line for token in C.ARTIFACT_PATH_BLACKLIST)]
+    suspicious = [line for line in status.splitlines() if C.is_artifact_path(line)]
     out["suspicious_paths"] = suspicious
     if not execute:
         out["dry_run"] = True
@@ -577,8 +608,7 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
 
     C.git(workspace, "add", "-A")
     staged = C.git(workspace, "diff", "--cached", "--name-only")
-    blocked = [path for path in staged.splitlines()
-               if any(token in path for token in C.ARTIFACT_PATH_BLACKLIST)]
+    blocked = [path for path in staged.splitlines() if C.is_artifact_path(path)]
     if blocked:
         for path in blocked:
             C.run_command(["git", "-C", str(workspace), "reset", "-q", "--", path])
@@ -588,6 +618,25 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
         out["error"] = "暂存区为空，属于无效轮，应重跑"
         out["invalid_round"] = "no_changes"
         out["note"] = "排除构建产物后没有剩下任何改动" if blocked else ""
+        return out
+    # 体积闸门：1.9 GB 的 .tools 那次让 .git 涨到 1.4 GB，push 变成 180 秒超时。
+    # 与其拿几小时去撞 GitHub，不如当场拦下来说清楚。
+    max_files, max_bytes = C.artifact_limits()
+    changed = staged.splitlines()
+    total_bytes = 0
+    for path in changed:
+        try:
+            total_bytes += (workspace / path).stat().st_size
+        except OSError:
+            continue
+    if len(changed) > max_files or total_bytes > max_bytes:
+        out["error"] = (
+            f"产物快照过大：{len(changed)} 个文件 / {total_bytes / 1048576:.1f} MB，"
+            f"上限 {max_files} 个 / {max_bytes / 1048576:.0f} MB；"
+            "多半是把依赖或工具目录提交进来了，先补 .gitignore 再重跑这一侧")
+        out["invalid_round"] = "too_large"
+        out["changed_files"] = len(changed)
+        out["changed_bytes"] = total_bytes
         return out
     session_id = (side_paths(parent, folder, side)["session_id"].read_text(encoding="utf-8").strip()
                   if side_paths(parent, folder, side)["session_id"].exists() else "")
@@ -599,7 +648,7 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
         out["error"] = f"产物快照的父提交 {parent_sha} 不等于基准提交 {base_commit}"
         return out
 
-    pushed = push_head(workspace, branch, sha)
+    pushed = push_head(workspace, branch, sha, base_commit=base_commit)
     if not pushed.get("ok"):
         out["error"] = pushed["error"]
         return out
@@ -609,6 +658,10 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
         "permalink": f"{repo_url}/commit/{sha}" if repo_url else "",
         "ok": True,
     })
+    if pushed.get("forced"):
+        # 远端原本是本任务上一轮的快照，这一版按 --force-with-lease 覆盖了它
+        out["forced"] = True
+        out["replaced_remote_sha"] = pushed.get("replaced", "")
     save_side_state(parent, folder, side, {
         "status": "pushed", "commit": sha, "branch": branch,
         "permalink": out["permalink"], "pushed_at": C.now_iso(),
@@ -616,12 +669,90 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
     return out
 
 
-def push_head(workspace: Path, branch: str, sha: str) -> dict:
+def read_remote_sha(workspace: Path, branch: str) -> dict:
+    """回读远端分支 SHA，把"读失败"和"分支确实不存在"分开。
+
+    2026-09-19 实测：push 成功之后一次 ls-remote 读回空输出（网络抖动），旧逻辑
+    直接判"回读校验失败"；之后本地被重置、远端已经前进，再推全被 non-fast-forward
+    拒绝，一条数据卡到 deferred，白烧一个多小时。所以读失败要重试，只有真读到空
+    才算分支不存在。
+    """
+    errors: list[str] = []
+    for delay in (0, 2, 5, 10):
+        if delay:
+            time.sleep(delay)
+        result = C.run_command(["git", "-C", str(workspace), "ls-remote", "--heads",
+                                "origin", f"refs/heads/{branch}"], timeout=120)
+        if result.returncode != 0:
+            errors.append((result.stderr or result.stdout).strip()[:200])
+            continue
+        text = result.stdout.strip()
+        if text:
+            return {"ok": True, "sha": text.split()[0]}
+        # 空输出：可能真的没有这条分支，也可能这次读失败，换全量列表再确认一次
+        everything = C.run_command(["git", "-C", str(workspace), "ls-remote", "origin"],
+                                   timeout=120)
+        if everything.returncode != 0:
+            errors.append((everything.stderr or everything.stdout).strip()[:200])
+            continue
+        for line in everything.stdout.splitlines():
+            if line.strip().endswith(f"refs/heads/{branch}"):
+                return {"ok": True, "sha": line.split()[0]}
+        return {"ok": True, "sha": ""}
+    return {"ok": False, "error": "；".join(errors[-2:])[:300] or "回读不到远端"}
+
+
+def _remote_is_our_snapshot(workspace: Path, branch: str, base_commit: str) -> bool:
+    """远端这条分支是不是本任务自己上一轮的产物快照：取回来看它的父提交。"""
+    fetched = C.run_command(["git", "-C", str(workspace), "fetch", "--quiet", "origin",
+                             f"refs/heads/{branch}"], timeout=180)
+    if fetched.returncode != 0:
+        return False
+    parent = C.run_command(["git", "-C", str(workspace), "rev-parse", "FETCH_HEAD^"],
+                           timeout=60)
+    return parent.returncode == 0 and parent.stdout.strip() == base_commit
+
+
+def force_update_snapshot(workspace: Path, branch: str, expected_sha: str,
+                          base_commit: str) -> dict:
+    """远端分支已经领先时，覆盖本任务自己的旧快照。
+
+    只允许在"远端那一条也是从同一个基准提交拉出来的产物快照"时覆盖，
+    并且用 `--force-with-lease=<ref>:<sha>` 钉住刚读到的值：别人在这期间动过分支就拒绝。
+    """
+    if not expected_sha:
+        return {"ok": False, "error": "远端分支没有可用的 SHA，不能安全覆盖"}
+    if not base_commit or not _remote_is_our_snapshot(workspace, branch, base_commit):
+        return {"ok": False, "error": "远端分支已经领先，且看起来不是本任务自己的产物快照，不覆盖"}
+    pushed = C.run_command(["git", "-C", str(workspace), "push",
+                            f"--force-with-lease=refs/heads/{branch}:{expected_sha}",
+                            "origin", f"HEAD:{branch}"], timeout=300)
+    if pushed.returncode != 0:
+        return {"ok": False,
+                "error": f"覆盖旧快照失败: {(pushed.stderr or pushed.stdout).strip()[:300]}"}
+    remote = read_remote_sha(workspace, branch)
+    if not remote.get("ok"):
+        return {"ok": False, "readback_failed": True,
+                "error": f"覆盖已发出但回读失败（先别重推）: {remote.get('error')}"}
+    return {"ok": True, "remote_sha": remote.get("sha", ""), "forced": True,
+            "replaced": expected_sha}
+
+
+def push_head(workspace: Path, branch: str, sha: str, *, base_commit: str = "") -> dict:
     """push + 回读比对远端 SHA，失败只返回错误，不抛。"""
+    existing = read_remote_sha(workspace, branch)
+    if existing.get("ok") and existing.get("sha") == sha:
+        # 远端已经是这一版：上一次推送其实成功了，只是回读没读到，别再推一次
+        return {"ok": True, "remote_sha": sha, "already_delivered": True}
+
     dry = C.run_command(["git", "-C", str(workspace), "push", "--dry-run", "origin", f"HEAD:{branch}"],
                         timeout=180)
+    dry_text = (dry.stderr or dry.stdout).strip()
     if dry.returncode != 0:
-        return {"ok": False, "error": f"push 预检失败: {(dry.stderr or dry.stdout).strip()[:300]}"}
+        if "fetch first" in dry_text or "non-fast-forward" in dry_text or "stale info" in dry_text:
+            replaced = existing.get("sha", "") if existing.get("ok") else ""
+            return force_update_snapshot(workspace, branch, replaced, base_commit)
+        return {"ok": False, "error": f"push 预检失败: {dry_text[:300]}"}
 
     last_error = ""
     for delay in (3, 6, 12):
@@ -632,15 +763,20 @@ def push_head(workspace: Path, branch: str, sha: str) -> dict:
         last_error = (pushed.stderr or pushed.stdout).strip()[:300]
         time.sleep(delay)
     else:
+        if "fetch first" in last_error or "non-fast-forward" in last_error:
+            replaced = existing.get("sha", "") if existing.get("ok") else ""
+            return force_update_snapshot(workspace, branch, replaced, base_commit)
         return {"ok": False, "error": f"push 失败（重试 3 次）: {last_error}"}
 
-    remote = C.run_command(["git", "-C", str(workspace), "ls-remote", "origin", f"refs/heads/{branch}"],
-                           timeout=120)
-    remote_sha = remote.stdout.strip().split()[0] if remote.stdout.strip() else ""
-    if remote_sha != sha:
-        return {"ok": False,
-                "error": f"回读校验失败：远端 {remote_sha or '(空)'} 与本地 {sha} 不一致"}
-    return {"ok": True, "remote_sha": remote_sha}
+    # 推送已经发出去了：这里再读不到也不能当成"推送失败"，否则重推会撞 non-fast-forward
+    remote = read_remote_sha(workspace, branch)
+    if not remote.get("ok"):
+        return {"ok": False, "readback_failed": True,
+                "error": f"推送已发出但回读失败（先别重推，稍后复核即可）: {remote.get('error')}"}
+    if remote.get("sha") != sha:
+        return {"ok": False, "remote_sha": remote.get("sha", ""),
+                "error": f"回读校验失败：远端 {remote.get('sha') or '(空)'} 与本地 {sha} 不一致"}
+    return {"ok": True, "remote_sha": remote.get("sha", "")}
 
 
 def push_only(parent: Path, task: dict, side: str, *, execute: bool = True) -> dict:
@@ -659,7 +795,7 @@ def push_only(parent: Path, task: dict, side: str, *, execute: bool = True) -> d
     if not execute:
         out.update({"dry_run": True, "commit": head, "plan": "重推已有提交并回读校验"})
         return out
-    pushed = push_head(workspace, branch, head)
+    pushed = push_head(workspace, branch, head, base_commit=base_commit)
     if not pushed.get("ok"):
         out["error"] = pushed["error"]
         return out
@@ -718,6 +854,7 @@ def cmd_status(args) -> None:
         "docker_server": version,
         "image": args.image,
         "max_parallel": args.parallel,
+        "gateway_pressure": C.read_json(pressure_path(parent), {}) or {},
         "tasks": report,
         "skipped": [r["编号"] for r in report if r["跳过"]],
     })
@@ -756,9 +893,18 @@ def watch_status(parent: Path, args) -> None:
                        for item in (heartbeat.get("running") or [])}
             if sys.stdout.isatty():
                 print("\033[2J\033[H", end="")
+            pressure = (heartbeat.get("gateway") or C.read_json(pressure_path(parent), {}) or {})
+            pressure_text = ""
+            if pressure:
+                pressure_text = (f" 网关并发 {pressure.get('parallel', '?')}"
+                                 f"/{pressure.get('base_parallel', '?')}"
+                                 f"（限流 {pressure.get('throttle_hits', 0)} 次")
+                if pressure.get("limit"):
+                    pressure_text += f"，key 上限 {pressure['limit']}"
+                pressure_text += "）"
             print(f"== {C.now_iso()} 在跑 {len(running)} 侧 "
                   f"已用 {heartbeat.get('elapsed', 0)}s "
-                  f"deferred {len(heartbeat.get('deferred') or [])} ==", flush=True)
+                  f"deferred {len(heartbeat.get('deferred') or [])}{pressure_text} ==", flush=True)
             for task in tasks:
                 print(status_line(parent, task, running), flush=True)
             if heartbeat.get("deferred"):
@@ -903,10 +1049,11 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     if not record.get("ok"):
         # stream 在侧目录下，不在 task_paths 里；直接用 task_paths 取会 KeyError，
         # 把每一次失败都误判成 crashed|KeyError。
-        kind, fingerprint = classify_failure(
-            record, finished, stream_tail(side_paths(parent, folder, side)["stream"])
-        )
+        tail = stream_tail(side_paths(parent, folder, side)["stream"])
+        kind, fingerprint = classify_failure(record, finished, tail)
         record.update({"kind": kind, "fingerprint": fingerprint})
+        if kind == "throttle":
+            record["gateway_limit"] = C.rate_limit_from_text(tail)
     if board:
         board.drop(folder, side)
     return record
@@ -1029,6 +1176,66 @@ class DownstreamRunner:
             })
 
 
+def pressure_path(parent: Path) -> Path:
+    return Path(parent) / "runs" / "gateway-pressure.json"
+
+
+class GatewayPressure:
+    """网关并发档位：撞限流就降一档，安静够久再放回去。
+
+    档位落在 `runs/gateway-pressure.json`，跨进程共享：run / pipeline / resume
+    换了进程也不会把并发重新拉满。2026-09-19 实测同一把 key 的并发上限是 8，
+    但它是共享的，本项目按 skill 默认的 6 路跑就会撞 429；降档比整批暂停有效得多。
+    """
+
+    def __init__(self, parent: Path, parallel: int) -> None:
+        self.path = pressure_path(parent)
+        self.base = max(1, int(parallel))
+        stored = C.read_json(self.path, {}) or {}
+        self.level = int(stored.get("level") or 0)
+        self.level = max(0, min(self.level, len(PRESSURE_STEPS) - 1))
+        self.last_throttle = float(stored.get("last_throttle") or 0.0)
+        self.throttle_hits = int(stored.get("throttle_hits") or 0)
+        self.limit = stored.get("limit")
+
+    @property
+    def parallel(self) -> int:
+        return max(1, int(round(self.base * PRESSURE_STEPS[self.level])))
+
+    def snapshot(self) -> dict:
+        return {
+            "base_parallel": self.base, "level": self.level, "parallel": self.parallel,
+            "throttle_hits": self.throttle_hits,
+            "last_throttle": round(self.last_throttle, 1) if self.last_throttle else 0,
+            "limit": self.limit, "updated_at": C.now_iso(),
+        }
+
+    def save(self) -> None:
+        C.write_json(self.path, self.snapshot())
+
+    def throttle(self, *, limit: int | None = None) -> dict:
+        """撞限流：记一笔并把并发降一档。"""
+        self.throttle_hits += 1
+        self.last_throttle = time.time()
+        if limit:
+            self.limit = int(limit)
+        if self.level < len(PRESSURE_STEPS) - 1:
+            self.level += 1
+        self.save()
+        return self.snapshot()
+
+    def relax(self) -> bool:
+        """安静够久就把并发放回一档，返回档位有没有变。"""
+        if self.level <= 0:
+            return False
+        if time.time() - self.last_throttle < THROTTLE_COOLDOWN_SECONDS:
+            return False
+        self.level -= 1
+        self.last_throttle = time.time()   # 每放回一档再等一个冷却，别一步跳回满速
+        self.save()
+        return True
+
+
 def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
               downstream: bool = False) -> dict:
     """滚动调度：一轮一提交，失败侧排队尾，重推不重跑模型。"""
@@ -1045,12 +1252,21 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     infra_rounds: dict[str, int] = {}
     push_retries: dict[str, int] = {}
     pause_count = {"value": 0}
-    pause = {"active": False, "until": 0.0, "last_probe": 0.0}
-    queue: deque[tuple[dict, str, int, str]] = deque(
-        (task, side, 1, "run") for task, side in units)
+    pause = {"active": False, "until": 0.0, "last_probe": 0.0, "disabled": False}
+    pressure = GatewayPressure(parent, args.parallel)
+    # 队列项：(任务, 侧, 第几轮, 模式, 最早可起跑时间)；最后一项给退避重排用
+    queue: deque[tuple[dict, str, int, str, float]] = deque(
+        (task, side, 1, "run", 0.0) for task, side in units)
     running: dict = {}
     downstream_runner = (DownstreamRunner(parent, tasks_by_folder, args)
                          if downstream else None)
+
+    def requeue(task: dict, side: str, attempt: int, mode: str) -> None:
+        """重排到队尾，带一点抖动，避免整个批次同一秒再撞网关。"""
+        delay = float(uuid.uuid4().int % 1000) / 1000.0
+        delay = REQUEUE_JITTER_SECONDS[0] + delay * (REQUEUE_JITTER_SECONDS[1]
+                                                     - REQUEUE_JITTER_SECONDS[0])
+        queue.append((task, side, attempt, mode, time.time() + delay))
 
     def state_snapshot() -> dict:
         return {
@@ -1058,6 +1274,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             "queued": len(queue),
             "running_count": len(running),
             "paused": pause["active"],
+            "gateway": pressure.snapshot(),
             "done": sorted(results),
             "deferred": sorted(deferred),
             "batch_deadline": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(deadline)),
@@ -1087,24 +1304,45 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             pause["active"] = False
             print("[pause] 网关已恢复，继续排队", flush=True)
             return True
+        if probe.get("rate_limited"):
+            # 限流不是网关挂了：结束暂停、降并发继续跑，别整批冻着
+            pause["active"] = False
+            snapshot = pressure.throttle(limit=probe.get("limit"))
+            print(f"[pause] 网关限流（并发上限 {snapshot.get('limit')}），"
+                  f"暂停结束，并发降到 {snapshot['parallel']}", flush=True)
+            return True
         if now > pause["until"]:
-            while queue:
-                task, side, _attempt, _mode = queue.popleft()
-                defer(task, side, "等网关恢复超过 2 小时")
+            # 等够了就继续排队：不把没跑的侧一次性 deferred。
+            # 旧口径在这里 mass defer，实测把整批剩下的侧全推倒重来。
+            pause["active"] = False
+            print(f"[pause] 等网关恢复已超过 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟，"
+                  "暂停结束、未跑的侧照常排队（按侧重排，不再整批 deferred）", flush=True)
+            return True
         return False
 
     pool = ThreadPoolExecutor(max_workers=max(1, args.parallel))
     try:
         while queue or running:
-            while queue and len(running) < max(1, args.parallel):
+            pressure.relax()
+            while queue and len(running) < pressure.parallel:
                 if time.time() >= deadline:
                     while queue:
-                        task, side, _attempt, _mode = queue.popleft()
+                        task, side, _attempt, _mode, _ready = queue.popleft()
                         defer(task, side, "整批预算到点，未启动")
                     break
                 if pause["active"]:
                     break
-                task, side, attempt, mode = queue.popleft()
+                picked = None
+                for _ in range(len(queue)):
+                    head = queue[0]
+                    if head[4] <= time.time():
+                        picked = queue.popleft()
+                        break
+                    queue.rotate(-1)
+                if picked is None:
+                    # 队列里全是还在退避的侧：这一轮先不起跑，等一会再看
+                    break
+                task, side, attempt, mode, _ready_at = picked
                 key = unit_key(task, side)
                 used = side_seconds.get(key, 0.0)
                 if used >= max(0, args.side_budget_minutes) * 60:
@@ -1155,11 +1393,23 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
 
                 kind = record.get("kind", "model")
                 if kind == "push":
-                    push_retries[key] = push_retries.get(key, 0) + 1
+                    readback_only = bool((record.get("push") or {}).get("readback_failed"))
+                    if readback_only:
+                        # 推送其实发出去了，只是回读没读到：只复核，不算失败次数
+                        print(f"[{key}] 推送已发出但回读失败，稍后只复核一次，不计失败次数",
+                              flush=True)
+                    else:
+                        push_retries[key] = push_retries.get(key, 0) + 1
                     if push_retries[key] >= MAX_PUSH_RETRIES:
                         defer(task, side, f"推送连续失败 {push_retries[key]} 次")
                         continue
-                    queue.append((task, side, info["attempt"] + 1, "push"))
+                    requeue(task, side, info["attempt"] + 1, "push")
+                    continue
+                if kind == "throttle":
+                    snapshot = pressure.throttle(limit=record.get("gateway_limit"))
+                    print(f"[throttle] {key} 撞上网关限流，并发降到 {snapshot['parallel']}"
+                          f"（基准 {snapshot['base_parallel']}），退避后重排", flush=True)
+                    requeue(task, side, info["attempt"], "run")
                     continue
                 if kind == "infra":
                     infra_rounds[key] = infra_rounds.get(key, 0) + 1
@@ -1167,18 +1417,21 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                         defer(task, side,
                               f"连续 {infra_rounds[key]} 次撞上基础设施故障，先搁下等环境稳定")
                         continue
-                    pause.update({"active": True, "until": time.time() + INFRA_PAUSE_MAX_SECONDS,
-                                  "last_probe": time.time()})
-                    pause_count["value"] += 1
-                    if pause_count["value"] >= MAX_INFRA_PAUSES:
-                        print("[pause] 整批暂停次数达到上限，剩余侧转 deferred", flush=True)
-                        for queued_task, queued_side, _attempt, _mode in list(queue):
-                            defer(queued_task, queued_side, "整批暂停次数达到上限")
-                        queue.clear()
-                        defer(task, side, "整批暂停次数达到上限")
-                        continue
-                    print(f"[{key}] 判定为基础设施故障，暂停开新轮，等网关恢复", flush=True)
-                    queue.append((task, side, info["attempt"], "run"))
+                    if not pause["disabled"] and pause_count["value"] < MAX_INFRA_PAUSES:
+                        pause_count["value"] += 1
+                        pause.update({"active": True,
+                                      "until": time.time() + INFRA_PAUSE_MAX_SECONDS,
+                                      "last_probe": time.time()})
+                        print(f"[{key}] 判定为基础设施故障，暂停开新轮"
+                              f"（最长 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟），等网关恢复",
+                              flush=True)
+                    else:
+                        if not pause["disabled"]:
+                            pause["disabled"] = True
+                            print(f"[pause] 整批暂停次数到 {MAX_INFRA_PAUSES} 次上限，"
+                                  "之后只按侧退避重排，不再冻结整批", flush=True)
+                        print(f"[{key}] 基础设施故障，只把这一侧退避重排", flush=True)
+                    requeue(task, side, info["attempt"], "run")
                     continue
 
                 # 模型侧失败：同类连续多次就熔断，零改动另算
@@ -1195,7 +1448,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 if attempts_used.get(key, 0) >= C.MAX_ATTEMPTS_PER_SIDE:
                     defer(task, side, f"同一侧尝试次数达到上限 {C.MAX_ATTEMPTS_PER_SIDE}")
                     continue
-                queue.append((task, side, info["attempt"] + 1, "run"))
+                requeue(task, side, info["attempt"] + 1, "run")
     finally:
         pool.shutdown(wait=True)
         if downstream_runner:
@@ -1243,9 +1496,28 @@ def cmd_run(args) -> None:
         C.print_json({"parent": str(parent), "units": 0, "already_pushed": already,
                       "note": "范围内两侧都已经推送过了；要重跑加 --rerun"})
         return
+    budget_warnings = warn_budget_overrides(args)
     preflight = {"ok": True, "skipped": True} if args.skip_preflight else preflight_gateway(args)
+    if preflight.get("rate_limited"):
+        # 限流不是故障：等一小会儿再探两次，仍然限流就按降档并发起跑，别把批次停在原地
+        for attempt in (1, 2):
+            wait_seconds = 20 * attempt
+            print(f"[preflight] 网关在限流，{wait_seconds} 秒后再探一次"
+                  f"（第 {attempt}/2 次）", flush=True)
+            time.sleep(wait_seconds)
+            preflight = preflight_gateway(args)
+            if preflight.get("ok") or not preflight.get("rate_limited"):
+                break
+        if preflight.get("rate_limited"):
+            snapshot = GatewayPressure(parent, args.parallel).throttle(
+                limit=preflight.get("limit"))
+            print(f"[preflight] 网关仍在限流（并发上限 {snapshot.get('limit')}），"
+                  f"按降档并发 {snapshot['parallel']} 起跑", flush=True)
+            preflight = {**preflight, "ok": True, "proceed_limited": True,
+                         "parallel": snapshot["parallel"]}
     if not preflight.get("ok"):
-        C.print_json({"parent": str(parent), "units": len(units), "preflight": preflight})
+        C.print_json({"parent": str(parent), "units": len(units), "preflight": preflight,
+                      "budget_warnings": budget_warnings})
         C.die(f"开跑前探活没过：{preflight.get('reason')} {preflight.get('detail', '')}".strip())
     batch = run_batch(parent, units, args, post=args.post,
                       downstream=bool(getattr(args, "downstream", False)
@@ -1253,6 +1525,7 @@ def cmd_run(args) -> None:
     results = list(batch["results"].values())
     C.print_json({"parent": str(parent), "already_pushed": already,
                   "preflight": preflight,
+                  "budget_warnings": budget_warnings,
                   "elapsed_seconds": batch["seconds"],
                   "delivered": sorted(batch["results"]),
                   "deferred": batch["deferred"],
@@ -1294,10 +1567,31 @@ def preflight_gateway(args) -> dict:
         result = C.check_gateway(key_file, args.image, timeout=150)
         result["attempt"] = attempt
         print(f"[preflight] {result}", flush=True)
-        if result.get("ok") or result.get("status") in (401, 403):
+        if result.get("ok") or result.get("rate_limited") or result.get("status") in (401, 403):
             break
         time.sleep(5)
     return result
+
+
+def warn_budget_overrides(args) -> list[str]:
+    """把明显放大默认预算的调用显式警告一次，别让墙钟时间悄悄翻几倍。
+
+    2026-09-19 实测：项目里手写的 supervisor 用 `--timeout 7200 --stall-minutes 30
+    --batch-budget-minutes 1080` 跑了一整晚，一条卡住的侧能占住一个槽位两小时。
+    """
+    warnings: list[str] = []
+    pairs = (("timeout", DEFAULT_FIRST_TIMEOUT, "第 1 轮超时"),
+             ("retry_timeout", DEFAULT_RETRY_TIMEOUT, "重试轮超时"),
+             ("stall_minutes", DEFAULT_STALL_MINUTES, "卡住判定"),
+             ("side_budget_minutes", DEFAULT_SIDE_BUDGET_MINUTES, "单侧预算"),
+             ("batch_budget_minutes", DEFAULT_BATCH_BUDGET_MINUTES, "整批预算"))
+    for key, default, label in pairs:
+        value = getattr(args, key, None)
+        if value and default and value > default * 1.5:
+            warnings.append(f"{label} {value} 是默认 {default} 的 {value / default:.1f} 倍")
+    for line in warnings:
+        print(f"[budget] 警告：{line}，会显著拉长墙钟时间；确认是有意为之再继续", flush=True)
+    return warnings
 
 
 def _detach_self(args) -> None:

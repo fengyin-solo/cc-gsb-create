@@ -34,8 +34,49 @@ SIDE_PORT_BASE = {"A": 5100, "B": 5500}
 # 出题侧会生成、但本期不接受的任务类型
 SKIP_TASK_TYPES = {"代码理解"}
 
-# 提交时要排除的构建产物路径片段（.gitignore 之外的兜底）
-ARTIFACT_PATH_BLACKLIST = ("dist/", "build/", "out/", ".vite/", "coverage/", ".next/", "target/")
+# 提交时要排除的构建产物与依赖目录片段（.gitignore 之外的兜底）
+#
+# 2026-09-19 实测：模型把 1.9 GB 的 Maven 工具链装进 workspace 的 .tools/，
+# 提交后 .git 膨胀到 1.4 GB，push 变成 180 秒超时 + SSL 报错，一条数据卡死几小时。
+# 所以这里除了构建产物，还要挡住"下到工作区的依赖/工具/包管理器缓存"。
+ARTIFACT_PATH_BLACKLIST = (
+    "dist/", "build/", "out/", ".vite/", "coverage/", ".next/", "target/",
+    ".tools/", "node_modules/", ".m2/", ".gradle/", "vendor/", ".venv/",
+    "venv/", "__pycache__/", ".pnpm-store/", ".yarn/cache/", ".cargo/",
+    ".nuget/", ".stack-work/", "Pods/", ".terraform/",
+)
+
+# 按后缀挡：压缩包与二进制依赖同样不该进产物快照
+ARTIFACT_SUFFIX_BLACKLIST = (
+    ".jar", ".war", ".ear", ".zip", ".tar", ".tar.gz", ".tgz", ".gz",
+    ".iso", ".dmg", ".exe", ".dll", ".so", ".dylib", ".whl",
+)
+
+# 产物快照的体积闸门：超过就不推，报出来等人工/重跑，别拿几小时去撞 GitHub
+ARTIFACT_MAX_FILES = 200
+ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
+
+
+def artifact_limits() -> tuple[int, int]:
+    """体积闸门阈值；确有大改动要用显式环境变量放宽，不要偷偷改常量。"""
+    def _int(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, "") or 0)
+        except ValueError:
+            return default
+        return value if value > 0 else default
+
+    return _int("GSB_ARTIFACT_MAX_FILES", ARTIFACT_MAX_FILES), \
+        _int("GSB_ARTIFACT_MAX_BYTES", ARTIFACT_MAX_BYTES)
+
+
+def is_artifact_path(path: str) -> bool:
+    """这个路径算不算构建产物 / 依赖 / 工具目录（不该进产物快照）。"""
+    text = str(path or "").replace("\\", "/")
+    lowered = text.lower()
+    if any(token in lowered for token in ARTIFACT_PATH_BLACKLIST):
+        return True
+    return any(lowered.endswith(suffix) for suffix in ARTIFACT_SUFFIX_BLACKLIST)
 
 # 工作簿任务类型 → 结果表任务类型的映射，等平台枚举确定后只改这里
 TASK_TYPE_MAP = {
@@ -62,6 +103,20 @@ DEP_NET_ERROR_RE = re.compile(
 def looks_like_env_failure(text: str) -> bool:
     """一段报错是不是网络或依赖这类环境现场，不是模型改出来的问题。"""
     return bool(DEP_NET_ERROR_RE.search(str(text or "")))
+
+
+# 网关"限流"而不是"故障"的现场：这类要降并发 + 退避重排，不要判成整批暂停
+THROTTLE_MARKERS = (
+    "max_parallel_requests", "ratelimiterror", "rate limit exceeded",
+    "rate_limit_error", "too many requests", '"status":429', '"status": 429',
+    "error_status\":429", "429 too many requests",
+)
+
+
+def looks_like_throttle(text: str) -> bool:
+    """这段输出是不是网关按并发/速率限流（429），而不是网络断了。"""
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in THROTTLE_MARKERS)
 
 CLAUDE_FLAGS = [
     "--safe-mode",
@@ -473,6 +528,52 @@ def require_key_file(path_text: str | None) -> Path:
     return path
 
 
+# ---------------------------------------------------------------- 单实例锁
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # 进程在，只是没权限给它发信号（例如 pid 1 或别的用户的进程）
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def acquire_lock(path: Path, *, label: str = "") -> dict:
+    """单实例锁：同一台机器上同一件独占资源的活只能有一个进程在干。
+
+    2026-09-19 实测：两个 recorder 同时在跑，抢同一个屏幕和终端窗口，
+    两边都变慢、还可能把对方的窗口录进画面。录屏与批量守护这类独占资源要上锁。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = read_json(path, {}) or {}
+    pid = int(existing.get("pid") or 0)
+    if pid and pid != os.getpid() and _pid_alive(pid):
+        return {"ok": False, "pid": pid, "label": existing.get("label", ""),
+                "started_at": existing.get("started_at", ""), "path": str(path)}
+    write_json(path, {"pid": os.getpid(), "label": label, "started_at": now_iso()})
+    return {"ok": True, "pid": os.getpid(), "path": str(path), "took_over": bool(pid)}
+
+
+def release_lock(path: Path) -> None:
+    """释放自己拿的锁；不是自己拿的不动，免得把别人的锁删了。"""
+    path = Path(path)
+    data = read_json(path, {}) or {}
+    if int(data.get("pid") or 0) not in (0, os.getpid()):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 DEFAULT_GATEWAY_URL = "https://llm.jzxhnh.com"
 
 
@@ -523,11 +624,25 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
             return {"ok": True, "status": response.status, "url": url}
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:300]
+        if exc.code == 429 or looks_like_throttle(body):
+            # 限流不是故障：调用方要降并发 + 退避，别判成"网关挂了"整批暂停
+            return {"ok": False, "status": exc.code, "rate_limited": True,
+                    "reason": "网关限流", "detail": body, "url": url,
+                    "limit": _rate_limit_from_body(body)}
         reason = "key 失效" if exc.code in (401, 403) else "网关返回错误"
         return {"ok": False, "status": exc.code, "reason": reason, "detail": body, "url": url}
     except Exception as exc:  # noqa: BLE001 - 网络层什么都可能抛
         return {"ok": False, "reason": "网关不可达", "detail": f"{type(exc).__name__}: {exc}"[:200],
                 "url": url}
+
+
+def rate_limit_from_text(text: str) -> int | None:
+    """从限流报文里抠出并发上限（litellm 写的是 Current limit: 8）。"""
+    match = re.search(r"current limit:\s*(\d+)", str(text or ""), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+_rate_limit_from_body = rate_limit_from_text
 
 
 def call_model(prompt: str, *, key_file: Path | str | None = None, model: str = "auto_model/urm",
