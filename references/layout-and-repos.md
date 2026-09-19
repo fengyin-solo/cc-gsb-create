@@ -27,6 +27,26 @@ solo-gsb-result.xlsx        结果表（第一次 append 时按字段契约自�
 父目录的 `runs/` 下另有三个全局文件：`heartbeat.json`（每 30 秒刷新在跑进度）、
 `reason-todo.json`（事实卡已就绪、还缺理由的题）、`gsb-runner.log`（detach 出来的日志）。
 
+## 再上一层：项目父级目录
+
+一个「项目」就是上面那层父目录（`solo-create-prompts.xlsx` 所在的地方）。多个项目
+（例如 `ccGsb/cc-01642/`、`ccGsb/cc-02051/`）放在同一个目录下时，用
+`gsb_batch.py --root <项目父级目录>` 排队跑，脚本里叫 `--root` 的就是这一层。
+
+```text
+<项目父级目录>/                 == gsb_batch.py 的 --root
+    runs/gsb-batch.lock         全局单实例锁：同一把网关 key 只允许一个批次
+    runs/gsb-batch.log          批次日志（--detach 时子进程 stdout 就指这里）
+    runs/gsb-batch-summary.json 每个项目的退出码、耗时、剩余待交付与理由待办
+    <项目>/                      == 原来的 --parent
+        solo-create-prompts.xlsx / gsb-task-repos.json / solo-gsb-result.xlsx
+```
+
+项目之间的东西一律不共享：工作簿、仓库清单、结果表、`.gsb-runtime/`、录屏方案、
+容器（名字是 `<任务目录名>-A/B`，所以跨项目任务目录**不能重名**）都各归各的。
+项目级锁（`runs/supervise.lock`、`runs/recorder.lock`）只看自己那一层，
+批次脚本额外在外面看一圈：某个项目上已有活着的守护或录屏，就等它跑完再排。
+
 ## 提示词工作簿
 
 固定 8 列，别改列名：`子文件夹名称` `任务类型` `编号` `提示词` `提示词类型` `状态` `备注` `更新时间`。

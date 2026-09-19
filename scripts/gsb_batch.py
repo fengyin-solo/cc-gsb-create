@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""多项目批量：在项目父级目录（例如 ccGsb/）把多个子项目挨着跑完。
+
+一层叫法先对齐：脚本里的 `--parent` 指的是**一个项目**（里面有
+`solo-create-prompts.xlsx`、`gsb-task-repos.json` 和一堆任务目录），
+这个入口里的 `--root` 指的是**项目的父级目录**（例如 `/…/ccGsb`，里面是
+`cc-01642/`、`cc-02051/` 这些项目目录）。
+
+单项目继续用 `gsb_supervise.py`；一次排队跑好几个项目用这个入口，
+它自己不改任何跑题逻辑，只是把每个项目的守护脚本按顺序串起来、管住全局单实例。
+
+为什么只能串行、不能并行：
+
+1. 网关 key 是同一把，provider 那边的并发上限是整台机器共享的，两个项目一起开
+   只会互相把对方挤成 429；
+2. 录屏要独占屏幕与终端窗口，而 `gsb_recorder.py` 的锁是项目级的，项目之间并行
+   录会抢屏；
+3. 事实卡、push、预览都是本地 CPU/IO，排队比抢资源稳。
+
+所以一个项目跑完（跑题→推送→补录屏→事实卡）再起下一个；项目内部仍然是
+`gsb_supervise.py` 的多轮滚动调度。
+
+用法：
+
+  python3 scripts/gsb_batch.py status --root <父级目录>
+  python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
+  python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
+      --parallel 6 --execute --confirm BATCH          # 加 --detach 后台跑
+
+每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
+
+  --range-map "cc-01642=1-10;cc-02051=1,3-5"
+
+不写 `--range-map`（也不写全局 `--range`）就是每个项目按自己工作簿里的
+全部主提示词跑；全局 `--range` 会套到所有项目上，编号对不上就直接报错。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gsb_common as C  # noqa: E402
+import gsb_supervise as SUP  # noqa: E402
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+SUPERVISE = SKILL_DIR / "scripts" / "gsb_supervise.py"
+
+PROJECT_LOCKS = ("supervise.lock", "recorder.lock")
+
+
+# ---------------------------------------------------------------- 项目发现
+
+def is_project(path: Path) -> bool:
+    """一个目录算不算项目：有提示词工作簿 + 任务仓库清单。"""
+    return (path / C.WORKBOOK_NAME).exists() and (path / C.REPO_MANIFEST).exists()
+
+
+def discover_projects(root: Path) -> list[Path]:
+    if not root.exists():
+        C.die(f"父级目录不存在: {root}")
+    return sorted((p for p in root.iterdir() if p.is_dir() and is_project(p)),
+                  key=lambda p: p.name)
+
+
+def select_projects(root: Path, spec: str) -> list[Path]:
+    """`all` 或逗号分隔的项目目录名；顺序按用户给的顺序来。"""
+    wanted = str(spec or "all").strip()
+    if wanted in ("", "all", "*"):
+        projects = discover_projects(root)
+        if not projects:
+            C.die(f"{root} 下面没找到项目目录（要有 {C.WORKBOOK_NAME} 与 {C.REPO_MANIFEST}）")
+        return projects
+    projects, missing = [], []
+    for name in [x.strip() for x in wanted.split(",") if x.strip()]:
+        path = root / name
+        if not is_project(path):
+            missing.append(name)
+            continue
+        projects.append(path)
+    if missing:
+        C.die(f"这些目录不是项目（缺 {C.WORKBOOK_NAME} 或 {C.REPO_MANIFEST}）: {missing}")
+    return projects
+
+
+def parse_range_map(text: str) -> dict[str, str]:
+    """`项目=范围;项目=范围`：分号分隔条目，范围内部照旧可以用逗号。"""
+    out: dict[str, str] = {}
+    for chunk in str(text or "").split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            C.die(f"--range-map 的条目要写成 项目=范围，收到 {chunk!r}")
+        name, value = chunk.split("=", 1)
+        out[name.strip()] = value.strip()
+    return out
+
+
+def numbers_for(project: Path, args, range_map: dict[str, str]) -> list[int] | None:
+    text = range_map.get(project.name) or args.range or ""
+    return C.parse_range(text) if text.strip() else None
+
+
+# ---------------------------------------------------------------- 现状
+
+def live_lock(project: Path) -> dict | None:
+    """这个项目上有没有活着的守护/录屏进程（按项目级锁文件判定）。"""
+    for name in PROJECT_LOCKS:
+        path = project / "runs" / name
+        data = C.read_json(path, {}) or {}
+        pid = int(data.get("pid") or 0)
+        if pid and C._pid_alive(pid):
+            return {"project": project.name, "lock": name, "pid": pid,
+                    "label": data.get("label", ""), "started_at": data.get("started_at", "")}
+    return None
+
+
+def project_state(project: Path, numbers: list[int] | None) -> dict:
+    """一个项目的机器侧进度：待交付的侧、缺的录屏、缺的录屏方案、理由待办、结果表行数。"""
+    tasks = SUP.selected_tasks(project, numbers)
+    pending = SUP.pending_sides(project, tasks)
+    missing_recordings = SUP.missing_recordings(project, tasks)
+    plans_missing = [t["子文件夹名称"] for t in tasks
+                     if not (project / t["子文件夹名称"] / "verify"
+                             / "recording-plan.json").exists()]
+    state = {
+        "project": project.name,
+        "path": str(project),
+        "tasks": len(tasks),
+        "pushed_sides": len(tasks) * 2 - len(pending),
+        "pending_sides": pending,
+        "missing_recordings": missing_recordings,
+        "plans_missing": plans_missing,
+        "live_lock": live_lock(project),
+        "done": not pending and not missing_recordings,
+    }
+    state.update(reason_state(project, tasks))
+    state["result_rows"] = result_rows(project)
+    return state
+
+
+def reason_state(project: Path, tasks: list[dict]) -> dict:
+    """理由待办：缺 / 事实卡过期 / 被闸门拦下。写不出原因时只报错不炸批次。"""
+    try:
+        import gsb_reason as R
+
+        payload = R.scan_reason_status(project, tasks)
+        return {"reason_todo": {key: [item["folder"] for item in payload.get(key) or []]
+                                for key in ("missing", "stale", "blocked")}}
+    except Exception as exc:  # noqa: BLE001 - 理由扫描失败不能拖垮批量
+        return {"reason_todo": {}, "reason_error": str(exc)[:200]}
+
+
+def result_rows(project: Path) -> int:
+    try:
+        import gsb_result as RES
+
+        return len(RES.load_rows(project))
+    except Exception:  # noqa: BLE001 - 结果表读不了按 0 行算
+        return 0
+
+
+def collision_check(projects: list[Path]) -> None:
+    """跨项目的任务目录名不能撞：容器名就是 `<任务目录名>-A/B`。"""
+    seen: dict[str, str] = {}
+    clashes: list[str] = []
+    for project in projects:
+        for task in SUP.selected_tasks(project, None):
+            folder = task["子文件夹名称"]
+            if folder in seen and seen[folder] != project.name:
+                clashes.append(f"{folder} 同时出现在 {seen[folder]} 与 {project.name}")
+            seen.setdefault(folder, project.name)
+    if clashes:
+        C.die("任务目录重名会让容器名互撞，先改名再跑：\n  - " + "\n  - ".join(clashes))
+
+
+# ---------------------------------------------------------------- 跑
+
+def run_project(project: Path, args, numbers: list[int] | None,
+                log_path: Path | None) -> int:
+    """前台跑一个项目的守护脚本，输出同时进终端与 <root>/runs/gsb-batch.log。
+
+    `--detach` 起来的那个进程，stdout 本身就是 gsb-batch.log，所以传 None 让它
+    只 echo，不然同一行会被写两遍。
+    """
+    cmd = [sys.executable, str(SUPERVISE), "--parent", str(project)]
+    if numbers:
+        cmd += ["--range", ",".join(str(n) for n in numbers)]
+    cmd += ["--parallel", str(args.parallel),
+            "--max-rounds", str(args.max_rounds),
+            "--max-stall-rounds", str(args.max_stall_rounds)]
+    for key in SUP.BUDGET_DEFAULTS:
+        value = getattr(args, key, None)
+        if value:
+            cmd += [f"--{key.replace('_', '-')}", str(value)]
+    if args.allow_project_concurrent:
+        cmd.append("--allow-concurrent")
+    cmd += ["--execute", "--confirm", "SUPERVISE"]
+    return tee(cmd, cwd=project, log_path=log_path)
+
+
+def tee(cmd: list[str], *, cwd: Path, log_path: Path | None) -> int:
+    if log_path is None:
+        return int(subprocess.call(cmd, cwd=str(cwd)))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n===== {' '.join(cmd)} @ {C.now_iso()} =====\n")
+        handle.flush()
+        proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            handle.write(line)
+            handle.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        return int(proc.wait())
+
+
+def wait_for_live_locks(projects: list[Path], root: Path, *, wait_minutes: int,
+                        log_path: Path) -> None:
+    """跑之前先确认这些项目上没有别的批次在跑：同一把 key 同时只能有一个批次。"""
+    deadline = time.time() + max(0, wait_minutes) * 60
+    while True:
+        busy = [lock for lock in (live_lock(p) for p in projects) if lock]
+        if not busy:
+            return
+        detail = "；".join(f"{b['project']} 的 {b['lock']}（pid {b['pid']}）" for b in busy)
+        if time.time() >= deadline:
+            C.die(f"这些项目上已经有批次在跑：{detail}。等它跑完再来，"
+                  "或者加 --wait-live-minutes 让它排队等（别加 --allow-concurrent 硬上）。")
+        message = f"[batch] 等待在跑的批次结束：{detail}"
+        print(message, flush=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{C.now_iso()} {message}\n")
+        time.sleep(60)
+
+
+def dry_run_plan(root: Path, projects: list[Path], range_map: dict[str, str], args) -> dict:
+    planned = []
+    for project in projects:
+        numbers = numbers_for(project, args, range_map)
+        state = project_state(project, numbers)
+        planned.append({
+            "project": project.name,
+            "range": ",".join(str(n) for n in numbers) if numbers else "全部",
+            "tasks": state["tasks"],
+            "pending_sides": len(state["pending_sides"]),
+            "missing_recordings": len(state["missing_recordings"]),
+            "plans_missing": state["plans_missing"],
+            "live_lock": state["live_lock"],
+            "done": state["done"],
+        })
+    return {"root": str(root), "dry_run": True, "projects": planned,
+            "skipped_done": [p["project"] for p in planned if p["done"]],
+            "order": [p["project"] for p in planned]}
+
+
+def batch(args) -> dict:
+    root = Path(args.root).expanduser().resolve()
+    projects = select_projects(root, args.projects)
+    range_map = parse_range_map(args.range_map)
+    unknown = sorted(set(range_map) - {p.name for p in projects})
+    if unknown:
+        C.die(f"--range-map 里的项目不在这次选择里: {unknown}")
+    collision_check(projects)
+
+    log_path: Path | None = None if args.already_logged else root / "runs" / "gsb-batch.log"
+    summary_path = root / "runs" / "gsb-batch-summary.json"
+    summary: dict = {"root": str(root), "started_at": C.now_iso(),
+                     "parallel": args.parallel, "projects": [], "skipped": []}
+
+    lock_path = root / "runs" / "gsb-batch.lock"
+    lock_held = False
+    if not args.allow_concurrent:
+        lock = C.acquire_lock(lock_path, label=f"gsb_batch --projects {args.projects}")
+        if not lock["ok"]:
+            C.die(f"已经有一个多项目批次在跑（pid {lock['pid']}，"
+                  f"起于 {lock.get('started_at', '?')}）；同一把 key 同时只能跑一个批次。")
+        lock_held = True
+    try:
+        wait_for_live_locks(projects, root, wait_minutes=args.wait_live_minutes,
+                            log_path=root / "runs" / "gsb-batch.log")
+        for project in projects:
+            numbers = numbers_for(project, args, range_map)
+            state = project_state(project, numbers)
+            if args.skip_done and state["done"]:
+                message = (f"[batch] {project.name} 两侧都已交付，跳过"
+                           f"（理由待办 {len(state['reason_todo'].get('missing') or [])} 条）")
+                print(message, flush=True)
+                summary["skipped"].append({"project": project.name, "reason": "已交付"})
+                continue
+            if state["plans_missing"]:
+                print(f"[batch] 注意：{project.name} 有 {len(state['plans_missing'])} 条缺 "
+                      "verify/recording-plan.json，录屏会录不成，先补方案再排录屏",
+                      flush=True)
+            print(f"[batch] 开始 {project.name}：待交付 {len(state['pending_sides'])} 侧、"
+                  f"缺录屏 {len(state['missing_recordings'])} 条", flush=True)
+            started = time.time()
+            code = run_project(project, args, numbers, log_path)
+            final = project_state(project, numbers)
+            entry = {
+                "project": project.name,
+                "exit_code": code,
+                "minutes": round((time.time() - started) / 60, 1),
+                "pending_sides": len(final["pending_sides"]),
+                "missing_recordings": len(final["missing_recordings"]),
+                "reason_todo": final.get("reason_todo", {}),
+                "result_rows": final["result_rows"],
+            }
+            summary["projects"].append(entry)
+            print(f"[batch] {project.name} 这一轮结束：exit={code}，"
+                  f"剩 {entry['pending_sides']} 侧未交付、缺录屏 {entry['missing_recordings']} 条",
+                  flush=True)
+            C.write_json(summary_path, summary)
+            if code != 0 and args.stop_on_error:
+                C.die(f"{project.name} 退出码 {code}，--stop-on-error 要求就此停下")
+            if project != projects[-1]:
+                time.sleep(args.gap_seconds)
+    finally:
+        if lock_held:
+            C.release_lock(lock_path)
+
+    summary["finished_at"] = C.now_iso()
+    summary["remaining"] = {p.name: len(project_state(p, numbers_for(p, args, range_map))["pending_sides"])
+                            for p in projects}
+    C.write_json(summary_path, summary)
+    return summary
+
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_status(args) -> None:
+    root = Path(args.root).expanduser().resolve()
+    projects = select_projects(root, args.projects)
+    range_map = parse_range_map(args.range_map)
+    payload = {"root": str(root), "batch_live": None, "projects": []}
+    lock = C.read_json(root / "runs" / "gsb-batch.lock", {}) or {}
+    if int(lock.get("pid") or 0) and C._pid_alive(int(lock["pid"])):
+        payload["batch_live"] = {"pid": int(lock["pid"]), "started_at": lock.get("started_at", "")}
+    for project in projects:
+        state = project_state(project, numbers_for(project, args, range_map))
+        payload["projects"].append(state)
+    C.print_json(payload)
+
+
+def cmd_plan(args) -> None:
+    root = Path(args.root).expanduser().resolve()
+    projects = select_projects(root, args.projects)
+    collision_check(projects)
+    C.print_json(dry_run_plan(root, projects, parse_range_map(args.range_map), args))
+
+
+def cmd_run(args) -> None:
+    root = Path(args.root).expanduser().resolve()
+    projects = select_projects(root, args.projects)
+    if not args.execute:
+        C.print_json(dry_run_plan(root, projects, parse_range_map(args.range_map), args))
+        return
+    if args.confirm != "BATCH":
+        C.die("确认口令不对：--execute 要配 --confirm BATCH")
+    if args.detach:
+        log_path = root / "runs" / "gsb-batch.log"
+        argv = [sys.executable, os.path.abspath(__file__), "run",
+                "--root", str(root), "--projects", args.projects,
+                "--parallel", str(args.parallel),
+                "--max-rounds", str(args.max_rounds),
+                "--max-stall-rounds", str(args.max_stall_rounds),
+                "--wait-live-minutes", str(args.wait_live_minutes),
+                "--gap-seconds", str(args.gap_seconds)]
+        if args.range:
+            argv += ["--range", args.range]
+        if args.range_map:
+            argv += ["--range-map", args.range_map]
+        if args.skip_done:
+            argv.append("--skip-done")
+        if args.stop_on_error:
+            argv.append("--stop-on-error")
+        if args.allow_concurrent:
+            argv.append("--allow-concurrent")
+        if args.allow_project_concurrent:
+            argv.append("--allow-project-concurrent")
+        argv.append("--already-logged")
+        for key in SUP.BUDGET_DEFAULTS:
+            value = getattr(args, key, None)
+            if value:
+                argv += [f"--{key.replace('_', '-')}", str(value)]
+        # 子进程必须带上 --execute --confirm，否则会退回 dry-run 立刻退出
+        argv += ["--execute", "--confirm", "BATCH"]
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+        C.print_json({"detached": True, "pid": proc.pid, "log": str(log_path),
+                      "summary": str(root / "runs" / "gsb-batch-summary.json"),
+                      "argv": argv})
+        return
+    C.print_json(batch(args))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="CC GSB 多项目批量：把父级目录下的多个项目挨着跑完")
+    subs = parser.add_subparsers(dest="command", required=True)
+
+    for name, help_text in (("status", "只读看每个项目的进度"),
+                            ("plan", "dry-run：看清这次会跑哪些项目、各跑多少条"),
+                            ("run", "按顺序把项目挨着跑完")):
+        p = subs.add_parser(name, help=help_text)
+        p.add_argument("--root", required=True, help="项目父级目录，例如 /…/ccGsb")
+        p.add_argument("--projects", default="all",
+                       help="逗号分隔的项目目录名，或 all（默认）")
+        p.add_argument("--range", default="", help="套到所有项目上的编号范围")
+        p.add_argument("--range-map", default="",
+                       help='每个项目自己的范围，如 "cc-01642=1-10;cc-02051=1,3-5"')
+        if name == "status":
+            continue
+        p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--max-rounds", type=int, default=12)
+        p.add_argument("--max-stall-rounds", type=int, default=2)
+        p.add_argument("--wait-live-minutes", type=int, default=10,
+                       help="发现已有批次在跑时最多等这么久（0 = 不等，直接报错）")
+        p.add_argument("--gap-seconds", type=int, default=30,
+                       help="两个项目之间歇多久，让容器与网关喘口气")
+        p.add_argument("--skip-done", action="store_true", default=True,
+                       help="已经全部交付的项目直接跳过（默认开）")
+        p.add_argument("--no-skip-done", dest="skip_done", action="store_false")
+        p.add_argument("--stop-on-error", action="store_true",
+                       help="某个项目退出码非 0 就停下，不再跑后面的项目")
+        p.add_argument("--allow-concurrent", action="store_true",
+                       help="允许多项目批次并存（默认拒绝，别在共享 key 上这么干）")
+        p.add_argument("--allow-project-concurrent", action="store_true",
+                       help="透传给 gsb_supervise.py 的 --allow-concurrent")
+        p.add_argument("--already-logged", action="store_true",
+                       help="内部用：--detach 子进程的 stdout 已经指向 gsb-batch.log，"
+                            "不要再写一遍")
+        for key, default in SUP.BUDGET_DEFAULTS.items():
+            p.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
+                           help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
+        if name == "run":
+            p.add_argument("--execute", action="store_true")
+            p.add_argument("--confirm", default="")
+            p.add_argument("--detach", action="store_true")
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    try:
+        if args.command == "status":
+            cmd_status(args)
+        elif args.command == "plan":
+            cmd_plan(args)
+        else:
+            cmd_run(args)
+    except C.GsbError as exc:
+        C.die(str(exc))
+
+
+if __name__ == "__main__":
+    main()

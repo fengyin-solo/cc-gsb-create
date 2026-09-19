@@ -1,6 +1,6 @@
 ---
 name: cc-gsb-create
-description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，跑完把 A/B 产物分别提交推送到固定分支、校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
+description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，跑完把 A/B 产物分别提交推送到固定分支、校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
 ---
 
 # CC GSB Pair-wise 数据生产
@@ -121,6 +121,39 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
 ```
+
+## 多项目批量（在项目父级目录下挨着跑）
+
+两个层次的名字先分清：`--parent` 是**一个项目**（`solo-create-prompts.xlsx` 所在的那层），
+`--root` 是**项目的父级目录**（例如 `ccGsb/`，里面是 `cc-01642/`、`cc-02051/`）。
+单项目还是用 `gsb_supervise.py`；一次把好几个项目排队跑完用 `gsb_batch.py`：
+
+```bash
+ROOT="/path/to/ccGsb"
+python3 scripts/gsb_batch.py status --root "$ROOT"                    # 只读看每个项目跑到哪了
+python3 scripts/gsb_batch.py plan   --root "$ROOT" --projects cc-01642,cc-02051
+python3 scripts/gsb_batch.py run    --root "$ROOT" --projects cc-01642,cc-02051 \
+  --parallel 6 --detach --execute --confirm BATCH
+python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
+  --parallel 6 --detach --execute --confirm BATCH      # 父级目录下全部项目
+```
+
+- 顺序就是 `--projects` 给的顺序（不写 = 父级目录下全部项目，按目录名排序）；
+  一个项目整条走完（跑题 → 推送 → 补录屏 → 事实卡）再起下一个。
+- 每个项目的编号范围用 `--range-map` 分开写，条目用分号隔断、范围内部照旧用逗号：
+  `--range-map "cc-01642=1-10;cc-02051=1,3-5"`；不写就各自按工作簿里的全部主提示词跑。
+- **只串行，不并行**：同一把网关 key 的并发是整台机器共享的，两个批次一起开只会互相挤成
+  429；录屏还要独占屏幕与终端窗口。所以批次在 `<root>/runs/gsb-batch.lock` 上有全局锁，
+  第二个批次直接退出；某个项目上已经有守护或录屏在跑时，默认最多等 10 分钟
+  （`--wait-live-minutes`），不会并行硬上。
+- 已经全部交付的项目默认跳过，`--no-skip-done` 才重排；`--stop-on-error` 让某个项目失败后
+  不再跑后面的项目（默认是记下退出码继续排下一个）。
+- 每个项目的 `solo-create-prompts.xlsx`、`gsb-task-repos.json`、`solo-gsb-result.xlsx`、
+  `.gsb-runtime/`、录屏方案都各归各的；父级目录只多三样：
+  `runs/gsb-batch.lock`、`runs/gsb-batch.log`、`runs/gsb-batch-summary.json`。
+- 跨项目的任务目录同名会让容器名互撞，`plan` / `run` 先拦一遍，命中就报出来改名。
+- 项目还没准备好 `.gsb-runtime`（`verify/recording-plan.json` 没生成）时，跑题照样能跑、
+  产物照样能推，但录屏会录不成；`status` / `plan` 会把缺方案的编号直接列出来，先补齐再排录屏。
 
 ## 预览验收数据（本地页面）
 
