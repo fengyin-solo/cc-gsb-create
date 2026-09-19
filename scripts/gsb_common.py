@@ -25,7 +25,13 @@ REPO_MANIFEST = "gsb-task-repos.json"
 RESULT_NAME = "solo-gsb-result.xlsx"
 RESULT_SHEET = "gsb"
 
-DEFAULT_IMAGE = "adminfather/benzhi-claude-code:20260909-isolated-git"
+# 2026-09-19 换用官方最新镜像：多架构（linux/amd64 + linux/arm64 同一个 tag），
+# 网关、模型与 Git 都在镜像里，宿主机不需要装 Claude Code / Git，也没有启动脚本要下。
+#
+# 本机实测（arm64，Apple 芯片）：`docker pull` 单架构层直接命中 arm64；
+# 容器里 claude 2.1.197 / git 2.39.5 都在，ANTHROPIC_BASE_URL=https://llm2.jzxhnh.com、
+# ANTHROPIC_MODEL=auto_model/urm 由镜像自带，key 仍然走 --env-file。
+DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
 SIDES = ("A", "B")
@@ -456,13 +462,22 @@ def container_running(name: str) -> bool:
 
 
 def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> dict:
-    if container_running(name):
-        return {"action": "already_running"}
     if container_exists(name):
-        started = run_command([docker_binary(), "start", name], timeout=120)
-        if started.returncode != 0:
-            raise GsbError(f"启动已有容器 {name} 失败: {(started.stderr or started.stdout).strip()[:200]}")
-        return {"action": "started"}
+        if stale_container_image(name, image):
+            # 同名容器是从别的镜像起的（换镜像、机器上留着上一批的容器）：直接换掉。
+            # 复用的话会拿旧 harness 跑新轮，指纹却记着新 tag——那是最坏的一种"看起来对"。
+            remove_container(name)
+            reused = "recreated"
+        elif container_running(name):
+            return {"action": "already_running"}
+        else:
+            started = run_command([docker_binary(), "start", name], timeout=120)
+            if started.returncode != 0:
+                raise GsbError(
+                    f"启动已有容器 {name} 失败: {(started.stderr or started.stdout).strip()[:200]}")
+            return {"action": "started"}
+    else:
+        reused = ""
     command = [
         docker_binary(), "run", "-d",
         "--name", name,
@@ -480,12 +495,77 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
     result = run_command(command, timeout=900)
     if result.returncode != 0:
         raise GsbError(f"容器 {name} 启动失败: {(result.stderr or result.stdout).strip()[:300]}")
-    return {"action": "created"}
+    return {"action": reused or "created", "image": image}
+
+
+def container_image_id(container: str) -> str:
+    """容器实际是用哪个镜像 ID 起的（不是 tag）。"""
+    result = run_command([docker_binary(), "inspect", container, "--format", "{{.Image}}"], timeout=60)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def stale_container_image(name: str, image: str) -> bool:
+    """同名容器跑的是不是另一个镜像。读不到任何一边的 ID 时不拦（照常复用）。"""
+    current = container_image_id(name)
+    wanted = image_fingerprint(image).get("id", "")
+    return bool(current and wanted and current != wanted)
 
 
 def remove_container(name: str) -> None:
     if container_exists(name):
         run_command([docker_binary(), "rm", "-f", name], timeout=120)
+
+
+def image_fingerprint(image: str) -> dict:
+    """这一版跑题镜像的身份：tag、本地镜像 ID、仓库摘要。
+
+    2026-09-19 换镜像时确认 `adminfather/benzhi-claude-code2:20260919` 是多架构镜像
+    （linux/amd64 与 linux/arm64 共用同一个 tag），所以光比 tag 不够：同一 tag 在不同
+    机器上解析出来的层摘要可能不同，把 ID 与摘要一起记下来才能在换机器、换标签、
+    批中改镜像时看出 A / B 用的还是不是同一版 harness。
+    """
+    result = run_command([docker_binary(), "image", "inspect", image], timeout=60)
+    if result.returncode != 0 or not result.stdout.strip():
+        return {"image": image, "id": "", "digest": ""}
+    try:
+        items = json.loads(result.stdout)
+        item = items[0] if isinstance(items, list) and items else {}
+    except Exception:  # noqa: BLE001 - inspect 输出读不了就当没指纹，不拦流程
+        return {"image": image, "id": "", "digest": ""}
+    digests = item.get("RepoDigests") or []
+    return {"image": image, "id": str(item.get("Id") or ""),
+            "digest": str(digests[0]) if digests else ""}
+
+
+def container_claude_version(container: str) -> str:
+    """容器里这一版 claude 的版本号，用来核对两侧同 Harness。"""
+    result = run_command([docker_binary(), "exec", container, "claude", "--version"], timeout=60)
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip().splitlines()[0] if result.stdout else ""
+
+
+def harness_fingerprint(container: str, image: str) -> dict:
+    """一次跑题用的 harness 指纹：镜像 tag + 镜像 ID + 仓库摘要 + 容器里的 claude 版本。
+
+    镜像 ID 取**容器实际用的那一个**，不是 tag 解析出来的那一个：同名容器被复用、
+    或者 tag 被重新推送过时，两者会不一样，这时记下来的必须是真在跑的那版。
+    """
+    fingerprint = image_fingerprint(image)
+    return {"image": image, "image_id": container_image_id(container) or fingerprint.get("id", ""),
+            "image_digest": fingerprint.get("digest", ""),
+            "claude_version": container_claude_version(container)}
+
+
+def harness_mismatch(left: dict, right: dict) -> str:
+    """两份 harness 指纹是不是同一版。只比有值的字段，老记录缺字段不拦。"""
+    for key, label in (("image", "镜像"), ("image_digest", "镜像摘要"),
+                       ("image_id", "镜像 ID"), ("claude_version", "claude 版本")):
+        left_value = str((left or {}).get(key) or "").strip()
+        right_value = str((right or {}).get(key) or "").strip()
+        if left_value and right_value and left_value != right_value:
+            return f"{label}不一致：{left_value} vs {right_value}"
+    return ""
 
 
 def side_claude_pids(container: str) -> list[int]:
@@ -574,7 +654,9 @@ def release_lock(path: Path) -> None:
         pass
 
 
-DEFAULT_GATEWAY_URL = "https://llm.jzxhnh.com"
+# 2026-09-19 起网关换到 llm2。镜像里写的是同一套环境变量，`gateway_base_url()` 优先读镜像；
+# 这个默认值只在镜像还没拉下来、inspect 不到 env 时兜底。
+DEFAULT_GATEWAY_URL = "https://llm2.jzxhnh.com"
 
 
 def read_key_file(path: Path) -> str:

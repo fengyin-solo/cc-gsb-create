@@ -1,5 +1,42 @@
 # 变更记录
 
+## 2026-09-19 换最新跑题镜像（claude-code2:20260919）与 llm2 网关
+
+**背景**：官方发了新的跑题镜像 `adminfather/benzhi-claude-code2:20260919`，网关换到
+`https://llm2.jzxhnh.com`，模型仍是 `auto_model/urm`；镜像与网关都装在镜像里，
+宿主机不装 Claude Code / Git，也没有启动脚本要下。
+
+**先实测，再改默认值**（本机 arm64，Apple 芯片）：
+
+- `docker pull` 正常，镜像是多架构 manifest（`linux/amd64` + `linux/arm64` 加两个 attestation），
+  Intel 与 Apple 芯片同一个 tag、同一组命令；旧镜像只有 arm64 一层。
+- 与旧镜像逐项对比：`claude 2.1.197`、`git 2.39.5`、node 20.20.2、`User=node`、
+  `WorkDir=/workspace`、flags 完全一致，**只有 `ANTHROPIC_BASE_URL` 从 `llm.jzxhnh.com`
+  改成 `llm2.jzxhnh.com`**；官方 `entrypoint.sh` 同时放宽了"工作区必须为空"这条，
+  改成允许挂载初始快照仓库（仍要求一次任务一个新容器）。
+- 同一个 key 打两个网关都是 200；llm2 的并发上限实测还是 8
+  （12 路并打只过 8 路，其余 `max_parallel_requests ... Current limit: 8`），
+  所以 `--parallel 6` / `GATEWAY_CONCURRENCY_CEILING = 8` 不用动。
+- 端到端实跑：用 skill 自己的 `seed → run → collect` 在临时项目上跑了一次完整首轮
+  （arm64 机器，两侧各 12 / 18 次工具调用），轨迹导出、逐字提示词比对、提交推送、
+  远端 SHA 回读、父提交校验全过；官方的 `cc print` 入口也单独跑通了一次。
+
+**改法**：
+
+- `gsb_common.DEFAULT_IMAGE` → `adminfather/benzhi-claude-code2:20260919`；
+  `DEFAULT_GATEWAY_URL` → `https://llm2.jzxhnh.com`（镜像 inspect 得到时会优先用镜像里的值）。
+- 补上"同 Harness"这条一直写在文档里、但没真校验的闸门：起跑时把镜像 tag / 镜像 ID /
+  仓库摘要 + 容器里 `claude --version` 记进 `runs/<侧>/state.json` 的 `harness`，
+  `gsb_result.py validate` 比对两侧指纹，任一对不上就拦下记录；结果表里的
+  `Harness 版本` 与容器里实际版本对不上时出提醒（老记录没这两个字段，按"没证据可比"放过）。
+- **同名容器不再跨镜像复用**：`ensure_container()` 发现同名容器是用别的镜像起的，
+  先删掉重建再跑（`action: recreated`）。不然后果是"复用旧 harness 跑新轮、指纹却记着
+  新 tag"。本机实测：手工用旧镜像起了 `probe-1-feature-A`，换默认镜像后
+  `stale_container_image()` 判 True，`ensure_container()` 直接换成新镜像，
+  `docker inspect` 与指纹都指向 `benzhi-claude-code2:20260919`。
+- `references/run-and-retry.md` 与 `SKILL.md` 同步镜像、网关与多架构口径；
+  自测里加一条断言，防止文档里再写回旧镜像或旧网关。
+
 ## 2026-09-19 验收完一条就写一条：复核通过当场落表
 
 **问题**：`pipeline` / `supervise` 从来不碰结果表，写表只有手跑 `gsb_result.py append`

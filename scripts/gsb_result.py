@@ -42,6 +42,17 @@ def load_profile(parent: Path) -> dict:
     return C.read_json(profile_path(parent), {}) or {}
 
 
+def side_harness(parent: Path, folder: str, side: str) -> dict:
+    """这一侧跑题时用的 harness 指纹（镜像 tag / ID / 摘要 + claude 版本）。
+
+    2026-09-19 起在 `gsb_runner.py` 落库。老记录里没有这个字段，读出来是空字典，
+    校验时按"没证据可比"放过，不拿后加的闸门翻旧账。
+    """
+    state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+    value = state.get("harness")
+    return value if isinstance(value, dict) else {}
+
+
 def load_task_meta(parent: Path, folder: str) -> dict:
     """每道题可以有自己的判定：难度、语言框架、环境等级都能覆盖父目录默认值。"""
     return C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", {}) or {}
@@ -244,6 +255,13 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
         fact_session = str(side_facts.get("session_id") or "")
         if fact_session and str(row.get(f"{side}-SessionID", "")) != fact_session:
             problems.append(f"{side}-SessionID 与事实卡不一致")
+    if folder:
+        # 同 Harness 是硬规则：两侧必须是同一版镜像、同一个 claude 版本。
+        # 两个都记了才比，缺一边（老记录或还没跑）不拦。
+        mismatch = C.harness_mismatch(side_harness(parent, folder, "A"),
+                                      side_harness(parent, folder, "B"))
+        if mismatch:
+            problems.append(f"A、B 用的 harness 不是同一版：{mismatch}")
     if row.get("A-SessionID") and row.get("A-SessionID") == row.get("B-SessionID"):
         problems.append("A、B 的 SessionID 相同")
     return problems
@@ -260,7 +278,15 @@ def row_warnings(parent: Path, row: dict) -> list[str]:
         "备注": row.get("备注", ""),
     }
     facts = C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}
-    return R.row_warnings(parent, folder, reason, facts)
+    warnings = list(R.row_warnings(parent, folder, reason, facts))
+    # 结果表里的 Harness 版本是人填的档案值，和容器里实际跑出来的版本对不上要提醒一下
+    declared = str(row.get("Harness 版本") or "").strip()
+    if declared:
+        for side in C.SIDES:
+            actual = str(side_harness(parent, folder, side).get("claude_version") or "").strip()
+            if actual and declared not in actual:
+                warnings.append(f"{side} 实际跑的 claude 是 {actual}，结果表写的是 {declared}")
+    return warnings
 
 
 def cmd_validate(args) -> None:

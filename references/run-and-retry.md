@@ -2,8 +2,18 @@
 
 ## 容器
 
-- 镜像沿用旧项目：`adminfather/benzhi-claude-code:20260909-isolated-git`。
+- 镜像：`adminfather/benzhi-claude-code2:20260919`（2026-09-19 官方更新版）。这是**多架构**
+  镜像，Intel 与 Apple 芯片用同一个镜像名、同一组命令，Docker 自己挑 `linux/amd64` 或
+  `linux/arm64`；网关（`https://llm2.jzxhnh.com`）、模型（`auto_model/urm`）与 Git 都装在
+  镜像里，宿主机不需要装 Claude Code 或 Git，也没有启动脚本要下。
+- 官方镜像自带的 `entrypoint.sh` 要求"一次任务一个全新容器"（会话标记 + 空轨迹目录），
+  跑的也是同一组 flags。本 skill 要按侧复用容器、跨轮归档现场，所以启动时用
+  `--entrypoint bash` 覆盖它，flags 与官方逐字一致（`C.CLAUDE_FLAGS` / `C.PRINT_FLAGS`），
+  等价于官方 `cc print` 那条路——本机两条路都实测跑通。
 - 容器名 `<任务目录名>-A` / `<任务目录名>-B`，宿主 `workspaceA|B` 挂到容器 `/workspace`。
+- 同名容器如果是**别的镜像**起的（换镜像、机器上留着上一批的容器），先删掉重建：
+  复用旧容器等于拿上一版 harness 跑新轮，指纹却记着新 tag。本机实测换镜像后，
+  旧镜像的容器被识别成 stale 并换成了新镜像。
 - 启动方式与旧项目一致：`docker run -d --init --cap-drop ALL --security-opt no-new-privileges
   --env-file <key> --mount type=bind,src=<workspace>,dst=/workspace --entrypoint bash <image> -lc <keepalive>`。
 - 跑题用 `docker exec -i -w /workspace -e HOME=/home/node <容器> claude <flags> -p < prompt`
@@ -204,8 +214,11 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 1. 从容器 `/home/node/.claude/projects/-workspace` 把该会话的 jsonl `docker cp` 出来，
    落到 `traces/<侧>/round-1.jsonl`；
 2. 从流式输出里取 SessionID，写 `runs/<侧>/session_id`；
-3. 校验轨迹里的逐字提示词与工作簿同一行一致、A/B 两个 SessionID 不同；
-4. 校验两侧用的镜像与 claude 版本一致；
+3. 校验轨迹里的逐字提示词与工作簿同一行一致；
+4. 记下这一侧的 harness 指纹（镜像 tag / 镜像 ID / 仓库摘要 + 容器里 `claude --version`），
+   两侧的指纹必须同版：`gsb_result.py validate` 拿两边 `runs/<侧>/state.json` 的
+   `harness` 字段比对，镜像、摘要或 claude 版本任一对不上就拦下这条记录；
+   两边 SessionID 必须不同（同样在 validate 里核）；
 5. 跑完就接着走提交推送（见 artifact-and-push）。
 
 对不上就停，不要按文件名猜，也不要把上一轮的轨迹当成这一轮的证据。

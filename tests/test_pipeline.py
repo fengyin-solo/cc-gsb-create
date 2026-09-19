@@ -60,6 +60,22 @@ def test_docs_match_code_constants() -> None:
     assert "脚本指纹" in (SKILL / "references" / "run-and-retry.md").read_text(encoding="utf-8")
 
 
+def test_docs_pin_current_image_and_gateway() -> None:
+    """跑题镜像与网关换版本时，文档和默认值必须一起换，别留旧的那一份。"""
+    run_doc = (SKILL / "references" / "run-and-retry.md").read_text(encoding="utf-8")
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert C.DEFAULT_IMAGE == "adminfather/benzhi-claude-code2:20260919"
+    assert C.DEFAULT_GATEWAY_URL == "https://llm2.jzxhnh.com"
+    assert C.DEFAULT_IMAGE in run_doc and C.DEFAULT_IMAGE in skill
+    assert C.DEFAULT_GATEWAY_URL in run_doc and C.DEFAULT_GATEWAY_URL in skill
+    # 旧镜像与旧网关只允许出现在变更记录里当历史
+    for doc in (run_doc, skill):
+        assert "benzhi-claude-code:20260909-isolated-git" not in doc
+        assert "llm.jzxhnh.com" not in doc.replace("llm2.jzxhnh.com", "")
+    assert "benzhi-claude-code2:20260919" in changelog
+
+
 def test_code_understanding_is_skipped() -> None:
     assert C.is_skipped({"任务类型": "代码理解"})
     assert not C.is_skipped({"任务类型": "功能迭代"})
@@ -417,6 +433,75 @@ def test_row_validation_checks_parent_commit_and_session(tmp_path: Path) -> None
     bad_session["B-SessionID"] = "sid-other"
     assert any("SessionID 与事实卡不一致" in p
                for p in RES.validate_row(parent, bad_session))
+
+
+def test_harness_fingerprint_parity_gate(tmp_path: Path) -> None:
+    """两侧必须是同一版镜像、同一个 claude；老记录没指纹时不翻旧账。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    row = RES.row_for(parent, C.select_tasks(parent, [1])[0])
+    assert RES.validate_row(parent, row) == []
+
+    same = {"image": C.DEFAULT_IMAGE, "image_id": "sha256:aaa",
+            "image_digest": f"{C.DEFAULT_IMAGE}@sha256:bbb",
+            "claude_version": "2.1.197 (Claude Code)"}
+    for side in ("A", "B"):
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
+                     {"status": "pushed", "harness": dict(same)})
+    assert RES.validate_row(parent, row) == []
+    assert RES.row_warnings(parent, row) == []
+
+    # 一侧的镜像换了：两侧不是同 Harness，拦下这一条
+    C.write_json(C.side_dir(parent, folder, "B", "runs") / "state.json",
+                 {"status": "pushed",
+                  "harness": {"image": "adminfather/benzhi-claude-code:20260909-isolated-git",
+                              "image_digest": "old@sha256:ccc",
+                              "claude_version": "2.1.197 (Claude Code)"}})
+    assert any("harness 不是同一版" in p for p in RES.validate_row(parent, row))
+
+    # 两侧版本一致、但和结果表登记的 Harness 版本对不上：出提醒但不拦
+    odd = {**same, "claude_version": "2.0.0 (Claude Code)"}
+    for side in ("A", "B"):
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
+                     {"status": "pushed", "harness": dict(odd)})
+    assert RES.validate_row(parent, row) == []
+    assert any("实际跑的 claude" in w for w in RES.row_warnings(parent, row))
+
+    # 老记录（还没有 harness 字段）：缺一侧就不比，避免用新闸门翻旧账
+    for side in ("A", "B"):
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json", {"status": "pushed"})
+    assert RES.validate_row(parent, row) == []
+
+
+def test_ensure_container_replaces_container_from_another_image(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """换镜像后同名容器还在时，必须重建：复用旧容器等于拿上一版 harness 跑新轮。"""
+    calls = {"removed": [], "commands": []}
+
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(C, "container_exists", lambda name: True)
+    monkeypatch.setattr(C, "container_running", lambda name: True)
+    monkeypatch.setattr(C, "remove_container", lambda name: calls["removed"].append(name))
+    monkeypatch.setattr(C, "image_fingerprint",
+                        lambda image: {"image": image, "id": "sha256:new", "digest": "new@d"})
+    monkeypatch.setattr(C, "run_command",
+                        lambda cmd, **kw: (calls["commands"].append(cmd) or Result()))
+
+    monkeypatch.setattr(C, "container_image_id", lambda name: "sha256:old")
+    out = C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")
+    assert out["action"] == "recreated"
+    assert calls["removed"] == ["x-A"]
+    assert any(cmd[:2] == ["docker", "run"] for cmd in calls["commands"])
+
+    # 同一个镜像起的容器照常复用，不重建
+    calls["removed"].clear()
+    monkeypatch.setattr(C, "container_image_id", lambda name: "sha256:new")
+    assert C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")["action"] == "already_running"
+    assert calls["removed"] == []
 
 
 def test_row_validation_blocks_recording_reason_and_note(tmp_path: Path) -> None:

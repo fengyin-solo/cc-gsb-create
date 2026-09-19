@@ -249,7 +249,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 闸门 | 由谁拦 | 拦什么 |
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
-| 同提示词 / 同 Harness | `gsb_runner.py` run | 提示词逐字取自工作簿同一行，SessionID 必须不同，镜像与 claude 版本一致 |
+| 同提示词 / 同 Harness | `gsb_runner.py` run、`gsb_result.py` validate | 提示词逐字取自工作簿同一行；跑题镜像 `adminfather/benzhi-claude-code2:20260919`（多架构，Intel 与 Apple 同一镜像名）与宿主机安装无关，网关 `https://llm2.jzxhnh.com`、模型与 Git 都在镜像里；起跑时记下镜像 tag／ID／摘要与容器里 `claude --version`，两侧任一对不上就拦，SessionID 必须不同 |
 | 提交先于录屏 | `gsb_runner.py collect` | 先推产物快照再做装依赖与录屏，构建产物不许进 commit |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |

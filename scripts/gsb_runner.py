@@ -57,8 +57,10 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
-# 2026-09-19 实测：网关 `llm.jzxhnh.com` 的并发上限是 8，而且是同一把 key 的整机共享额度，
-# 不是每个项目各一份。所以默认跑 6，最多允许压到 8；再往上只会互相挤成 429。
+# 2026-09-19 实测：`llm.jzxhnh.com` 与新的 `llm2.jzxhnh.com` 并发上限都是 8
+# （报文里 `max_parallel_requests ... Current limit: 8`，12 路并打只过 8 路、
+# 其余 429），而且是同一把 key 的整机共享额度，不是每个项目各一份。
+# 所以默认跑 6，最多允许压到 8；再往上只会互相挤成 429。
 GATEWAY_CONCURRENCY_CEILING = 8
 
 # 网关 / 网络 / 镜像类故障的现场特征：只认带上下文的写法，不认裸数字。
@@ -353,6 +355,9 @@ def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Pa
             stale.unlink()
 
     C.ensure_container(container, workspace, key_file, image)
+    # 这一版 harness 的身份：镜像 tag / ID / 摘要 + 容器里 claude 的版本。
+    # 两侧必须同版，写进 state.json 供 collect 与结果表校验比对（键在的时候才比）。
+    harness = C.harness_fingerprint(container, image)
 
     flags = " ".join(_q(item) for item in C.CLAUDE_FLAGS)
     prints = " ".join(C.PRINT_FLAGS)
@@ -374,9 +379,10 @@ echo $? > {_q(str(paths['exitcode']))}
     save_side_state(parent, folder, side, {
         "folder": folder, "side": side, "number": task["编号"], "container": container,
         "status": "running", "started_at": C.now_iso(), "image": image,
+        "harness": harness,
     })
     return {"folder": folder, "side": side, "container": container, "started": True,
-            "launched_at": time.time()}
+            "harness": harness, "launched_at": time.time()}
 
 
 class ClaudeSlots:
