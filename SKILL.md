@@ -77,6 +77,8 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 # 只用 facts.json 的 anchors 当素材（A.diff / A.trace / A.startup），把文案写进
 # <任务目录>/verify/round-1.reason.json，格式
 # {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
+# 理由开头直接从两边产物的差异写起（不要用这条、这道题指代题目），收尾写比较结果
+# （整体上 A 更好这类说法，不写所以给 A）；初始环境问题一条都不写
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
 # 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
@@ -151,18 +153,28 @@ python3 scripts/gsb_preview.py stop --parent "$PARENT"      # 关掉预览服务
 python3 scripts/gsb_submit.py login                                    # 登录并保存会话
 python3 scripts/gsb_submit.py probe                                     # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台
-python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-5    # dry-run，看要传哪几个文件
-python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-5 \
-  --execute --confirm SUBMIT                                            # 真正提交
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21   # dry-run，看要传哪几个文件
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 \
+  --execute --confirm SUBMIT                                            # 真正提交（先探路，再 5 秒一条）
 python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
 
+平台对建单有并发限流，批量提交按这个节拍，不要并行猛提、也不要一条条等判词：
+
+1. **先提一条探路**：建单成功就说明链路是通的；首条失败直接停下报用户，后面的记录一条都不试。
+2. 探路通了就按 **5 秒一条**（`--interval`）把剩下的提完，**提交过程中不等质检结论**；
+   中间连续 3 条建不上才停下报用户。建单只发一次，只有明确回 429 才退避重投。
+3. **整批提完再统一收口**：这时才等质检结论（`--settle-timeout`，默认 900 秒）回写
+   `提交状态`，再把被打回的收成一条返修队列；加 `--repair` 就当场对可返修的记录统一走一遍 `fix`，
+   不加则按打印出来的 `fix --range <编号,...>` 命令，等本地内容改好后一次处理。
+   不想等结论用 `--no-settle`，之后用 `sync-status` 补。
+
 默认全部 dry-run。`数据状态` 标了「废弃」的记录永不提交；轨迹（≤27MB）与录屏（≤500MB）
 在建单前先上传，录屏拿到对象存储链接再写进 `a_screencast` / `b_screencast`。
-提交节奏：一条接一条提，条目之间默认间隔 5 秒（`--delay` 可调）；**提交过程默认不等质检**
-出结论，全部提完后再统一 `sync-status --execute` 拉回每条的状态，对 `PENDING_FIX` 的记录
-再走 `fix`。要恢复"提一条等一条"的旧行为，加 `--poll`（`--poll-timeout` 是单条等待上限）。
+`--delay` 是 `--interval` 的旧叫法，两者同义（默认 5 秒）；要退回提一条等一条的旧行为加 `--poll`
+（`--poll-timeout` 是单条等待上限）。整批提完脚本自己等结论并回写 `提交状态`，平台结论晚到
+再用 `sync-status --execute` 补一遍。
 备注只在本地结果表留档，建单不带 `remark` 字段，别把备注里的内容送上平台。
 同一仓库的近似题先提交的当基准，后提交的会被规则 C 判废弃且不可返修，所以近似题要
 挑差异最大的那一条先提。`preview` 与 `submit` 都会先跑一遍本地闸门，没过的记录直接跳过并列原因；
@@ -217,7 +229,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 证据指纹 | `gsb_reason.py check`、`gsb_result.py validate` | 轨迹、产物 commit、启动结果、录屏分段变过就先重跑 `gsb_facts.py --execute` |
 | 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
-| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；同一项目最多一条理由围绕初始环境问题 |
+| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |

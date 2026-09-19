@@ -40,11 +40,20 @@ def test_docs_match_code_constants() -> None:
     reason_doc = (SKILL / "references" / "gsb-reason.md").read_text(encoding="utf-8")
     result_doc = (SKILL / "references" / "result-workbook.md").read_text(encoding="utf-8")
     recording_doc = (SKILL / "references" / "recording.md").read_text(encoding="utf-8")
+    submit_doc = (SKILL / "references" / "solo-qa-gsb-submit-api.md").read_text(encoding="utf-8")
     changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8")
     span = f"{R.MIN_HAN} 到 {R.MAX_HAN}"
     assert span in skill and span in reason_doc and span in result_doc and span in changelog
     assert FACTS.ENV_NOISE_THRESHOLD == R.ENV_NOISE_THRESHOLD
-    assert "最多一条理由围绕初始环境问题" in reason_doc
+    # 初始环境问题一条都不许写进理由
+    assert R.BASELINE_ISSUE_CAP == 0
+    assert "初始环境问题" in reason_doc and "一条都不写" in reason_doc
+    # 结论写法：开头不指代题目，收尾写比较结果
+    assert "整体上 A 更好" in reason_doc
+    assert "这条" in reason_doc and "不要用" in reason_doc
+    # 批量提交的节拍：首条探路 + 每 5 秒一条 + 提完统一等结论、统一返修
+    assert f"{SUB.SUBMIT_INTERVAL:g} 秒" in submit_doc
+    assert "探路" in submit_doc and "统一" in submit_doc
     assert f"短于 {REC.MIN_TERMINAL_SEGMENT} 秒判不合格" in recording_doc
     assert f"{REC.STARTUP_WAIT_SECONDS} 秒" in recording_doc
     assert f"{REC.TOTAL_MAX} 秒" in recording_doc
@@ -936,6 +945,166 @@ def test_submit_payload_blocks_short_sha_and_same_sessions(tmp_path: Path) -> No
     assert any("产物快照是同一个 commit" in p for p in problems), problems
 
 
+class _FakeClock:
+    """把 5 秒节拍的时间轴搬进内存，测试里不真的等。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _FakeApi:
+    """够用的平台替身：记下每次请求，按路径分流返回。"""
+
+    def __init__(self, *, detail_status: dict | None = None, fail_creates_after: int | None = None):
+        self.calls: list[tuple[str, str]] = []
+        self.creates: list[tuple[str, str]] = []
+        self.detail_status = detail_status or {}
+        self.fail_creates_after = fail_creates_after
+
+    def request(self, method: str, path: str, *, json_body=None, multipart=None, tries=None):
+        self.calls.append((method, path))
+        if path == SUB.UPLOAD_PATH:
+            if multipart and multipart[0]:
+                return 200, {"url": f"https://cdn/x{len(self.calls)}.mp4"}
+            return 200, {"name": "t.jsonl", "path": f"/u/{len(self.calls)}", "size": 12}
+        if method == "POST" and path == SUB.COLLECTION_PATH:
+            data = json_body["data"]
+            self.creates.append((data["a_session_id"], data["b_session_id"]))
+            if self.fail_creates_after is not None and len(self.creates) > self.fail_creates_after:
+                return 500, {"detail": "boom"}
+            return 201, {"id": 3000 + len(self.creates), "status": "QC_WAITING",
+                         "status_label": "质检中"}
+        if method == "PUT" and path.startswith(SUB.COLLECTION_PATH):
+            return 200, {"id": int(path.rsplit("/", 1)[1]), "status": "QC_PASSED",
+                         "status_label": "质检通过"}
+        if method == "GET" and path.startswith(SUB.COLLECTION_PATH + "/"):
+            record_id = int(path.rsplit("/", 1)[1])
+            status = self.detail_status.get(record_id, "QC_PASSED")
+            label = {"QC_PASSED": "质检通过", "PENDING_FIX": "待返修",
+                     "QC_WAITING": "质检中", "DISCARDED": "已废弃"}[status]
+            return 200, {"id": record_id, "status": status, "status_label": label}
+        if method == "GET":
+            items = []
+            for index, (a, b) in enumerate(self.creates):
+                record_id = 3000 + index + 1
+                status = self.detail_status.get(record_id, "QC_PASSED")
+                label = {"QC_PASSED": "质检通过", "PENDING_FIX": "待返修",
+                         "QC_WAITING": "质检中", "DISCARDED": "已废弃"}[status]
+                items.append({"id": record_id, "a_session_id": a, "b_session_id": b,
+                              "status": status, "status_label": label})
+            return 200, {"items": items, "meta": {"page": 1, "total_pages": 1}}
+        return 200, {}
+
+
+def _submit_batch_env(tmp_path: Path, monkeypatch, numbers=(1, 2, 3)):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    rows = [_submit_row(tmp_path, 编号=number,
+                        **{"A-SessionID": f"sid-a{number}", "B-SessionID": f"sid-b{number}"})
+            for number in numbers]
+    RES.write_rows(parent, rows)
+    SUB.ensure_status_column(parent)
+    monkeypatch.setattr(SUB.R, "validate_row", lambda *a, **k: [])
+    clock = _FakeClock()
+    monkeypatch.setattr(SUB.time, "sleep", clock.sleep)
+    monkeypatch.setattr(SUB.time, "monotonic", clock.monotonic)
+    return parent, rows, clock
+
+
+def _submit_args(**override) -> types.SimpleNamespace:
+    base = dict(execute=True, interval=SUB.SUBMIT_INTERVAL, skip_review=True,
+                settle_timeout=0.0, settle_interval=0.0, no_settle=True, repair=False,
+                poll=False, no_poll=False, poll_timeout=900.0)
+    base.update(override)
+    return types.SimpleNamespace(**base)
+
+
+def test_submit_probe_first_then_paced_batch(tmp_path: Path, monkeypatch) -> None:
+    """先提一条探路，通了以后每条间隔 5 秒提完，提交过程中不等质检结论。"""
+    parent, rows, clock = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi()
+    results: list[dict] = []
+    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
+                                              _submit_args(), results)
+    assert stopped == ""
+    assert [r["编号"] for r in submitted] == [1, 2, 3]
+    assert results[0]["probe"] is True
+    assert api.creates == [("sid-a1", "sid-b1"), ("sid-a2", "sid-b2"), ("sid-a3", "sid-b3")]
+    # 建单过程中一次质检详情都不读：链路通了就直接往下提
+    assert not any(path.startswith(SUB.COLLECTION_PATH + "/") for _, path in api.calls)
+    # 两条建单之间至少隔 5 秒
+    assert sum(1 for seconds in clock.sleeps if seconds >= SUB.SUBMIT_INTERVAL - 0.01) >= 2
+    assert RES.load_rows(parent)[0]["提交状态"].startswith("已提交 #")
+
+
+def test_submit_stops_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
+    """首条探路没通就停下，不再拿后面的记录去试。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(fail_creates_after=0)
+    results: list[dict] = []
+    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
+                                              _submit_args(), results)
+    assert submitted == []
+    assert "探路失败" in stopped
+    assert len(api.creates) == 1
+    assert not any(path.startswith(SUB.COLLECTION_PATH + "/") for _, path in api.calls)
+
+
+def test_submit_poll_flag_keeps_the_one_by_one_wait(tmp_path: Path, monkeypatch) -> None:
+    """--poll 退回旧口径：每条提完等一次质检详情，整批不再统一等。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(detail_status={3002: "PENDING_FIX"})
+    results: list[dict] = []
+    args = _submit_args(poll=True, poll_timeout=30.0)
+    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    assert stopped == "" and len(submitted) == 3
+    detail_reads = [path for _, path in api.calls if path.startswith(SUB.COLLECTION_PATH + "/")]
+    assert len(detail_reads) == 3
+    settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
+    assert [item["编号"] for item in settle["repair_queue"]] == [2]
+    statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
+    assert "待返修" in statuses[2]
+
+
+def test_submit_delay_is_an_alias_of_interval() -> None:
+    """--delay 是 --interval 的旧叫法；两者同义，默认 5 秒。"""
+    args = SUB.build_parser().parse_args(["submit", "--parent", "x", "--delay", "7"])
+    assert args.interval == 7.0
+    args = SUB.build_parser().parse_args(["submit", "--parent", "x"])
+    assert args.interval == SUB.SUBMIT_INTERVAL
+    args = SUB.build_parser().parse_args(["fix", "--parent", "x", "--delay", "3"])
+    assert args.interval == 3.0
+
+
+def test_submit_settles_and_queues_repairs_at_the_end(tmp_path: Path, monkeypatch) -> None:
+    """整批提完再统一等结论：回写本地状态，把待返修的收成一条队列。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(detail_status={3002: "PENDING_FIX", 3003: "QC_PASSED"})
+    results: list[dict] = []
+    args = _submit_args(no_settle=False, settle_timeout=60.0)
+    submitted, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
+    assert [item["编号"] for item in settle["repair_queue"]] == [2]
+    assert "--range 2" in settle["repair_command"]
+    assert settle["repair_results"] == []
+    statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
+    assert "待返修" in statuses[2] and "质检通过" in statuses[3]
+    # 统一返修只在显式 --repair 时当场走一遍
+    repaired = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted,
+                                     _submit_args(no_settle=False, settle_timeout=0.0, repair=True))
+    assert [item["编号"] for item in repaired["repair_results"]] == [2]
+    assert repaired["repair_results"][0]["ok"] is True
+    assert any(method == "PUT" for method, _ in api.calls)
+
+
 def test_submit_status_column_is_appended_and_updated(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     parent.mkdir()
@@ -1460,32 +1629,48 @@ def test_numeric_claims_must_match_facts() -> None:
                for item in evidence)
 
 
-def test_baseline_issue_batch_cap() -> None:
-    items = [
-        {"folder": "t1", "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
-        {"folder": "t2", "理由": GOOD_REASON.replace("改动范围更小", "两边装依赖时都卡住过")},
+def test_baseline_issue_is_blocked_in_every_reason() -> None:
+    """初始环境问题一条都不写：单条就拦，批级也逐条点出来。"""
+    baseline = GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")
+    dependency = GOOD_REASON.replace("改动范围更小", "两边装依赖时都卡住过")
+    assert R.baseline_issue(baseline) and R.baseline_issue(dependency)
+    assert any("初始环境问题" in p for p in R.check_one(baseline, "A 更好"))
+    assert any("网络或依赖" in p for p in R.check_one(dependency, "A 更好"))
+    problems = R.baseline_issue_batch_problems([
+        {"folder": "p1-t1", "group": "proj-1", "理由": baseline},
+        {"folder": "p2-t1", "group": "proj-2", "理由": GOOD_REASON},
+    ])
+    assert len(problems) == 1 and "proj-1 p1-t1" in problems[0]
+    assert R.baseline_issue_batch_problems([{"folder": "t1", "理由": GOOD_REASON}]) == []
+
+
+def test_baseline_issue_keeps_product_wording() -> None:
+    """初始化是产品行为，不是初始环境问题；产物自己对依赖的处理照旧能写。"""
+    keeps = [
+        GOOD_REASON.replace("改动范围更小", "初始化数据的顺序更稳"),
+        GOOD_REASON.replace("跑 npm run build 通过", "跑 npm run build 通过，脚本里装了前后端依赖"),
     ]
-    assert items[0]["理由"] and R.baseline_issue(items[0]["理由"])
-    problems = R.baseline_issue_batch_problems(items)
-    assert any("初始环境问题" in p for p in problems)
-    assert R.baseline_issue_batch_problems(items[:1]) == []
+    for text in keeps:
+        assert not R.baseline_issue(text), text
+        assert R.check_one(text, "A 更好") == []
 
 
-def test_baseline_issue_cap_is_per_project_group() -> None:
-    """不同来源项目各算各的配额，不互相串味。"""
-    items = [
-        {"folder": "p1-t1", "group": "proj-1",
-         "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
-        {"folder": "p2-t1", "group": "proj-2",
-         "理由": GOOD_REASON.replace("改动范围更小", "接口本来就不回传尺寸")},
-    ]
-    assert R.baseline_issue_batch_problems(items) == []
-    items[1]["group"] = "proj-1"
-    assert any("初始环境问题" in p for p in R.baseline_issue_batch_problems(items))
+def test_reason_blocks_verdict_assignment_and_demonstrative_opening() -> None:
+    """收尾写比较结果，不写「所以给 A」；开头不许用这条、这道题起手。"""
+    assigned = GOOD_REASON.replace("之所以选 A，", "所以给 A，")
+    assert any("把结论判给某一侧" in p for p in R.check_one(assigned, "A 更好"))
+    for opening in ("A 更好。这条题里 A 把", "A 更好。这道题里 A 把", "A 更好。该题 A 把"):
+        text = GOOD_REASON.replace("A 更好。A 这次把", opening)
+        assert any("指代题目" in p for p in R.check_one(text, "A 更好")), opening
+    # 正常写法照旧放行：整体上 A 更好、给 A 和 B 都加了日志
+    fine = GOOD_REASON.replace("A 的完成度更让人放心。", "整体上 A 更好。")
+    assert R.check_one(fine, "A 更好") == []
+    both = GOOD_REASON.replace("之所以选 A，", "给 A 和 B 都加了日志，")
+    assert not R.verdict_phrasing_problems(both)
 
 
-def test_dependency_wording_is_warning_not_blocker() -> None:
-    """疑似网络/依赖的措辞只提示；明确的装依赖报错原文才拦。"""
+def test_dependency_wording_is_blocked_by_the_baseline_rule() -> None:
+    """产物自己怎么处理依赖可以写；跑题现场的网络与依赖问题按初始环境问题拦下。"""
     soft = GOOD_REASON.replace(
         "改动集中在 Sidebar.tsx 与 design.ts",
         "改动集中在 Sidebar.tsx 与 design.ts，脚本里装了前后端依赖",
@@ -1494,6 +1679,9 @@ def test_dependency_wording_is_warning_not_blocker() -> None:
     warnings = R.dependency_network_soft(
         "脚本里装了前后端依赖，装依赖时连不上源，最后失败了。")
     assert warnings
+    # 同一句话写进理由就命中初始环境问题，不再只是提示
+    site = GOOD_REASON.replace("改动范围更小", "两边装依赖时都卡住过")
+    assert any("网络或依赖" in p for p in R.check_one(site, "A 更好"))
     assert R.check_one("A 装依赖时 ensurepip 没起来，B 补了看板。", "A 更好")
 
 

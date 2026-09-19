@@ -98,12 +98,27 @@ DEP_NET_SIGNATURES = [
     (re.compile(r"\bTLS\b|certificate|proxy", re.IGNORECASE), "网络类报错"),
 ]
 
-# 初始环境问题：同一个项目最多一条文案围绕它展开，多了就是任务与运行环境没准备好
+# 初始环境问题：理由里一条都不许写。项目原有的缺陷、装不上的依赖、自带的坏路径
+# 都不是这次 A/B 两次模型运行的差异，写了按无效轮重跑或改成本次改动的差异。
 BASELINE_TERMS = ["本来", "原有", "原先", "初始", "之前就", "老问题", "自带的"]
 BASELINE_PROBLEM_HINTS = ["就不", "不支持", "缺失", "缺", "卡住", "卡在", "报错",
                           "失败", "不可用", "有问题", "异常", "不生效", "不显示", "打不开",
                           "坏掉"]
-BASELINE_ISSUE_CAP = 1
+BASELINE_ISSUE_CAP = 0
+# 「初始化」是产品行为，不是初始环境问题，别把它误判成 baseline
+BASELINE_FALSE_FRIENDS = ("初始化",)
+
+# 结论的收尾要写成两边比出来的结果，不许写成把分数判给谁
+VERDICT_ASSIGN_RE = re.compile(
+    r"(?:^|[。；，,：:])\s*(?:所以|因此|综合|整体上|总体上|综合来看)?\s*"
+    r"(?:这条|这一条|该条|这道题|这道)?\s*(?:给|判给|算给|判|归)\s*[AB]"
+    r"(?![A-Za-z0-9_/])(?!\s*[和与跟同、])"
+)
+
+# 开头直接写差异，不许用指代表题的词起手
+OPENING_BAN_RE = re.compile(
+    r"^\s*(?:这条|这一条|这道|这道题|该条|该题|此题|本题|这个问题|这条数据)")
+OPENING_VERDICT_RE = re.compile(r"^\s*(?:A 更好|B 更好|Same)\s*[。．.，,：:；;！!]?\s*")
 
 SIDE_BOTH_RE = re.compile(r"两边|双方|两侧|A 和 B|A 与 B")
 SIDE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])A(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])B(?![A-Za-z0-9_])")
@@ -297,12 +312,18 @@ def split_sentences(text: str) -> list[str]:
 def review_by_rules(text: str, blob: str) -> list[dict]:
     """规则模式：第一人称、核对与走查动作、验收口径、素材外的具体对象。"""
     rows = []
-    for index, sentence in enumerate(split_sentences(text), start=1):
+    sentences = split_sentences(text)
+    for index, sentence in enumerate(sentences, start=1):
         reasons: list[str] = []
         for pattern, message in NARRATION_PATTERNS:
             found = pattern.search(sentence)
             if found:
                 reasons.append(f"{message}（命中 {found.group(0)}）")
+        # 初始环境问题、把结论判给某一侧、用指代题目的词开头：都是这一轮新加的口径
+        reasons.extend(baseline_issue_problems(sentence))
+        reasons.extend(verdict_phrasing_problems(sentence))
+        if index == 1:
+            reasons.extend(opening_problems(text))
         hits = sorted({term for term in RECORDING_TERMS if term in sentence})
         if hits:
             reasons.append("出现验收现场口径的词: " + "、".join(hits))
@@ -328,6 +349,10 @@ REVIEW_PROMPT = """你在复核一条 GSB pair-wise 对比理由有没有越界�
 - 容器、镜像、挂载、网关这类跑题环境词；
 - 工具调用次数、失败次数、事件条数、token、session id 这类机械统计；
 - 素材里找不到出处的具体文件名、命令或报错。
+- 讲初始环境问题：项目原本就有的缺陷、自带的坏路径、装不上的依赖、原有功能就不支持
+  （本来、原有、原先、初始版本、之前就、老问题这类词配上缺失、报错、卡住、打不开这类字眼）；
+- 开头用这条、这一条、这道题、该题、此题、本题、这个问题指代题目；
+- 收尾写成所以这一条给 A、这条判给 B 这类把结论分配出去的说法，而不是整体上 A 更好这类比较结果。
 
 只有能从上面三处素材推出来的句子才算通过。
 
@@ -455,6 +480,12 @@ def cmd_brief(args) -> None:
             "写前必读": [
                 "结论只能是 A 更好 / Same / B 更好",
                 f"理由 {MIN_HAN} 到 {MAX_HAN} 个汉字，A、B 都要分别写好与不好，最后写为什么这样权衡",
+                "开头直接从两边产物的差异写起，不要用这条、这道题、该题、这个问题这类指代起手",
+                "收尾写比较结果：整体上 A 更好、三个方面 A 都更好这类说法；"
+                "不要写成所以这一条给 A、这条判给 B 这种分配口径",
+                "初始环境问题一条都不写：项目原本就有的缺陷、自带的坏路径、装不上的依赖、"
+                "原有功能就不支持这些都不是 A、B 两次运行的差异，写进理由会整段被拦；"
+                "某一次只能靠初始环境问题解释差异，这条按无效轮重跑，别硬写",
                 "至少落到一处具体文件名、命令、报错原文或界面元素",
                 "不许出现中文引号、书名号、破折号、省略号、星号、反引号",
                 "素材只有三处：两次模型运行的轨迹行为线索、A/B 产物 diff、启动复核结果"
@@ -494,7 +525,7 @@ def cmd_brief(args) -> None:
                 "A 只清当前点集与读数，之前存下的历史条目还在；B 顺手把这条数据的全部历史"
                 "一起删了，刚存下几条记录的用户会直接丢掉。过程上 A 改动集中在存储层，"
                 "B 多花了几步在刷新后恢复筛选条件，两边收尾都跑过构建。"
-                "历史本来就是要留着的，A 的处理更贴题面，所以给 A。"
+                "历史本来就是要留着的，A 的处理更贴题面，整体上 A 更好。"
             ),
             "写作门槛": (
                 "先把用户看到的变化说清楚，过程只留一到两句；500 字装不下时删过程，"
@@ -508,6 +539,8 @@ def cmd_brief(args) -> None:
                     "界面上提交一个只差大小写和空格的名字会并到已有分类。",
                     "我拿一个真会遇到的场景试了两边：在稍后阅读页上把本地存的凭证弄失效，再刷新页面。",
                     "实测先选中 Design 再点最近收藏第一条，筛选被清空、列表回到 12 条全量。",
+                    "这道题的初始版本就不支持导入，A 补上了这一块，所以给 A。"
+                    "（开头指代题目、讲初始环境问题、收尾判给谁，三条都踩）",
                 ],
                 "正例": [
                     "A 把仓库里跟主库不配套的 links.db-wal 与 links.db-shm 删掉了，只留 links.db；"
@@ -877,11 +910,44 @@ def baseline_issue(text: str) -> bool:
     """这条理由是不是在拿初始环境问题当差异写。"""
     if dependency_network_problems(text):
         return True
+    return bool(baseline_issue_problems(text))
+
+
+def baseline_issue_problems(text: str) -> list[str]:
+    """初始环境问题一条都不许写进理由，命中就整段重写。"""
+    if dependency_network_problems(text):
+        return ["这条理由在讲跑题时的网络或依赖问题，这类现场记到备注里，"
+                "理由只写 A、B 两次模型运行的产物与行为差异"]
     for clause in re.split(r"[。；，,\n]", str(text)):
-        if any(term in clause for term in BASELINE_TERMS) and any(
-                hint in clause for hint in BASELINE_PROBLEM_HINTS):
-            return True
-    return False
+        cleaned = clause
+        for false_friend in BASELINE_FALSE_FRIENDS:
+            cleaned = cleaned.replace(false_friend, "")
+        hit = [term for term in BASELINE_TERMS if term in cleaned]
+        if hit and any(hint in cleaned for hint in BASELINE_PROBLEM_HINTS):
+            return [f"这条理由在讲初始环境问题（{'、'.join(hit)}），"
+                    "项目原有的缺陷、自带的坏路径与装不上的依赖都不是 A/B 两次运行的差异；"
+                    "改成本次改动的差异写，确实只能靠它解释差异就按无效轮重跑"]
+    return []
+
+
+def verdict_phrasing_problems(text: str) -> list[str]:
+    """收尾要写谁更好，不许写成「所以这一条给 A」这种分配口径。"""
+    found = VERDICT_ASSIGN_RE.search(str(text))
+    if not found:
+        return []
+    hit = found.group(0).strip().strip("。；，,：: ")
+    return [f"出现把结论判给某一侧的说法（{hit}），"
+            "收尾直接写比较结果，例如「整体上 A 更好」「三个方面 A 都更好」"]
+
+
+def opening_problems(text: str) -> list[str]:
+    """开头不许用这条、这道题这类指代起手。"""
+    body = OPENING_VERDICT_RE.sub("", str(text), count=1)
+    found = OPENING_BAN_RE.search(body)
+    if not found:
+        return []
+    return [f"开头用了指代题目的词（{found.group(0).strip()}），"
+            "直接从两边产物的差异写起，不要用这条、这道题、该题开头"]
 
 
 def freshness_problem(parent: Path, folder: str, facts: dict) -> list[str]:
@@ -923,6 +989,9 @@ def check_one(text: str, verdict: str) -> list[str]:
         problems.append(f"有 {han} 个汉字，超过 {MAX_HAN}")
     problems.extend(forbidden_style_problems(text))
     problems.extend(tone_problems(text))
+    problems.extend(baseline_issue_problems(text))
+    problems.extend(verdict_phrasing_problems(text))
+    problems.extend(opening_problems(text))
     for pattern, message in NARRATION_PATTERNS:
         found = pattern.search(text)
         if found:
@@ -987,18 +1056,18 @@ def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[s
 
 
 def baseline_issue_batch_problems(items: list[dict]) -> list[str]:
-    """同一个项目允许一条理由围绕初始环境问题，多出来的必须重写或重跑。"""
-    groups: dict[str, list[str]] = {}
-    for item in items:
-        if baseline_issue(item["理由"]):
-            groups.setdefault(str(item.get("group", "")), []).append(item["folder"])
+    """理由里一条都不许围绕初始环境问题，命中就重写或按无效轮重跑。"""
     problems = []
-    for group, flagged in groups.items():
-        if len(flagged) > BASELINE_ISSUE_CAP:
-            label = f"{group} " if group else ""
-            problems.append(f"{label}同一个项目有 {len(flagged)} 条理由在讲初始环境问题（{flagged}），"
-                            f"最多允许 {BASELINE_ISSUE_CAP} 条；"
-                            "多出来的按无效轮重跑或改写成本次改动的差异")
+    for item in items:
+        if not baseline_issue(item["理由"]):
+            continue
+        group = str(item.get("group", ""))
+        label = f"{group} " if group else ""
+        problems.append(
+            f"{label}{item['folder']} 这条理由在讲初始环境问题，"
+            "项目原有的缺陷、自带的坏路径与装不上的依赖一条都不许写进理由；"
+            "改成本次改动的差异，只能靠它解释差异的按无效轮重跑"
+        )
     return problems
 
 

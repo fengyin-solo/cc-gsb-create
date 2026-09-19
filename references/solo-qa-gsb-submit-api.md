@@ -156,7 +156,7 @@ python3 scripts/gsb_submit.py login                                  # 登录并
 python3 scripts/gsb_submit.py probe                                   # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5  # 组装 + 本地校验 + 列上传清单，不写平台
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1    # dry-run
-python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1 --execute --confirm SUBMIT
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 --execute --confirm SUBMIT
 python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
@@ -169,16 +169,33 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
    这道本地闸同时拦 GSB 理由与备注里的禁写内容：录屏、录制时长、分辨率、演示步骤、页面无报错
    这类验收现场读数，以及 page_error、console、browser 这类本可以写成中文的英文词，命中就不放行。
 2. `submit` 先做一遍本地闸，再看平台已有记录（按 `a_session_id` / `b_session_id` 比对）跳过重复，
-   然后逐条：传轨迹 → 传录屏 → 建单 → 轮询详情 → 把 `已提交 #id（质检通过）` 回写 `提交状态` 列。
+   然后按平台能承受的节拍批量建单（平台对建单有并发限流，不要并行猛提）：
+
+   1. **先提一条探路**：传轨迹 → 传录屏 → 建单。首条建单成功就说明链路是通的；
+      首条失败（上传或建单）直接停下报用户，后面的记录一条都不试。
+   2. 探路通了就**一条条提完剩下的**，每条之间至少隔 **5 秒**（`--interval` 调），
+      **不需要等出质检结论**再提下一条；中间连续 3 条建不上就停下报用户。
+      建单只发一次，只有平台明确回 429（限流）才退避 15/30/45 秒重投，重投不会产生重复记录。
+      要退回提一条等一条的旧口径就加 `--poll`；`--delay` 是 `--interval` 的旧叫法，两者同义。
+   3. **整批提完再统一收口**：这时才等质检结论（`--settle-timeout`，默认 900 秒）
+      并回写 `提交状态`；然后把被打回的收成一条返修队列，打印出可直接执行的
+      `fix --range <编号,...>` 命令。加 `--repair` 就当场对可返修的记录统一走一遍 fix；
+      不想等结论用 `--no-settle`，之后用 `sync-status` 补。
 3. `sync-status` 拉平台列表刷新本地 `提交状态`，被打回的用 `fix` 按平台点名的那几列改写后重提。
+   返修统一在整批提交之后做，不要在提交过程中穿插：同一道题被打回会带倒同仓库的近似题
+   （`QC_CASCADE_DISCARD`），等整批的结论都回来再一起判更准。
 
 写表约定：`提交状态` 是本地列，第一次提交时由脚本按表头自动补在最右侧（`数据状态` 与
 `更新时间` 的位置不动）。`数据状态` 标了「废弃」的记录永不提交。
 
 ## 已知风险与待验证
 
-- **平台当前 GSB 记录数为 0**：这条链路还没有真实数据跑通过，第一次提交等于探路，
-  建议先提 1 条、等判词回来再放整批。
+- **平台当前 GSB 记录数为 0**：这条链路还没有真实数据跑通过，第一次提交等于探路。
+  所以批量提交固定先提一条探路：建单成功就说明链路是通的，后面按 5 秒节拍提完，
+  不用等这条的判词；探路失败就停下报用户。要确认证据本身没问题再放整批，
+  用 `preview` 或先只提交第一条并跑 `sync-status` 看它的判词。
+- **建单并发限流**：平台对建单有并发限流，批量提交不要并行发起，也不要把间隔压到 5 秒以下；
+  撞 429 时脚本按 15/30/45 秒退避重投同一条。
 - **网关抖动**：探测期间多次出现 `SSL: UNEXPECTED_EOF_WHILE_READING`。
   `GET` 要重试（脚本已内置 3 次退避），`POST` 不重试以免重复建单；
   断网时按 `提交状态` 与平台已有记录续跑。

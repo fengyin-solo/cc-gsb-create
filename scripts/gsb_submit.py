@@ -14,6 +14,13 @@
   python3 scripts/gsb_submit.py submit  --parent <P> --range 1-5 --execute --confirm SUBMIT
   python3 scripts/gsb_submit.py sync-status --parent <P> --execute
   python3 scripts/gsb_submit.py fix --parent <P> --range 3 --execute --confirm FIX
+
+批量提交的节拍（平台对建单有并发限流）：
+
+1. 先提一条探路：建单成功就说明链路是通的，失败了直接停下报用户；
+2. 探路通了就按 --interval（默认 5 秒）一条条提完剩下的，提交过程中不等质检结论；
+3. 整批提完再统一等结论（--settle-timeout，默认 900 秒）回写 提交状态，
+   然后统一收返修队列；加 --repair 才当场对可返修的记录走一遍 fix。
 """
 
 from __future__ import annotations
@@ -78,6 +85,14 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # 网关实测抖动明显（约一半请求直接 SSL EOF），只读请求多给几次重试；
 # 建单这类 POST 仍然只发一次，靠本地 提交状态 与平台已有记录续跑。
 MAX_ATTEMPTS = 5
+
+# 平台对建单有并发限流，批量提交按这个节拍走：首条探路打通链路，后面每条间隔 5 秒，
+# 提交过程中不等质检结论，整批提完再统一等结论、统一处理返修。
+SUBMIT_INTERVAL = 5.0            # 两条建单之间的最小间隔（秒），用 --interval 调
+PROBE_FAILURES = 3               # 首条之后连续失败到这个数就停下报用户
+SETTLE_TIMEOUT = 900.0           # 整批提完后等质检结论的上限（秒）
+SETTLE_INTERVAL = 20.0           # 等结论时的轮询间隔（秒）
+RATE_LIMIT_BACKOFF = (15, 30, 45)  # 建单撞 429 时的退避（秒）
 
 
 # ---------------------------------------------------------------- 会话
@@ -532,8 +547,23 @@ def cmd_preview(args) -> None:
                   "platform_records": len(existing), "rows": report})
 
 
-def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str, schema: dict,
-               *, execute: bool, poll: bool, require_review: bool = True) -> dict:
+def create_record(api: Api, body: dict, *, tries: int = 3) -> tuple[int, dict]:
+    """建单：POST 不自动重试，只有平台明确回 429（限流）才退避重投。
+
+    同一份 body 重投是安全的：回 429 表示这一单没建上，重投不会产生重复记录。
+    """
+    status, payload = 599, {"detail": "network"}
+    for attempt in range(1, tries + 1):
+        status, payload = api.request("POST", COLLECTION_PATH, json_body=body)
+        if status != 429 or attempt == tries:
+            return status, payload
+        time.sleep(RATE_LIMIT_BACKOFF[min(attempt - 1, len(RATE_LIMIT_BACKOFF) - 1)])
+    return status, payload
+
+
+def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str,
+               *, execute: bool, poll: bool = False, poll_timeout: float = SETTLE_TIMEOUT,
+               require_review: bool = True) -> dict:
     number = row.get("编号")
     data, problems, uploads = build_payload(row, fields)
     problems.extend(R.validate_row(parent, row, require_review=require_review))
@@ -552,7 +582,7 @@ def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprin
         if status != 200:
             return {**entry, "ok": False, "stage": "upload", "status": status, "detail": field_errors(payload)}
         apply_upload(data, item, payload)
-    status, payload = api.request("POST", COLLECTION_PATH, json_body={"data": data, "schema_fingerprint": fingerprint})
+    status, payload = create_record(api, {"data": data, "schema_fingerprint": fingerprint})
     if status not in (200, 201):
         append_journal(parent, {**entry, "stage": "create", "status": status, "detail": field_errors(payload)})
         return {**entry, "ok": False, "stage": "create", "status": status, "detail": field_errors(payload)}
@@ -561,7 +591,7 @@ def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprin
     result = {**entry, "ok": True, "id": record_id, "status": payload.get("status"),
               "message": payload.get("message")}
     if poll and record_id:
-        detail = poll_detail(api, record_id, timeout=args_poll_timeout())
+        detail = poll_detail(api, record_id, timeout=poll_timeout)
         result["final_status"] = detail.get("status")
         result["final_status_label"] = detail.get("status_label")
         set_status(parent, number, status_text(detail))
@@ -570,16 +600,135 @@ def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprin
     return result
 
 
-_POLL_TIMEOUT = 900
+def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
+                       timeout: float = SETTLE_TIMEOUT, interval: float = SETTLE_INTERVAL) -> list[dict]:
+    """整批提交完再统一等质检结论：轮询到全部终态或超时，顺手回写本地 提交状态。
+
+    这一步在提交节拍之外，读详情抖动只是这一轮跳过，不把整批带崩，
+    最后没出结论的按「还没出结论」收口，交给 sync-status 再补。
+    """
+    pending = {item["id"]: item for item in submitted if item.get("id")}
+    settled: list[dict] = []
+    deadline = time.time() + max(float(timeout or 0), 0)
+    while pending:
+        for record_id in list(pending):
+            status, payload = api.request("GET", f"{COLLECTION_PATH}/{record_id}")
+            if status != 200:
+                continue
+            if payload.get("status") in TERMINAL_STATUSES:
+                item = pending.pop(record_id)
+                set_status(parent, item["编号"], status_text({**payload, "id": record_id}))
+                settled.append({"编号": item["编号"], "id": record_id,
+                                "status": payload.get("status"),
+                                "status_label": payload.get("status_label")})
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(interval)
+    settled.extend({"编号": item["编号"], "id": item["id"], "status": "NOT_SETTLED",
+                    "status_label": "质检还没出结论"} for item in pending.values())
+    return settled
 
 
-def args_poll_timeout() -> float:
-    return _POLL_TIMEOUT
+def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: str,
+                     queue: list[dict], args, results: list[dict]) -> tuple[list[dict], str]:
+    """首条探路 + 按节拍把剩下的提完，提交过程里不等质检结论。
+
+    首条建单成功就说明链路是通的，后面每条只保证建上、彼此间隔 5 秒；
+    首条失败（上传或建单）直接停下报用户，不再往下拿记录试。
+    """
+    if not queue:
+        return [], ""
+    require_review = not getattr(args, "skip_review", False)
+    if not args.execute:
+        for row in queue:
+            result = submit_one(api, parent, row, fields, fingerprint, execute=False,
+                                require_review=require_review)
+            results.append(result)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        return [], ""
+
+    interval = max(float(getattr(args, "interval", SUBMIT_INTERVAL) or 0), 0)
+    # --poll 退回旧口径：每条建单后等质检出结论再提下一条
+    per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
+    poll_timeout = float(getattr(args, "poll_timeout", SETTLE_TIMEOUT) or SETTLE_TIMEOUT)
+    submitted: list[dict] = []
+    probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
+                       poll=per_row_poll, poll_timeout=poll_timeout, require_review=require_review)
+    probe["probe"] = True
+    results.append(probe)
+    print(json.dumps(probe, ensure_ascii=False), flush=True)
+    if not probe.get("ok"):
+        return [], f"首条探路失败（stage={probe.get('stage')}），已停下，后面的记录一条都没提"
+    submitted.append(probe)
+    last_create = time.monotonic()
+    failures = 0
+    for row in queue[1:]:
+        wait = interval - (time.monotonic() - last_create)
+        if wait > 0:
+            time.sleep(wait)
+        result = submit_one(api, parent, row, fields, fingerprint, execute=True,
+                            poll=per_row_poll, poll_timeout=poll_timeout,
+                            require_review=require_review)
+        last_create = time.monotonic()
+        results.append(result)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        if result.get("ok"):
+            submitted.append(result)
+            failures = 0
+            continue
+        failures += 1
+        if failures >= PROBE_FAILURES:
+            return submitted, f"连续 {failures} 条没建上，已停下报用户"
+    return submitted, ""
+
+
+def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: str,
+                      queue: list[dict], submitted: list[dict], args) -> dict:
+    """提交完再统一等结论、统一收返修队列；提交过程中不穿插返修。"""
+    empty = {"rows": [], "repair_queue": [], "repair_results": [], "repair_command": ""}
+    if not args.execute or not submitted:
+        return empty
+    rows = [r for r in submitted if r.get("id")]
+    per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
+    skip_settle = (getattr(args, "no_settle", False) or getattr(args, "no_poll", False)
+                   or per_row_poll)  # 逐条等过了就不用再整批等一遍
+    timeout = 0.0 if skip_settle else float(getattr(args, "settle_timeout", SETTLE_TIMEOUT) or 0)
+    if per_row_poll:
+        # 旧口径：结论在每条提完之后就拿到了，直接收编，不再多读一轮详情
+        settled = [{"编号": r.get("编号"), "id": r.get("id"), "status": r.get("final_status"),
+                    "status_label": r.get("final_status_label")} for r in rows]
+    else:
+        settled = settle_submissions(
+            api, parent, rows, timeout=timeout,
+            interval=float(getattr(args, "settle_interval", SETTLE_INTERVAL) or SETTLE_INTERVAL))
+    by_number = {item["编号"]: item for item in settled}
+    repair_numbers = [item["编号"] for item in settled if item.get("status") in FIXABLE_STATUSES]
+    command = ""
+    if repair_numbers:
+        command = (f"python3 scripts/gsb_submit.py fix --parent {parent} "
+                   f"--range {','.join(str(n) for n in repair_numbers)} --execute --confirm FIX")
+    repair_results: list[dict] = []
+    if repair_numbers and getattr(args, "repair", False):
+        # 统一返修：整批提交完才走这一遍，锁定字段由 fix_one 按平台原值回填
+        wanted = set(repair_numbers)
+        by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+        for row in queue:
+            if row.get("编号") not in wanted:
+                continue
+            key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+            outcome = fix_one(api, parent, row, fields, fingerprint, execute=True,
+                              poll_timeout=timeout,
+                              require_review=not getattr(args, "skip_review", False),
+                              record=by_key.get(key))
+            repair_results.append(outcome)
+            print(json.dumps(outcome, ensure_ascii=False), flush=True)
+    return {"rows": settled,
+            "repair_queue": [{"编号": n, "平台状态": by_number[n].get("status_label")}
+                             for n in repair_numbers],
+            "repair_results": repair_results, "repair_command": command}
 
 
 def cmd_submit(args) -> None:
-    global _POLL_TIMEOUT
-    _POLL_TIMEOUT = args.poll_timeout
     parent = Path(args.parent).expanduser().resolve()
     api, _ = connect()
     schema = form_schema(api)
@@ -592,13 +741,11 @@ def cmd_submit(args) -> None:
     else:
         existing, keys = [], set()
 
-    # 默认不等质检：一条接一条往下提，提完统一 sync-status 看结论。
-    # 只有显式 --poll 才在每条之后等平台质检出结果。
-    poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
-    delay = max(0.0, float(getattr(args, "delay", 0.0) or 0.0))
-    rows = list(select_rows(parent, args))
-    results = []
-    for index, row in enumerate(rows):
+    # 默认不等质检：先探路，再按节拍一条接一条往下提，整批提完才统一看结论。
+    # 只有显式 --poll 才退回"提一条等一条"的旧口径。
+    results: list[dict] = []
+    queue: list[dict] = []
+    for row in select_rows(parent, args):
         if is_discarded(row):
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "数据状态是废弃，永不提交"})
             continue
@@ -614,19 +761,27 @@ def cmd_submit(args) -> None:
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "平台上已有同 Session 的记录"})
             continue
-        result = submit_one(api, parent, row, fields, fingerprint, schema, execute=args.execute,
-                            poll=poll,
-                            require_review=not getattr(args, "skip_review", False))
-        results.append(result)
-        print(json.dumps(result, ensure_ascii=False), flush=True)
-        delivered = bool(result.get("ok")) and not result.get("skipped") and not result.get("dry_run")
-        if args.execute and delivered and delay and index + 1 < len(rows):
-            time.sleep(delay)
+        if local_status(row):
+            # 已提交的记录冻结，不该占探路那一条
+            results.append({"编号": row.get("编号"), "ok": True,
+                            "skipped": f"本地已记提交状态 {local_status(row)}"})
+            continue
+        queue.append(row)
+    submitted, stopped = run_submit_queue(api, parent, fields, fingerprint, queue, args, results)
+    settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args)
+    probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "interval": getattr(args, "interval", SUBMIT_INTERVAL),
                   "will_submit": [r.get("编号") for r in results if r.get("ok") and not r.get("skipped") and not r.get("dry_run")],
                   "dry_run_rows": [r.get("编号") for r in results if r.get("dry_run")],
                   "skipped": [r for r in results if r.get("skipped")],
-                  "failed": [r for r in results if not r.get("ok")]})
+                  "failed": [r for r in results if not r.get("ok")],
+                  "probe": {k: probe.get(k) for k in ("编号", "ok", "id", "stage")} if probe else None,
+                  "stopped": stopped,
+                  "settle": settle["rows"],
+                  "repair_queue": settle["repair_queue"],
+                  "repair_results": settle["repair_results"],
+                  "repair_command": settle["repair_command"]})
 
 
 def cmd_sync_status(args) -> None:
@@ -652,70 +807,77 @@ def cmd_sync_status(args) -> None:
                   "platform_records": len(records), "updates": updates, "not_on_platform": unmatched})
 
 
+def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str, *,
+            execute: bool, poll_timeout: float = SETTLE_TIMEOUT, reupload: bool = False,
+            require_review: bool = True, record: dict | None = None) -> dict:
+    """返修一条：锁字段原样回填，轨迹与录屏默认沿用平台上已有的那份。"""
+    number = row.get("编号")
+    if record is None:
+        by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+        key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+        record = by_key.get(key)
+    if not record:
+        return {"编号": number, "ok": False, "stage": "locate", "detail": "平台上找不到这条记录"}
+    if record.get("status") not in FIXABLE_STATUSES:
+        return {"编号": number, "ok": True,
+                "skipped": f"平台状态是 {record.get('status_label') or record.get('status')}"}
+    status, detail = api.request("GET", f"{COLLECTION_PATH}/{record['id']}")
+    if status != 200:
+        return {"编号": number, "ok": False, "stage": "detail", "detail": field_errors(detail)}
+    data, problems, uploads = build_payload(row, fields)
+    problems.extend(R.validate_row(parent, row, require_review=require_review))
+    if problems:
+        return {"编号": number, "ok": False, "stage": "local-check", "problems": problems}
+    for key_name in LOCKED_ON_FIX:
+        if key_name in detail:
+            data[key_name] = detail[key_name]
+    for key_name in ATTACHMENT_KEYS + VIDEO_KEYS:
+        if not reupload and detail.get(key_name):
+            data[key_name] = detail[key_name]
+            uploads = [u for u in uploads if u["field_key"] != key_name]
+    entry = {"编号": number, "id": record["id"], "reupload": [u["field_key"] for u in uploads]}
+    if not execute:
+        return {**entry, "ok": True, "dry_run": True, "payload": data}
+    for item in uploads:
+        up_status, payload = upload_file(api, item)
+        if up_status != 200:
+            return {**entry, "ok": False, "stage": "upload", "detail": field_errors(payload)}
+        apply_upload(data, item, payload)
+    up_status, payload = api.request("PUT", f"{COLLECTION_PATH}/{record['id']}",
+                                     json_body={"data": data, "schema_fingerprint": fingerprint})
+    if up_status != 200:
+        append_journal(parent, {**entry, "stage": "fix", "status": up_status})
+        return {**entry, "ok": False, "stage": "fix", "status": up_status,
+                "detail": field_errors(payload)}
+    updated = poll_detail(api, record["id"], timeout=poll_timeout) if poll_timeout else payload
+    set_status(parent, number, status_text({**updated, "id": record["id"]}))
+    append_journal(parent, {**entry, "stage": "fix", "id": record["id"], "status": updated.get("status")})
+    return {**entry, "ok": True, "status": updated.get("status"),
+            "status_label": updated.get("status_label")}
+
+
 def cmd_fix(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     api, _ = connect()
     schema = form_schema(api)
     fields = schema.get("fields", [])
     fingerprint = schema.get("fingerprint")
-    records = platform_records(api)
-    by_key = {record_key(r): r for r in records if any(record_key(r))}
+    by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+    poll_timeout = 0.0 if args.no_poll else float(args.poll_timeout or 0)
+    interval = max(float(getattr(args, "interval", 0.0) or 0.0), 0.0)
     rows = list(select_rows(parent, args))
-    delay = max(0.0, float(getattr(args, "delay", 0.0) or 0.0))
     results = []
     for index, row in enumerate(rows):
-        number = row.get("编号")
         key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
-        record = by_key.get(key)
-        if not record:
-            results.append({"编号": number, "ok": False, "stage": "locate", "detail": "平台上找不到这条记录"})
-            continue
-        if record.get("status") not in FIXABLE_STATUSES:
-            results.append({"编号": number, "ok": True, "skipped": f"平台状态是 {record.get('status_label') or record.get('status')}"})
-            continue
-        status, detail = api.request("GET", f"{COLLECTION_PATH}/{record['id']}")
-        if status != 200:
-            results.append({"编号": number, "ok": False, "stage": "detail", "detail": field_errors(detail)})
-            continue
-        data, problems, uploads = build_payload(row, fields)
-        problems.extend(R.validate_row(parent, row,
-                                       require_review=not getattr(args, "skip_review", False)))
-        if problems:
-            results.append({"编号": number, "ok": False, "stage": "local-check", "problems": problems})
-            continue
-        # 锁字段原样回填；轨迹与录屏默认沿用平台上已有的那份，除非显式 --reupload
-        for key_name in LOCKED_ON_FIX:
-            if key_name in detail:
-                data[key_name] = detail[key_name]
-        for key_name in ATTACHMENT_KEYS + VIDEO_KEYS:
-            if not args.reupload and detail.get(key_name):
-                data[key_name] = detail[key_name]
-                uploads = [u for u in uploads if u["field_key"] != key_name]
-        entry = {"编号": number, "id": record["id"], "reupload": [u["field_key"] for u in uploads]}
-        if not args.execute:
-            results.append({**entry, "ok": True, "dry_run": True, "payload": data})
-            continue
-        for item in uploads:
-            up_status, payload = upload_file(api, item)
-            if up_status != 200:
-                results.append({**entry, "ok": False, "stage": "upload", "detail": field_errors(payload)})
-                break
-            apply_upload(data, item, payload)
-        else:
-            up_status, payload = api.request("PUT", f"{COLLECTION_PATH}/{record['id']}",
-                                             json_body={"data": data, "schema_fingerprint": fingerprint})
-            if up_status != 200:
-                results.append({**entry, "ok": False, "stage": "fix", "status": up_status,
-                                "detail": field_errors(payload)})
-                append_journal(parent, {**entry, "stage": "fix", "status": up_status})
-            else:
-                updated = poll_detail(api, record["id"], timeout=args.poll_timeout) if not args.no_poll else payload
-                set_status(parent, number, status_text({**updated, "id": record["id"]}))
-                results.append({**entry, "ok": True, "status": updated.get("status"),
-                                "status_label": updated.get("status_label")})
-                append_journal(parent, {**entry, "stage": "fix", "id": record["id"], "status": updated.get("status")})
-        if args.execute and delay and index + 1 < len(rows):
-            time.sleep(delay)
+        result = fix_one(api, parent, row, fields, fingerprint, execute=args.execute,
+                         poll_timeout=poll_timeout, reupload=getattr(args, "reupload", False),
+                         require_review=not getattr(args, "skip_review", False),
+                         record=by_key.get(key))
+        results.append(result)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        # 返修也是写操作，同样按节拍走，别并发猛提
+        if args.execute and interval and index + 1 < len(rows):
+            time.sleep(interval)
     C.print_json({"parent": str(parent), "execute": bool(args.execute), "results": results})
 
 
@@ -735,15 +897,24 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--execute", action="store_true")
         p.add_argument("--confirm", default="")
         p.add_argument("--poll-timeout", type=float, default=900)
+        p.add_argument("--interval", "--delay", dest="interval", type=float, default=SUBMIT_INTERVAL,
+                       help="两条建单之间的最小间隔秒数，默认 5 秒（平台有建单并发限流，--delay 是旧叫法）")
         p.add_argument("--poll", action="store_true",
-                       help="提交后等平台质检出结论再提下一条；默认不等，提完统一 sync-status")
+                       help="退回提一条等一条：每条建单后等平台质检出结论再提下一条；默认不等，整批提完统一收口")
         p.add_argument("--no-poll", action="store_true",
                        help="兼容旧参数；现在默认就不等质检")
-        p.add_argument("--delay", type=float, default=5.0,
-                       help="两条提交之间的间隔秒数，默认 5 秒")
         if name in ("preview", "submit", "fix"):
             p.add_argument("--skip-review", action="store_true",
                            help="跳过 GSB 理由逐句复核闸门，只在复核跑不动时用")
+        if name == "submit":
+            p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
+                           help="整批提完后等质检结论的上限秒数，默认 900")
+            p.add_argument("--settle-interval", type=float, default=SETTLE_INTERVAL,
+                           help="等质检结论的轮询间隔秒数，默认 20")
+            p.add_argument("--no-settle", action="store_true",
+                           help="提交完不等质检结论，直接结束，之后用 sync-status 回写")
+            p.add_argument("--repair", action="store_true",
+                           help="整批提交完等出结论后，对可返修的记录统一走一遍 fix")
         if name == "fix":
             p.add_argument("--reupload", action="store_true", help="轨迹与录屏也从本地文件重传")
     return parser
