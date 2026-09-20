@@ -19,8 +19,11 @@
 
 1. 先提一条探路：建单成功就说明链路是通的，失败了直接停下报用户；
 2. 探路通了就按 --interval（默认 5 秒）一条条提完剩下的，提交过程中不等质检结论；
-3. 整批提完再统一等结论（--settle-timeout，默认 900 秒）回写 提交状态，
-   然后统一收返修队列；加 --repair 才当场对可返修的记录走一遍 fix。
+3. 整批提完再统一收口：等结论（--settle-timeout，默认 900 秒）→ 统一核查这一批
+   （通过 / 可返修 / 不可返修 / 未出结论，写回 提交状态）→ 统一处理返修：
+   可返修的自动走 fix，返修完再核查一遍；规则 A / C / P1 / P3 / T2 / T3 与已废弃的
+   不可返修，只报出来等人工。不想自动返修加 --no-repair，多轮返修用 --repair-rounds。
+   只有这一批还没提完就退出来时，事后用 `audit` 再补一次核查与返修。
 """
 
 from __future__ import annotations
@@ -81,6 +84,15 @@ REASON_MIN_CHARS = 60
 
 TERMINAL_STATUSES = {"QC_PASSED", "PENDING_FIX", "REJECTED", "REJECT", "QC_FAILED", "FAILED", "CANCELLED", "DISCARDED"}
 FIXABLE_STATUSES = {"PENDING_FIX", "REJECTED", "REJECT"}
+PASSED_STATUSES = {"QC_PASSED"}
+DISCARDED_STATUSES = {"DISCARDED", "CANCELLED", "QC_FAILED", "FAILED"}
+# 质检规则码与可返修性（平台前端文案，见 references/solo-qa-gsb-submit-api.md）。
+# 不可返修的规则自动 fix 没有意义：改哪几列都过不了，只能换题或重跑。
+# 边界要挤掉下划线：qc_risk_flag 里的 MEMORY_CHEAT 不能被当成规则 C
+RULE_RE = re.compile(r"(?<![A-Za-z0-9_])(A|C|P[1-3]|G(?:1[01]|[1-9])|T[1-5])(?![0-9A-Za-z_])")
+UNFIXABLE_RULES = {"A", "C", "P1", "P2", "P3", "T2", "T3"}
+FIXABLE_RULES = {"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11",
+                 "T1", "T4", "T5"}
 RETRY_METHODS = {"GET", "PUT", "DELETE"}
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # 网关实测抖动明显（约一半请求直接 SSL EOF），只读请求多给几次重试；
@@ -454,6 +466,86 @@ def status_text(record: dict) -> str:
     return f"已提交 #{record.get('id')}（{label}）"
 
 
+def rule_codes(record: dict) -> list[str]:
+    """平台这条记录命中的质检规则码（`qc_hit_rule` 形如 G5、T2，可能是组合）。"""
+    text = " ".join(str(record.get(key) or "")
+                    for key in ("qc_hit_rule", "qc_hit_rule_label", "qc_risk_flag"))
+    return sorted(set(RULE_RE.findall(text)))
+
+
+def record_category(record: dict | None) -> str:
+    """平台一条记录归到哪一类：通过 / 可返修 / 不可返修 / 未出结论 / 还没提交。"""
+    if not record:
+        return "还没提交"
+    status = str(record.get("status") or "")
+    if status in PASSED_STATUSES:
+        return "通过"
+    rule_hit = rule_codes(record)
+    if status in FIXABLE_STATUSES:
+        # 规则 A / C / P1 / P3 / T2 / T3 判下来就是不能改的，改哪几列都过不了
+        return "不可返修" if any(code in UNFIXABLE_RULES for code in rule_hit) else "可返修"
+    if status in DISCARDED_STATUSES:
+        return "不可返修"
+    return "未出结论"
+
+
+def failing_checks(api: Api, record_id: int, *, limit: int = 8) -> list[dict]:
+    """平台详情里没过的那几条检查：核查报告要给出"到底哪一条不符"。"""
+    status, detail = api.request("GET", f"{COLLECTION_PATH}/{record_id}")
+    if status != 200:
+        return []
+    checks = detail.get("qc_checks") or []
+    out = []
+    for check in checks:
+        if check.get("passed") or str(check.get("conclusion") or "").upper() in ("", "PASS"):
+            continue
+        out.append({"检查": check.get("check_name") or check.get("check_key"),
+                    "侧": check.get("side_label") or check.get("side") or "",
+                    "结论": check.get("conclusion"),
+                    "说明": check.get("summary") or check.get("detail") or ""})
+    if len(out) > limit:
+        out = out[:limit] + [{"检查": f"…还有 {len(out) - limit} 条", "侧": "", "结论": "", "说明": ""}]
+    return out
+
+
+def audit_report(by_key: dict, rows: list[dict], *, write_status: bool = False,
+                 parent: Path | None = None, api: Api | None = None) -> dict:
+    """统一核查这一批：按平台结论把每条归类，附规则码与平台小结。
+
+    本地标了「废弃」的记录不参与返修，但照样列出来（平台上可能还挂着待返修），
+    这样核对时不会以为整批都干净。没过质检的记录再读一次详情，把不符的具体检查项
+    列出来（平台是按这些分项判的，光看一个规则码不知道要改哪）。
+    """
+    items = []
+    for row in rows:
+        key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+        record = by_key.get(key)
+        discarded = is_discarded(row)
+        item = {"编号": row.get("编号"), "folder": str(row.get("子文件夹名称") or ""),
+                "分类": "本地废弃" if discarded else record_category(record)}
+        if record:
+            item.update({
+                "id": record.get("id"), "平台状态": record.get("status_label") or record.get("status"),
+                "规则": "、".join(rule_codes(record)) or "无",
+                "规则说明": record.get("qc_hit_rule_label") or "",
+                "质检小结": record.get("qc_summary") or "",
+                "需人工复核": bool(record.get("qc_needs_review")),
+                "git 核验": record.get("git_check_state") or "",
+                "版本": record.get("current_version"),
+            })
+            if write_status and parent is not None and not discarded:
+                set_status(parent, row.get("编号"), status_text(record))
+            if api is not None and item["分类"] in ("可返修", "不可返修", "本地废弃"):
+                item["不符项"] = failing_checks(api, record["id"])
+        if discarded:
+            item["废弃原因"] = str(row.get("数据状态") or "")
+        items.append(item)
+    groups = {name: [item for item in items if item["分类"] == name]
+              for name in ("通过", "可返修", "不可返修", "未出结论", "本地废弃", "还没提交")}
+    return {"合计": len(items), "分类计数": {k: len(v) for k, v in groups.items() if v},
+            "明细": items, "分类": groups}
+
+
 def poll_detail(api: Api, record_id: int, *, timeout: float = 900, interval: float = 20) -> dict:
     deadline = time.time() + timeout
     while True:
@@ -703,50 +795,102 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     return submitted, ""
 
 
+def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
+                  rows: list[dict], report: dict, args) -> tuple[list[dict], list[dict]]:
+    """统一处理返修：可返修的走一遍 fix，返修完再核查一遍，还打回就再来一轮。
+
+    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）不试 fix，原样留给人处理。
+    """
+    rounds = max(0, int(getattr(args, "repair_rounds", 1) or 0))
+    per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
+    skip_settle = (getattr(args, "no_settle", False) or getattr(args, "no_poll", False)
+                   or per_row_poll)
+    # 返修后等不等新结论：跟整批收口同一套开关，逐条等过的用 --poll-timeout
+    poll_timeout = float(getattr(args, "poll_timeout", SETTLE_TIMEOUT) or 0) if per_row_poll \
+        else (0.0 if skip_settle else float(getattr(args, "settle_timeout", SETTLE_TIMEOUT) or 0))
+    require_review = not getattr(args, "skip_review", False)
+    outcomes: list[dict] = []
+    history: list[dict] = []
+    for round_no in range(1, rounds + 1):
+        queue = report["分类"]["可返修"]
+        if not queue:
+            break
+        numbers = {item["编号"] for item in queue}
+        by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+        print(json.dumps({"返修轮次": round_no, "返修编号": sorted(numbers)}, ensure_ascii=False),
+              flush=True)
+        for row in rows:
+            if row.get("编号") not in numbers:
+                continue
+            key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+            outcome = fix_one(api, parent, row, fields, fingerprint, execute=True,
+                              poll_timeout=poll_timeout, require_review=require_review,
+                              reupload=getattr(args, "reupload", False),
+                              record=by_key.get(key))
+            outcome["轮次"] = round_no
+            outcomes.append(outcome)
+            print(json.dumps(outcome, ensure_ascii=False), flush=True)
+        # 返修是写操作，一轮整批走完再核查，不在两轮中间穿插
+        by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+        report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
+        history.append({"轮次": round_no, "分类计数": report["分类计数"]})
+    return outcomes, history
+
+
 def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: str,
-                      queue: list[dict], submitted: list[dict], args) -> dict:
-    """提交完再统一等结论、统一收返修队列；提交过程中不穿插返修。"""
-    empty = {"rows": [], "repair_queue": [], "repair_results": [], "repair_command": ""}
-    if not args.execute or not submitted:
+                      queue: list[dict], submitted: list[dict], args, *,
+                      rows: list[dict] | None = None) -> dict:
+    """整批提交完的统一收口：等结论 → 统一核查 → 统一处理返修 → 再核查。
+
+    核查范围是这一批的全部记录（`rows`），不只是这次刚建的单：结论晚到的、
+    之前提过没管的老记录一起看，才不会漏掉要返修的那几条。
+    """
+    rows = list(rows if rows is not None else queue)
+    empty = {"rows": [], "repair_queue": [], "repair_results": [], "repair_command": "",
+             "核查": {"合计": 0, "分类计数": {}, "明细": [], "分类": {}}, "返修轮次": [],
+             "需要人工处理": [], "本地废弃": []}
+    if not args.execute or not (submitted or rows):
         return empty
-    rows = [r for r in submitted if r.get("id")]
+    fresh = [r for r in submitted if r.get("id")]
     per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
     skip_settle = (getattr(args, "no_settle", False) or getattr(args, "no_poll", False)
                    or per_row_poll)  # 逐条等过了就不用再整批等一遍
     timeout = 0.0 if skip_settle else float(getattr(args, "settle_timeout", SETTLE_TIMEOUT) or 0)
-    if per_row_poll:
-        # 旧口径：结论在每条提完之后就拿到了，直接收编，不再多读一轮详情
-        settled = [{"编号": r.get("编号"), "id": r.get("id"), "status": r.get("final_status"),
-                    "status_label": r.get("final_status_label")} for r in rows]
+    if fresh:
+        if per_row_poll:
+            # 旧口径：结论在每条提完之后就拿到了，直接收编，不再多读一轮详情
+            settled = [{"编号": r.get("编号"), "id": r.get("id"), "status": r.get("final_status"),
+                        "status_label": r.get("final_status_label")} for r in fresh]
+        else:
+            settled = settle_submissions(
+                api, parent, fresh, timeout=timeout,
+                interval=float(getattr(args, "settle_interval", SETTLE_INTERVAL) or SETTLE_INTERVAL))
     else:
-        settled = settle_submissions(
-            api, parent, rows, timeout=timeout,
-            interval=float(getattr(args, "settle_interval", SETTLE_INTERVAL) or SETTLE_INTERVAL))
-    by_number = {item["编号"]: item for item in settled}
-    repair_numbers = [item["编号"] for item in settled if item.get("status") in FIXABLE_STATUSES]
+        settled = []
+    # 统一核查：按平台结论把这一批归到 通过 / 可返修 / 不可返修 / 未出结论
+    by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+    report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
+    outcomes, history = [], []
+    if not getattr(args, "no_repair", False):
+        outcomes, history = repair_rounds(api, parent, fields, fingerprint, rows, report, args)
+        if outcomes:
+            by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+            report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
+    repair_numbers = [item["编号"] for item in report["分类"]["可返修"]]
     command = ""
     if repair_numbers:
         command = (f"python3 scripts/gsb_submit.py fix --parent {parent} "
                    f"--range {','.join(str(n) for n in repair_numbers)} --execute --confirm FIX")
-    repair_results: list[dict] = []
-    if repair_numbers and getattr(args, "repair", False):
-        # 统一返修：整批提交完才走这一遍，锁定字段由 fix_one 按平台原值回填
-        wanted = set(repair_numbers)
-        by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
-        for row in queue:
-            if row.get("编号") not in wanted:
-                continue
-            key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
-            outcome = fix_one(api, parent, row, fields, fingerprint, execute=True,
-                              poll_timeout=timeout,
-                              require_review=not getattr(args, "skip_review", False),
-                              record=by_key.get(key))
-            repair_results.append(outcome)
-            print(json.dumps(outcome, ensure_ascii=False), flush=True)
     return {"rows": settled,
-            "repair_queue": [{"编号": n, "平台状态": by_number[n].get("status_label")}
-                             for n in repair_numbers],
-            "repair_results": repair_results, "repair_command": command}
+            "repair_queue": [{"编号": item["编号"], "平台状态": item.get("平台状态"),
+                              "规则": item.get("规则"), "规则说明": item.get("规则说明")}
+                             for item in report["分类"]["可返修"]],
+            "repair_results": outcomes, "repair_command": command,
+            "核查": {"合计": report["合计"], "分类计数": report["分类计数"],
+                     "明细": report["明细"]},
+            "需要人工处理": report["分类"]["不可返修"] + report["分类"]["未出结论"],
+            "本地废弃": report["分类"]["本地废弃"],
+            "返修轮次": history}
 
 
 def cmd_submit(args) -> None:
@@ -798,7 +942,9 @@ def cmd_submit(args) -> None:
             continue
         queue.append(row)
     submitted, stopped = run_submit_queue(api, parent, fields, fingerprint, queue, args, results)
-    settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args)
+    # 统一收口在整批提交完之后：核查整批结论，再统一处理需要返修的那几条
+    settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args,
+                               rows=rows)
     probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
@@ -809,8 +955,12 @@ def cmd_submit(args) -> None:
                   "probe": {k: probe.get(k) for k in ("编号", "ok", "id", "stage")} if probe else None,
                   "stopped": stopped,
                   "settle": settle["rows"],
+                  "核查": settle["核查"],
                   "repair_queue": settle["repair_queue"],
                   "repair_results": settle["repair_results"],
+                  "返修轮次": settle["返修轮次"],
+                  "需要人工处理": settle["需要人工处理"],
+                  "本地废弃": settle.get("本地废弃", []),
                   "repair_command": settle["repair_command"]})
 
 
@@ -820,7 +970,10 @@ def cmd_sync_status(args) -> None:
     records = platform_records(api)
     by_key = {record_key(r): r for r in records if any(record_key(r))}
     updates, unmatched = [], []
-    for row in select_rows(parent, args):
+    rows = select_rows(parent, args)
+    if args.execute:
+        ensure_status_column(parent)
+    for row in rows:
         key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
         record = by_key.get(key)
         if not record:
@@ -830,11 +983,61 @@ def cmd_sync_status(args) -> None:
         if local_status(row) == text:
             continue
         if args.execute:
-            ensure_status_column(parent)
             set_status(parent, row.get("编号"), text)
         updates.append({"编号": row.get("编号"), "提交状态": text})
+    report = audit_report(by_key, rows, write_status=False, api=api)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
-                  "platform_records": len(records), "updates": updates, "not_on_platform": unmatched})
+                  "platform_records": len(records), "updates": updates, "not_on_platform": unmatched,
+                  "核查": {"合计": report["合计"], "分类计数": report["分类计数"]},
+                  "可返修": [{"编号": item["编号"], "规则": item.get("规则"),
+                              "规则说明": item.get("规则说明")}
+                             for item in report["分类"]["可返修"]],
+                  "不可返修": report["分类"]["不可返修"],
+                  "未出结论": [item["编号"] for item in report["分类"]["未出结论"]]})
+
+
+def cmd_audit(args) -> None:
+    """统一核查并处理这一批需要返修的数据。
+
+    整批提交完之后跑一次（`submit` 也会在末尾自动走同一套）：把平台结论收下来分成
+    通过 / 可返修 / 不可返修 / 未出结论，可返修的统一走 fix，返修完再核查一遍；
+    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）只报出来等人工决定换题还是重跑。
+    默认 dry-run，加 --execute --confirm AUDIT 才写平台与本地 提交状态。
+    """
+    parent = Path(args.parent).expanduser().resolve()
+    api, _ = connect()
+    rows = select_rows(parent, args)
+    if not rows:
+        C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": 0,
+                      "提示": "结果表是空的，先写表再核查"})
+        return
+    by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+    report = audit_report(by_key, rows, write_status=bool(args.execute), parent=parent, api=api)
+    fixable_rows = [row for row in rows if not is_discarded(row)]
+    outcomes, history = [], []
+    if args.execute and not args.no_repair:
+        schema = form_schema(api)
+        fields = schema.get("fields", [])
+        fingerprint = schema.get("fingerprint")
+        # 返修只在未废弃的记录里走：废弃的是人已经判过要换的，不再动平台上的那份
+        outcomes, history = repair_rounds(api, parent, fields, fingerprint, fixable_rows,
+                                          report, args)
+        if outcomes:
+            by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
+            report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
+    repair_numbers = [item["编号"] for item in report["分类"]["可返修"]]
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "核查": {"合计": report["合计"], "分类计数": report["分类计数"],
+                           "明细": report["明细"]},
+                  "返修结果": outcomes, "返修轮次": history,
+                  "可返修": repair_numbers,
+                  "不可返修（人工处理）": report["分类"]["不可返修"],
+                  "本地废弃": report["分类"]["本地废弃"],
+                  "未出结论": [item["编号"] for item in report["分类"]["未出结论"]],
+                  "还没提交": [item["编号"] for item in report["分类"]["还没提交"]],
+                  "fix_command": (f"python3 scripts/gsb_submit.py fix --parent {parent} "
+                                  f"--range {','.join(str(n) for n in repair_numbers)} "
+                                  "--execute --confirm FIX") if repair_numbers else ""})
 
 
 def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str, *,
@@ -920,7 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("login")
     sub.add_parser("probe")
 
-    for name in ("preview", "submit", "sync-status", "fix"):
+    for name in ("preview", "submit", "sync-status", "fix", "audit"):
         p = sub.add_parser(name)
         p.add_argument("--parent", required=True)
         p.add_argument("--range", default="")
@@ -933,18 +1136,24 @@ def build_parser() -> argparse.ArgumentParser:
                        help="退回提一条等一条：每条建单后等平台质检出结论再提下一条；默认不等，整批提完统一收口")
         p.add_argument("--no-poll", action="store_true",
                        help="兼容旧参数；现在默认就不等质检")
-        if name in ("preview", "submit", "fix"):
+        if name in ("preview", "submit", "fix", "audit"):
             p.add_argument("--skip-review", action="store_true",
                            help="跳过 GSB 理由逐句复核闸门，只在复核跑不动时用")
-        if name == "submit":
+        if name in ("submit", "audit"):
             p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
                            help="整批提完后等质检结论的上限秒数，默认 900")
             p.add_argument("--settle-interval", type=float, default=SETTLE_INTERVAL,
                            help="等质检结论的轮询间隔秒数，默认 20")
+            p.add_argument("--no-repair", action="store_true",
+                           help="只核查不返修：可返修的列出来，之后自己跑 fix")
+            p.add_argument("--repair-rounds", type=int, default=1,
+                           help="统一返修最多走几轮（每轮返修完再核查一遍），默认 1")
+        if name == "submit":
             p.add_argument("--no-settle", action="store_true",
                            help="提交完不等质检结论，直接结束，之后用 sync-status 回写")
             p.add_argument("--repair", action="store_true",
-                           help="整批提交完等出结论后，对可返修的记录统一走一遍 fix")
+                           help="兼容旧参数：整批提交完统一处理返修现在默认就做，"
+                                "要关掉用 --no-repair")
         if name == "fix":
             p.add_argument("--reupload", action="store_true", help="轨迹与录屏也从本地文件重传")
     return parser
@@ -953,12 +1162,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     if getattr(args, "execute", False):
-        expect = {"submit": "SUBMIT", "fix": "FIX"}.get(args.command)
+        expect = {"submit": "SUBMIT", "fix": "FIX", "audit": "AUDIT"}.get(args.command)
         if expect and args.confirm != expect:
             C.die(f"{args.command} --execute 需要 --confirm {expect}")
     try:
         handlers = {"login": cmd_login, "probe": cmd_probe, "preview": cmd_preview,
-                    "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix}
+                    "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix,
+                    "audit": cmd_audit}
         handlers[args.command](args)
     except GsbSubmitError as exc:
         C.die(str(exc))

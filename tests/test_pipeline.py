@@ -1163,8 +1163,10 @@ class _FakeApi:
             return 201, {"id": 3000 + len(self.creates), "status": "QC_WAITING",
                          "status_label": "质检中"}
         if method == "PUT" and path.startswith(SUB.COLLECTION_PATH):
-            return 200, {"id": int(path.rsplit("/", 1)[1]), "status": "QC_PASSED",
-                         "status_label": "质检通过"}
+            record_id = int(path.rsplit("/", 1)[1])
+            # 返修重新质检：替身按"改完就通过"处理，真实平台要等一轮质检
+            self.detail_status[record_id] = "QC_PASSED"
+            return 200, {"id": record_id, "status": "QC_PASSED", "status_label": "质检通过"}
         if method == "GET" and path.startswith(SUB.COLLECTION_PATH + "/"):
             record_id = int(path.rsplit("/", 1)[1])
             status = self.detail_status.get(record_id, "QC_PASSED")
@@ -1202,7 +1204,8 @@ def _submit_batch_env(tmp_path: Path, monkeypatch, numbers=(1, 2, 3)):
 def _submit_args(**override) -> types.SimpleNamespace:
     base = dict(execute=True, interval=SUB.SUBMIT_INTERVAL, skip_review=True,
                 settle_timeout=0.0, settle_interval=0.0, no_settle=True, repair=False,
-                poll=False, no_poll=False, poll_timeout=900.0)
+                poll=False, no_poll=False, poll_timeout=900.0,
+                no_repair=False, repair_rounds=1)
     base.update(override)
     return types.SimpleNamespace(**base)
 
@@ -1248,7 +1251,9 @@ def test_submit_poll_flag_keeps_the_one_by_one_wait(tmp_path: Path, monkeypatch)
     assert stopped == "" and len(submitted) == 3
     detail_reads = [path for _, path in api.calls if path.startswith(SUB.COLLECTION_PATH + "/")]
     assert len(detail_reads) == 3
-    settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
+    # 这条只看逐条等的口径：返修统一处理另有测试，这里关掉
+    settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted,
+                                   _submit_args(poll=True, poll_timeout=30.0, no_repair=True))
     assert [item["编号"] for item in settle["repair_queue"]] == [2]
     statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
     assert "待返修" in statuses[2]
@@ -1265,24 +1270,113 @@ def test_submit_delay_is_an_alias_of_interval() -> None:
 
 
 def test_submit_settles_and_queues_repairs_at_the_end(tmp_path: Path, monkeypatch) -> None:
-    """整批提完再统一等结论：回写本地状态，把待返修的收成一条队列。"""
+    """整批提完再统一核查：回写本地状态，可返修的当场统一处理掉。"""
     parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
     api = _FakeApi(detail_status={3002: "PENDING_FIX", 3003: "QC_PASSED"})
     results: list[dict] = []
     args = _submit_args(no_settle=False, settle_timeout=60.0)
     submitted, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
     settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
+    # 统一返修默认就做：可返修的第 2 条当场修掉，返修完再核查一遍
+    assert [item["编号"] for item in settle["repair_results"]] == [2]
+    assert settle["repair_results"][0]["ok"] is True
+    assert settle["repair_queue"] == []
+    assert any(method == "PUT" for method, _ in api.calls)
+    assert settle["核查"]["分类计数"]["通过"] == 3
+    statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
+    assert "质检通过" in statuses[3]
+
+
+def test_submit_no_repair_only_audits(tmp_path: Path, monkeypatch) -> None:
+    """--no-repair 只核查不返修：可返修的列出来，附上可直接执行的 fix 命令。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(detail_status={3002: "PENDING_FIX"})
+    results: list[dict] = []
+    args = _submit_args(no_settle=False, settle_timeout=60.0, no_repair=True)
+    submitted, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
+    assert settle["repair_results"] == []
     assert [item["编号"] for item in settle["repair_queue"]] == [2]
     assert "--range 2" in settle["repair_command"]
-    assert settle["repair_results"] == []
-    statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
-    assert "待返修" in statuses[2] and "质检通过" in statuses[3]
-    # 统一返修只在显式 --repair 时当场走一遍
-    repaired = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted,
-                                     _submit_args(no_settle=False, settle_timeout=0.0, repair=True))
-    assert [item["编号"] for item in repaired["repair_results"]] == [2]
-    assert repaired["repair_results"][0]["ok"] is True
-    assert any(method == "PUT" for method, _ in api.calls)
+    assert not any(method == "PUT" for method, _ in api.calls)
+    assert settle["核查"]["分类计数"] == {"通过": 2, "可返修": 1}
+
+
+def test_record_category_splits_fixable_and_not() -> None:
+    """规则码决定能不能返修：G 类能修，A / C / P / T2 / T3 只能人工换题或重跑。"""
+    def rec(**override):
+        base = {"status": "PENDING_FIX", "status_label": "待返修", "qc_hit_rule": "",
+                "qc_hit_rule_label": "", "qc_risk_flag": ""}
+        base.update(override)
+        return base
+
+    assert SUB.record_category(rec(status="QC_PASSED")) == "通过"
+    assert SUB.record_category(rec(qc_hit_rule="G5", qc_hit_rule_label="GSB 规则 G5 · 理由不合格")) == "可返修"
+    assert SUB.record_category(rec(qc_hit_rule="T2", qc_hit_rule_label="轨迹规则 T2 · memory 作弊",
+                                   qc_risk_flag="MEMORY_CHEAT")) == "不可返修"
+    assert SUB.record_category(rec(qc_hit_rule="C")) == "不可返修"
+    assert SUB.record_category(rec(status="DISCARDED")) == "不可返修"
+    assert SUB.record_category(rec(status="QC_WAITING", status_label="质检中")) == "未出结论"
+    assert SUB.record_category(None) == "还没提交"
+    # qc_risk_flag 里的 MEMORY_CHEAT 不能被当成规则 C
+    assert SUB.rule_codes(rec(qc_hit_rule="T2", qc_risk_flag="MEMORY_CHEAT")) == ["T2"]
+
+
+class _CheckApi:
+    """只用于核查的替身：详情里带上没过的那几条检查。"""
+
+    def request(self, method: str, path: str, *, json_body=None, multipart=None, tries=None):
+        if method == "GET" and path.startswith(SUB.COLLECTION_PATH + "/"):
+            return 200, {"id": int(path.rsplit("/", 1)[1]), "qc_checks": [
+                {"check_name": "本地规则", "conclusion": "PASS", "passed": True, "summary": "全部通过"},
+                {"check_name": "第一次跑（A） · 严禁 memory 作弊", "side_label": "第一次跑（A）",
+                 "conclusion": "REJECT", "passed": False, "summary": "模型自述早就知道这个项目"},
+            ]}
+        return 200, {}
+
+
+def test_audit_report_groups_batch_and_lists_failing_checks(tmp_path: Path, monkeypatch) -> None:
+    """核查报告：分成通过 / 可返修 / 不可返修 / 本地废弃，并给出不符的具体检查项。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    api = _CheckApi()
+    by_key = {
+        ("sid-a1", "sid-b1"): {"id": 3001, "status": "QC_PASSED", "status_label": "质检通过"},
+        ("sid-a2", "sid-b2"): {"id": 3002, "status": "PENDING_FIX", "status_label": "待返修",
+                               "qc_hit_rule": "T2", "qc_hit_rule_label": "轨迹规则 T2 · memory 作弊",
+                               "qc_summary": "第一次跑（A）：模型自述早就知道这个项目"},
+        ("sid-a3", "sid-b3"): {"id": 3003, "status": "PENDING_FIX", "status_label": "待返修",
+                               "qc_hit_rule": "G5", "qc_hit_rule_label": "GSB 规则 G5 · 理由不合格"},
+    }
+    rows[1] = dict(rows[1], **{"数据状态": "废弃（平台质检 T2 不可返修）"})
+    report = SUB.audit_report(by_key, rows, api=api)
+    assert report["分类计数"] == {"通过": 1, "可返修": 1, "本地废弃": 1}
+    assert report["分类"]["可返修"][0]["编号"] == 3
+    bad = report["分类"]["本地废弃"][0]
+    assert bad["编号"] == 2 and bad["规则"] == "T2"
+    assert bad["不符项"][0]["检查"].endswith("严禁 memory 作弊")
+    assert bad["废弃原因"].startswith("废弃")
+
+
+def test_repair_rounds_skips_unrepairable_records(tmp_path: Path, monkeypatch) -> None:
+    """不可返修的（T2 这类）一个 PUT 都不许发，原样留给人处理。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+    report = {"分类": {"可返修": [], "不可返修": [{"编号": 3}], "本地废弃": [],
+                      "未出结论": [], "还没提交": []}}
+    monkeypatch.setattr(SUB, "fix_one",
+                        lambda *a, **k: pytest.fail("不可返修的记录不该走 fix"))
+    outcomes, history = SUB.repair_rounds(_FakeApi(), parent, GSB_FIELDS, "fp", rows,
+                                          report, _submit_args())
+    assert outcomes == [] and history == []
+
+
+def test_audit_command_is_dry_run_by_default() -> None:
+    args = SUB.build_parser().parse_args(["audit", "--parent", "x"])
+    assert args.execute is False and args.no_repair is False and args.repair_rounds == 1
+    args = SUB.build_parser().parse_args(["submit", "--parent", "x", "--no-repair",
+                                          "--repair-rounds", "3"])
+    assert args.no_repair is True and args.repair_rounds == 3
+    # --repair 是旧参数，仍然接受（现在默认就返修）
+    assert SUB.build_parser().parse_args(["submit", "--parent", "x", "--repair"]).repair is True
 
 
 def test_submit_status_column_is_appended_and_updated(tmp_path: Path) -> None:

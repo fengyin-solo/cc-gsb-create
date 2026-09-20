@@ -138,11 +138,50 @@
 | G8 | 运行录屏缺失 | 是 |
 | G9 | A 与 B 的 SessionID 相同 | 是 |
 | G10 | GSB 理由与已有数据重复 | 是 |
+| G11 | 两次跑的改动量都够不上本期难度 | 是 |
 | T1 | 轨迹文件不是有效的 CC / Codex 会话记录 | 是 |
 | T2 | 轨迹中检出违规操作（技能、记忆、外部资料不当使用） | 否 |
 | T3 | 轨迹中出现质检标准或评分模板，属标准外泄 | 否 |
 | T4 | 一次跑提交了多个轨迹文件 | 是 |
 | T5 | 本期只收首轮，轨迹里真人输入超过一轮 | 是 |
+
+实测（2026-09-20，帐号 gonghao 名下 97 条记录）：平台在列表与详情里给的是
+`qc_hit_rule`（规则码，如 `T2`）、`qc_hit_rule_label`（如 `轨迹规则 T2 · memory 作弊`）、
+`qc_conclusion`（`PASS` / `REJECT`）、`qc_summary`（质检人写的一句话）、
+`qc_risk_flag`（如 `MEMORY_CHEAT`）、`qc_needs_review`；
+详情里还有 `qc_checks[]`，每条带 `check_name` / `conclusion` / `passed` / `summary`，
+没过的是哪一项一眼能看到——**别从 `qc_risk_flag` 里抠规则码**，
+`MEMORY_CHEAT` 里那个下划线后面的 C 不是规则 C。
+
+### 统一核查与返修（提交完之后）
+
+整批数据提完之后要统一收口，不要提一条处理一条：同一道题被打回会带倒同仓库的近似题
+（`QC_CASCADE_DISCARD`），等整批结论都回来再一起判更准。`submit` 在末尾自动做这件事，
+事后补跑用 `audit`：
+
+```bash
+python3 scripts/gsb_submit.py audit --parent "$PARENT"                     # 只读核查
+python3 scripts/gsb_submit.py audit --parent "$PARENT" --execute --confirm AUDIT
+python3 scripts/gsb_submit.py audit --parent "$PARENT" --no-repair         # 只核查不返修
+python3 scripts/gsb_submit.py audit --parent "$PARENT" --repair-rounds 2   # 最多返修两轮
+```
+
+1. **核查**：把这一批（按 `--range`，不写就是整批）在平台上的结论按 `a_session_id` /
+   `b_session_id` 对上，回写 `提交状态`，归成四类并列出规则码、规则说明、质检小结与不符项：
+
+| 分类 | 判据 | 处理 |
+|---|---|---|
+| 通过 | `status=QC_PASSED` | 不动 |
+| 可返修 | `PENDING_FIX` / `REJECTED`，且规则码不是不可返修的 | 统一走 `fix`，返修完再核查一遍 |
+| 不可返修 | 规则码 A / C / P1 / P3 / T2 / T3，或平台状态是 `DISCARDED` / `CANCELLED` / `QC_FAILED` | 不发 PUT，列出来等人工：换题、重跑轨迹或就地放弃 |
+| 未出结论 | 还在 `QC_WAITING` / `QC_RUNNING`，或平台上找不到这条 | 之后再跑一次 `audit` |
+
+2. **返修**：`可返修` 的一条条 `PUT`（锁字段按平台原值回填，轨迹与录屏默认沿用平台上那份），
+   每条返修完等新结论（`--settle-timeout`，逐条等过的用 `--poll-timeout`），
+   整轮走完再核查一遍；还有可返修的就按 `--repair-rounds` 再来一轮（默认 1 轮）。
+   本地闸门没过的记录会带着问题清单返回（`stage=local-check`），要先改本地内容再返修。
+3. **本地废弃的记录不参与返修**，但照样列在核查报告的 `本地废弃` 里——平台上可能还挂着
+   待返修，核对时别以为整批都干净。
 
 ## 本 skill 的提交方案
 
@@ -157,6 +196,7 @@ python3 scripts/gsb_submit.py probe                                   # 只读�
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5  # 组装 + 本地校验 + 列上传清单，不写平台
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1    # dry-run
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 --execute --confirm SUBMIT
+python3 scripts/gsb_submit.py audit   --parent "$PARENT" --execute --confirm AUDIT  # 核查 + 处理返修
 python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
@@ -177,13 +217,11 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
       **不需要等出质检结论**再提下一条；中间连续 3 条建不上就停下报用户。
       建单只发一次，只有平台明确回 429（限流）才退避 15/30/45 秒重投，重投不会产生重复记录。
       要退回提一条等一条的旧口径就加 `--poll`；`--delay` 是 `--interval` 的旧叫法，两者同义。
-   3. **整批提完再统一收口**：这时才等质检结论（`--settle-timeout`，默认 900 秒）
-      并回写 `提交状态`；然后把被打回的收成一条返修队列，打印出可直接执行的
-      `fix --range <编号,...>` 命令。加 `--repair` 就当场对可返修的记录统一走一遍 fix；
-      不想等结论用 `--no-settle`，之后用 `sync-status` 补。
-3. `sync-status` 拉平台列表刷新本地 `提交状态`，被打回的用 `fix` 按平台点名的那几列改写后重提。
-   返修统一在整批提交之后做，不要在提交过程中穿插：同一道题被打回会带倒同仓库的近似题
-   （`QC_CASCADE_DISCARD`），等整批的结论都回来再一起判更准。
+   3. **整批提完再统一收口**：这时才等质检结论（`--settle-timeout`，默认 900 秒）、
+      统一核查、并统一处理返修（见上一节）。不想等结论用 `--no-settle`，加 `--no-repair`
+      只核查不返修；`--repair` 是旧参数，现在默认就做。
+3. `sync-status` 拉平台列表刷新本地 `提交状态` 并打印分类计数；`audit` 是完整的
+   "核查 + 处理返修"入口，提交完之后拿不准、或结论晚到，都跑它。
 
 写表约定：`提交状态` 是本地列，第一次提交时由脚本按表头自动补在最右侧（`数据状态` 与
 `更新时间` 的位置不动）。`数据状态` 标了「废弃」的记录永不提交。
