@@ -1,5 +1,24 @@
 # 变更记录
 
+## 2026-09-21 多项目批量改成共享额度叠着跑
+
+- 病根：`gsb_batch.py` 原来一个项目整条走完（跑题 → 推送 → 补录屏 → 事实卡）才起下一个。
+  实测 cc-01685 只剩 1 侧在重试（撞限流反复重排）时，6 个额度里 5 个空转，
+  后面 cc-01709 的 40 侧干等了一个多小时。
+- 口径：`--parallel`（默认 6）是**整批共享**的网关额度。在跑项目实际占用按
+  `min(它拿到的额度, 它还剩多少侧)` 实时算，只要还有余额就起下一个项目，
+  并把余额作为那个项目的 `--parallel`。只剩 1 侧的尾段项目最多占 1 个槽，
+  剩下的立刻让出去。项目顺序不变（`--projects` 给的顺序）。
+- 开关：默认叠着跑；`--no-overlap` 回到老口径；`--poll-seconds`（默认 15 秒）
+  控制额度检查频率。`plan` / `run` 的 dry-run 会打印 `overlap` 字段。
+- 边界没放松：批次之间还是 `<root>/runs/gsb-batch.lock` 全局互斥；某个项目上已经有
+  别的守护时按 `--wait-live-minutes` 等，不硬上；`--stop-on-error` 命中时不再起新项目，
+  但已经在跑的项目会跑完，不半路砍掉。
+- 自测：`tests/test_batch.py` 补了三条——`test_overlap_gives_spare_slots_to_next_project`
+  （尾段项目让额度、第二个项目并行起）、`test_no_overlap_keeps_old_serial_order`、
+  `test_free_slots_counts_tail_project_as_one`；全套 `python3 -m pytest tests -q`
+  177 passed。
+
 ## 2026-09-20 提交完之后统一核查并处理返修
 
 - 口径：整批提完不撒手。`submit` 末尾（以及可单独补跑的 `gsb_submit.py audit`）会

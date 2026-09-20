@@ -7,18 +7,20 @@
 `cc-01642/`、`cc-02051/` 这些项目目录）。
 
 单项目继续用 `gsb_supervise.py`；一次排队跑好几个项目用这个入口，
-它自己不改任何跑题逻辑，只是把每个项目的守护脚本按顺序串起来、管住全局单实例。
+它自己不改任何跑题逻辑，只是把每个项目的守护脚本排好序、管住全局单实例。
 
-为什么只能串行、不能并行：
+并发怎么分（2026-09-21 起）：
 
-1. 网关 key 是同一把，provider 那边的并发上限是整台机器共享的，两个项目一起开
-   只会互相把对方挤成 429；
-2. 录屏里的服务、构建缓存与 Chromium 会互抢资源，而 `gsb_recorder.py` 的锁是项目级的，
-   项目之间并行录会互相挤压；
-3. 事实卡、push、预览都是本地 CPU/IO，排队比抢资源稳。
+1. `--parallel` 是**整个批次共享**的网关额度（默认 6，provider 那边这台机器就这么多）；
+2. 项目之间默认**按额度叠着跑**：下一个项目在还有剩余额度时就起，
+   每个项目的额度 = 剩余额度 - 在跑项目已经可能占用的部分；
+3. 在跑项目的"可能占用"按 `min(它拿到的额度, 它还剩多少侧)` 算——只剩 1 侧在重试的
+   项目再怎么也不会超过 1 个槽，剩下的额度立刻让给下一个项目，
+   不会再出现"一个侧卡住、整批干等"；
+4. 录屏仍然是项目内的单实例锁，构建缓存与 Chromium 的互抢由额度上限兜着；
+5. 想回到老口径（一个项目整条走完再起下一个）用 `--no-overlap`。
 
-所以一个项目跑完（跑题→推送→补录屏→事实卡）再起下一个；项目内部仍然是
-`gsb_supervise.py` 的多轮滚动调度。
+项目内部仍然是 `gsb_supervise.py` 的多轮滚动调度。
 
 用法：
 
@@ -250,6 +252,158 @@ def tee(cmd: list[str], *, cwd: Path, log_path: Path | None) -> int:
         return int(proc.wait())
 
 
+def free_slots(active: dict, ceiling: int) -> int:
+    """还能给下一个项目多少并发额度。
+
+    在跑项目实际最多占用 `min(它拿到的额度, 它还剩多少侧)`：只剩一两侧在重试的
+    项目不会再吃满额度，剩下的立刻可以分给后面的项目。
+    """
+    used = 0
+    for entry in active.values():
+        share = int(entry.get("share") or 0)
+        pending = max(0, int(entry.get("pending") or 0))
+        used += min(share, pending)
+    return max(0, ceiling - used)
+
+
+def spawn_project(project: Path, args, numbers: list[int] | None, share: int,
+                  log_path: Path | None) -> tuple[subprocess.Popen, object]:
+    """后台起一个项目的守护脚本，返回 (句柄, 日志句柄)；输出进批次日志。"""
+    cmd = [sys.executable, str(SUPERVISE), "--parent", str(project)]
+    if numbers:
+        cmd += ["--range", ",".join(str(n) for n in numbers)]
+    cmd += ["--parallel", str(max(1, share)),
+            "--max-rounds", str(args.max_rounds),
+            "--max-stall-rounds", str(args.max_stall_rounds)]
+    for key in SUP.BUDGET_DEFAULTS:
+        value = getattr(args, key, None)
+        if value:
+            cmd += [f"--{key.replace('_', '-')}", str(value)]
+    cmd += ["--execute", "--confirm", "SUPERVISE"]
+
+    if log_path is None:
+        proc = subprocess.Popen(cmd, cwd=str(project), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+        return proc, None
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = log_path.open("a", encoding="utf-8")
+    handle.write(f"\n===== {' '.join(cmd)} @ {C.now_iso()} =====\n")
+    handle.flush()
+    proc = subprocess.Popen(cmd, cwd=str(project), stdout=handle,
+                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    return proc, handle
+
+
+def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
+                  log_path: Path | None, summary: dict, summary_path: Path) -> int:
+    """按共享额度叠着跑：谁还有额度就起下一个项目，不让整批干等。
+
+    返回 0 表示这一批正常跑完；非 0 是 `--stop-on-error` 命中的那个退出码
+    （命中时不再起新项目，但已经在跑的项目会跑完，不半路砍掉）。
+    """
+    ceiling = max(1, args.parallel)
+    queue = list(projects)
+    active: dict[str, dict] = {}
+    lock_notice: dict[str, float] = {}
+    failure = 0
+    stop_launching = False
+    poll_seconds = max(0.05, float(getattr(args, "poll_seconds", 15) or 15))
+
+    def finish(name: str, entry: dict, code: int) -> None:
+        handle = entry.get("handle")
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        final = project_state(entry["project"], entry["numbers"])
+        record = {
+            "project": name,
+            "exit_code": code,
+            "minutes": round((time.time() - entry["started"]) / 60, 1),
+            "share": entry["share"],
+            "overlapped": entry["overlapped"],
+            "pending_sides": len(final["pending_sides"]),
+            "missing_recordings": len(final["missing_recordings"]),
+            "reason_todo": final.get("reason_todo", {}),
+            "result_rows": final["result_rows"],
+        }
+        summary["projects"].append(record)
+        C.write_json(summary_path, summary)
+        print(f"[batch] {name} 这一轮结束：exit={code}，并发额度 {entry['share']}，"
+              f"剩 {record['pending_sides']} 侧未交付、缺录屏 {record['missing_recordings']} 条",
+              flush=True)
+
+    try:
+        while queue or active:
+            for name, entry in list(active.items()):
+                # 每个项目还剩多少侧要实时刷：额度就是按这个算的，
+                # 项目从"还剩 30 侧"掉到"只剩 1 侧"时，剩下的额度要立刻让出来。
+                entry["pending"] = len(project_state(entry["project"], entry["numbers"])["pending_sides"])
+                code = entry["proc"].poll()
+                if code is None:
+                    continue
+                finish(name, entry, int(code))
+                del active[name]
+                if int(code) != 0 and args.stop_on_error and not failure:
+                    failure = int(code)
+                    stop_launching = True
+                    print(f"[batch] {name} 退出码 {code}，--stop-on-error 生效："
+                          "不再起新项目，等已起的项目跑完", flush=True)
+
+            # 只要还有额度就起下一个项目；额度按在跑项目的剩余侧数实时算
+            while queue and not stop_launching:
+                project = queue[0]
+                numbers = numbers_for(project, args, range_map)
+                state = project_state(project, numbers)
+                if args.skip_done and state["done"]:
+                    print(f"[batch] {project.name} 两侧都已交付，跳过"
+                          f"（理由待办 {len(state['reason_todo'].get('missing') or [])} 条）",
+                          flush=True)
+                    summary["skipped"].append({"project": project.name, "reason": "已交付"})
+                    queue.pop(0)
+                    continue
+                slot = free_slots(active, ceiling)
+                if slot < 1:
+                    break
+                lock = live_lock(project)
+                if lock:
+                    now = time.time()
+                    if now - lock_notice.get(project.name, 0) >= 60:
+                        message = (f"[batch] {project.name} 上有别的守护在跑"
+                                   f"（{lock['lock']} pid {lock['pid']}），等它结束再排")
+                        print(message, flush=True)
+                        lock_notice[project.name] = now
+                    break
+                overlapped = bool(active)
+                share = min(ceiling, slot)
+                print(f"[batch] 开始 {project.name}：待交付 {len(state['pending_sides'])} 侧、"
+                      f"缺录屏 {len(state['missing_recordings'])} 条，"
+                      f"并发额度 {share}{'（与在跑项目并行）' if overlapped else ''}", flush=True)
+                proc, handle = spawn_project(project, args, numbers, share, log_path)
+                active[project.name] = {
+                    "project": project, "numbers": numbers, "share": share,
+                    "overlapped": overlapped, "proc": proc, "handle": handle,
+                    "pending": len(state["pending_sides"]), "started": time.time(),
+                }
+                queue.pop(0)
+
+            if not queue and not active:
+                break
+            time.sleep(poll_seconds)
+    finally:
+        for entry in active.values():
+            handle = entry.get("handle")
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+    return failure
+
+
 def wait_for_live_locks(projects: list[Path], root: Path, *, wait_minutes: int,
                         log_path: Path) -> None:
     """跑之前先确认这些项目上没有别的批次在跑：同一把 key 同时只能有一个批次。"""
@@ -286,7 +440,8 @@ def dry_run_plan(root: Path, projects: list[Path], range_map: dict[str, str], ar
         })
     return {"root": str(root), "dry_run": True, "projects": planned,
             "skipped_done": [p["project"] for p in planned if p["done"]],
-            "order": [p["project"] for p in planned]}
+            "order": [p["project"] for p in planned],
+            "overlap": not getattr(args, "no_overlap", False)}
 
 
 def batch(args) -> dict:
@@ -314,6 +469,18 @@ def batch(args) -> dict:
     try:
         wait_for_live_locks(projects, root, wait_minutes=args.wait_live_minutes,
                             log_path=root / "runs" / "gsb-batch.log")
+        if not getattr(args, "no_overlap", False) and len(projects) > 1:
+            # 默认叠着跑：谁还有额度就起下一个项目，不让"某个项目只剩一两侧在重试"
+            # 把整批的额度空着（2026-09-21 实测：cc-01685 只剩 1 侧，5 个槽位空转）。
+            failure = overlap_batch(projects, range_map, args, log_path, summary, summary_path)
+            if failure:
+                C.die(f"有项目退出码 {failure}，--stop-on-error 要求就此停下")
+            summary["finished_at"] = C.now_iso()
+            summary["remaining"] = {
+                p.name: len(project_state(p, numbers_for(p, args, range_map))["pending_sides"])
+                for p in projects}
+            C.write_json(summary_path, summary)
+            return summary
         for project in projects:
             numbers = numbers_for(project, args, range_map)
             state = project_state(project, numbers)
@@ -415,6 +582,9 @@ def cmd_run(args) -> None:
             argv.append("--allow-concurrent")
         if args.allow_project_concurrent:
             argv.append("--allow-project-concurrent")
+        if args.no_overlap:
+            argv.append("--no-overlap")
+        argv += ["--poll-seconds", str(args.poll_seconds)]
         argv.append("--already-logged")
         for key in SUP.BUDGET_DEFAULTS:
             value = getattr(args, key, None)
@@ -451,6 +621,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "status":
             continue
         p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--no-overlap", action="store_true",
+                       help="回到老口径：一个项目整条走完再起下一个（默认是共享额度叠着跑）")
+        p.add_argument("--poll-seconds", type=float, default=15,
+                       help="叠着跑时多久检查一次额度与项目进度（默认 15 秒）")
         p.add_argument("--max-rounds", type=int, default=12)
         p.add_argument("--max-stall-rounds", type=int, default=2)
         p.add_argument("--wait-live-minutes", type=int, default=10,

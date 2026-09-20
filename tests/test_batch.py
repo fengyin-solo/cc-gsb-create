@@ -15,6 +15,19 @@ import gsb_common as C  # noqa: E402
 import gsb_supervise as SUP  # noqa: E402
 
 
+class _FakeProc:
+    """假的项目守护进程：poll() 到第 finish_after 次才返回退出码。"""
+
+    def __init__(self, code: int = 0, finish_after: int = 1) -> None:
+        self.code = code
+        self.finish_after = finish_after
+        self.polls = 0
+
+    def poll(self):
+        self.polls += 1
+        return self.code if self.polls >= self.finish_after else None
+
+
 def _make_project(root: Path, name: str, folders: list[str], *,
                   pushed: bool = False, plans: bool = True,
                   manifest: bool = True) -> Path:
@@ -108,25 +121,98 @@ def test_batch_runs_only_pending_projects_in_order(tmp_path: Path) -> None:
     _make_project(root, "cc-02051", ["020511-codegen-1"], pushed=True)
     calls: list[str] = []
 
-    def fake_run(project: Path, args, numbers, log_path) -> int:
+    def fake_spawn(project: Path, args, numbers, share, log_path):
         calls.append(project.name)
-        return 0
+        return _FakeProc(0), None
 
     args = B.build_parser().parse_args([
         "run", "--root", str(root), "--projects", "cc-01642,cc-02051",
         "--parallel", "2", "--gap-seconds", "0", "--execute", "--confirm", "BATCH"])
-    original = B.run_project
-    B.run_project = fake_run  # type: ignore[assignment]
+    original = B.spawn_project
+    B.spawn_project = fake_spawn  # type: ignore[assignment]
     try:
         summary = B.batch(args)
     finally:
-        B.run_project = original  # type: ignore[assignment]
+        B.spawn_project = original  # type: ignore[assignment]
 
     assert calls == ["cc-01642"]                     # 已交付的项目不重跑
     assert [p["project"] for p in summary["projects"]] == ["cc-01642"]
     assert [p["project"] for p in summary["skipped"]] == ["cc-02051"]
     assert not (root / "runs" / "gsb-batch.lock").exists()   # 锁用完要放掉
     assert (root / "runs" / "gsb-batch-summary.json").exists()
+
+
+def test_overlap_gives_spare_slots_to_next_project(tmp_path: Path) -> None:
+    """一个项目只剩 1~2 侧时，剩下的额度要立刻让给下一个项目，不能整批干等。"""
+    root = tmp_path / "ccGsb"
+    # 一道题 = 两侧：第一个项目还剩 2 侧，最多只该占 2 个额度
+    _make_project(root, "cc-01642", ["016421-codegen-1"])
+    _make_project(root, "cc-02051", ["020511-codegen-1"])
+    launched: list[tuple[str, int]] = []
+    active_at_launch: list[bool] = []
+
+    def fake_spawn(project: Path, args, numbers, share, log_path):
+        launched.append((project.name, share))
+        active_at_launch.append(len(launched) > 1)   # 第二条是并行起的
+        # 撑过几次 poll 再退出，保证第二条是在第一条还活着的时候起的
+        return _FakeProc(0, finish_after=3), None
+
+    args = B.build_parser().parse_args([
+        "run", "--root", str(root), "--projects", "cc-01642,cc-02051",
+        "--parallel", "6", "--poll-seconds", "0.05", "--gap-seconds", "0",
+        "--execute", "--confirm", "BATCH"])
+    original = B.spawn_project
+    B.spawn_project = fake_spawn  # type: ignore[assignment]
+    try:
+        summary = B.batch(args)
+    finally:
+        B.spawn_project = original  # type: ignore[assignment]
+
+    # 第一个项目还剩 2 侧 → 最多占 2 个额度，第二个项目应立刻拿到剩下的 4 个
+    assert launched == [("cc-01642", 6), ("cc-02051", 4)]
+    assert active_at_launch == [False, True]
+    assert [p["share"] for p in summary["projects"]] == [6, 4]
+    assert [p["overlapped"] for p in summary["projects"]] == [False, True]
+
+
+def test_no_overlap_keeps_old_serial_order(tmp_path: Path) -> None:
+    """--no-overlap 回到老口径：一个项目整条跑完再起下一个。"""
+    root = tmp_path / "ccGsb"
+    _make_project(root, "cc-01642", ["016421-codegen-1"])
+    _make_project(root, "cc-02051", ["020511-codegen-1"])
+    serial: list[str] = []
+    spawned: list[str] = []
+
+    def fake_run(project: Path, args, numbers, log_path) -> int:
+        serial.append(project.name)
+        return 0
+
+    def fake_spawn(project: Path, args, numbers, share, log_path):
+        spawned.append(project.name)
+        return _FakeProc(0), None
+
+    args = B.build_parser().parse_args([
+        "run", "--root", str(root), "--projects", "cc-01642,cc-02051",
+        "--parallel", "6", "--no-overlap", "--gap-seconds", "0",
+        "--execute", "--confirm", "BATCH"])
+    original_run, original_spawn = B.run_project, B.spawn_project
+    B.run_project = fake_run        # type: ignore[assignment]
+    B.spawn_project = fake_spawn    # type: ignore[assignment]
+    try:
+        B.batch(args)
+    finally:
+        B.run_project = original_run        # type: ignore[assignment]
+        B.spawn_project = original_spawn    # type: ignore[assignment]
+
+    assert serial == ["cc-01642", "cc-02051"]
+    assert spawned == []
+
+
+def test_free_slots_counts_tail_project_as_one() -> None:
+    active = {"a": {"share": 6, "pending": 1}, "b": {"share": 5, "pending": 40}}
+    assert B.free_slots(active, 6) == 0          # 1 + 5 已经占满
+    del active["b"]
+    assert B.free_slots(active, 6) == 5          # 只剩 1 侧的项目只占 1 个额度
 
 
 def test_batch_refuses_second_batch_on_same_key(tmp_path: Path) -> None:
