@@ -83,6 +83,10 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 # 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
+# 判 Same 的还要交两份东西，缺一件写不进表、提交不出去：四角度留痕 + 独立复核
+python3 scripts/gsb_reason.py same-check  --parent "$PARENT" --range 1-21 --execute
+python3 scripts/gsb_reason.py adversarial --parent "$PARENT" --range 1-21 --execute
+# 复核说确有差异就改判重写，或 confirm-same 留人工确认；口径见 references/gsb-reason.md
 # 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
 # 复核通过的记录会**当场写进结果表**（验收完一条写一条，不等整批）；不想自动写加 --no-append
 python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
@@ -218,14 +222,19 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 挑差异最大的那一条先提。`preview` 与 `submit` 都会先跑一遍本地闸门，没过的记录直接跳过并列原因；
 结果表里已经有提交状态的编号冻结，不会再被重录或重写。
 
-## 每条任务目录里要准备的三份文件
+## 每条任务目录里要准备的文件
 
 | 文件 | 谁写 | 内容 |
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
 | `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`，理由 200 到 500 汉字，只写模型运行差异 |
+| `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
+
+判 `Same` 的记录还必须在 `round-1.reason.json` 里带 `Same核查`（`需求覆盖` / `可运行性` /
+`改动质量` / `过程` 四项，每项 ≥30 汉字、合计 ≥120，至少两项落到锚点里的具体对象）；
+复核与人工判断不一致时用 `gsb_reason.py confirm-same --execute` 写 `runs/same-approved.json` 留痕。
 
 `pipeline` 每跑完一条会顺手写 `runs/reason-todo.json`，`gsb_reason.py todo --execute`
 也能单独刷：分 `missing`（还没写）、`stale`（事实卡缺或过期）、`blocked`（写了但被闸门拦下）
@@ -279,7 +288,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
 | 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁 |
-| Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；整批 Same 超过一半直接拦，超过三成给提示，要求按四个角度复核后改判 |
+| Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
