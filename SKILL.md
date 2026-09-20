@@ -229,6 +229,17 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 也能单独刷：分 `missing`（还没写）、`stale`（事实卡缺或过期）、`blocked`（写了但被闸门拦下）
 三类，写文案时从这里开始，不用自己数。已提交冻结的记录不在里面。
 
+结果表里的 `环境可复现等级` 是平台 `select`，只收 `无外部依赖` /
+`有外部依赖，未容器化` / `已容器化，可一键起环境` 三个值，**由仓库实际内容判定，不许凭印象填**：
+
+```bash
+# 有 compose（且带 service）→ 已容器化，可一键起环境；否则按外部服务依赖分档
+python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
+```
+
+`append` 会在这一列缺失时自动判定后写入，`validate` 会把取值不合法、或与仓库对不上的值拦下来。
+判定规则与依据示例见 [references/result-workbook.md](references/result-workbook.md) 的「环境可复现等级怎么判」。
+
 录屏方案示例：
 
 ```json

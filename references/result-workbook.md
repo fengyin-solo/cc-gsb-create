@@ -14,7 +14,7 @@
 | Harness | 固定 `Claude Code` |
 | Harness 版本 | 容器内 `claude --version` 取到的主版本号，A/B 必须一致 |
 | 操作系统 | 沿用旧口径，填 `MacOS/Linux` |
-| 环境可复现等级 | 按项目判一次全批复用；选填 |
+| 环境可复现等级 | 按项目判一次全批复用；由 `gsb_result.py profile --detect` 从仓库实际内容判定，见下 |
 | 初始环境快照 | `https://github.com/<owner>/<repo>/commit/<base_commit>`，40 位完整 SHA |
 | A-SessionID | `runs/A/session_id` |
 | A-轨迹文件 | `traces/A/round-1.jsonl` 的本地绝对路径（换平台时改为可下载链接） |
@@ -76,3 +76,40 @@
 写表前可以先翻旧项目的结果表对齐用词：`Harness` 填 `Claude Code`，
 `Harness 版本` 历史上 391 条都是 `2.1.197`，`操作系统` 填 `MacOS/Linux`，
 `环境可复现等级` 用 `有外部依赖，未容器化` / `已容器化，可一键起环境` / `无外部依赖` 三选一。
+
+## 环境可复现等级怎么判
+
+这列在平台上是 `select`，只收上面三个值，凭印象填会出事：2026-09-20 那批把 cc-01642
+（仓库里带 `docker-compose.yml` + `Dockerfile`，一条 `docker compose up -d` 就能起整个站点）
+填成了 `无外部依赖`——只看到"不依赖后端"，漏掉了"已经容器化"。
+
+现在口径由 `gsb_common.detect_env_level()` 从**基准提交的仓库内容**推出来，顺序固定、命中即停：
+
+| 仓库里有什么 | 判定 |
+|---|---|
+| compose 文件（`docker-compose.yml/.yaml`、`compose.yml/.yaml`）且有至少一个 service | `已容器化，可一键起环境` |
+| 只有 Dockerfile，没有 compose，同时命中外部服务依赖 | `有外部依赖，未容器化`（镜像只包了一部分，一条命令起不全，需人工确认） |
+| 只有 Dockerfile，没有 compose，也没有外部服务依赖 | `已容器化，可一键起环境`（需 `docker build` + `docker run` 两步，需人工确认） |
+| 没有容器文件，但命中外部服务依赖 | `有外部依赖，未容器化` |
+| 都没有 | `无外部依赖` |
+
+"外部服务依赖"= 服务端框架（express / koa / nest / django / spring-boot / gin …）、
+外部数据库与消息队列客户端（mysql2 / pg / redis / mongoose / celery / gorm …），
+或者仓库里存在独立的 `backend/` `server/` `api/` 服务目录。只调 HTTP 接口（axios 之类）不算，
+很多纯前端项目把数据放在源码或本地存储里，自己就能跑。
+
+用法与闸门：
+
+```bash
+# 从仓库自动判定并写进 profile（会打印判定依据）
+python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
+
+# 没有任务目录时显式指定仓库
+python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --repo /path/to/repo --execute
+```
+
+- `gsb_result.py append`：profile / `round-1.meta.json` 里没有这一列时**自动判定后写入**；
+- `gsb_result.py validate`：取值不在三选一里、或与仓库内容对不上，都会作为问题拦下来
+  （带上是哪个文件、哪条依赖作为依据），已提交冻结的记录降级成警告；
+- 人工判定优先（`round-1.meta.json` > `gsb-project-profile.json`），但要改得说得清为什么，
+  否则 `validate` 会把差异报出来。

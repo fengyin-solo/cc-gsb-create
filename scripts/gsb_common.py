@@ -58,6 +58,14 @@ ARTIFACT_SUFFIX_BLACKLIST = (
     ".iso", ".dmg", ".exe", ".dll", ".so", ".dylib", ".whl",
 )
 
+# 目录名要按**路径片段**匹配，不能拿 "out/" 直接做子串判断：
+# 2026-09-19 那批实测，src/views/about/index.vue 与 src/components/layout/AppFooter.vue
+# 都因为名字里带 out 加斜杠被当成构建产物、从产物快照里剔掉，模型改的正文没进 commit，
+# 工作区却留着改动，产物与录屏对不上。这里改成"目录片段 + 末尾斜杠"。
+_ARTIFACT_DIR_RE = re.compile(
+    "|".join("(?:^|/)" + re.escape(token.lower()) for token in ARTIFACT_PATH_BLACKLIST)
+)
+
 # 产物快照的体积闸门：超过就不推，报出来等人工/重跑，别拿几小时去撞 GitHub
 ARTIFACT_MAX_FILES = 200
 ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
@@ -80,9 +88,185 @@ def is_artifact_path(path: str) -> bool:
     """这个路径算不算构建产物 / 依赖 / 工具目录（不该进产物快照）。"""
     text = str(path or "").replace("\\", "/")
     lowered = text.lower()
-    if any(token in lowered for token in ARTIFACT_PATH_BLACKLIST):
+    if _ARTIFACT_DIR_RE.search(lowered):
         return True
     return any(lowered.endswith(suffix) for suffix in ARTIFACT_SUFFIX_BLACKLIST)
+
+
+# ---------------------------------------------------------------- 环境可复现等级
+#
+# 这列会作为 `repro_level` 提到平台上，平台是 select，只收下面三个值，口径必须由仓库
+# 本身推出来，不能凭印象填。2026-09-20 吃亏过一次：cc-01642 是纯前端项目，仓库里带着
+# docker-compose.yml + Dockerfile，一条 `docker compose up -d` 就能起整个站点，却被填成
+# 「无外部依赖」——只看到了"不依赖后端"，漏掉了"已经容器化"。
+ENV_LEVEL_NO_DEP = "无外部依赖"
+ENV_LEVEL_EXTERNAL = "有外部依赖，未容器化"
+ENV_LEVEL_CONTAINERIZED = "已容器化，可一键起环境"
+ENV_LEVELS = (ENV_LEVEL_NO_DEP, ENV_LEVEL_EXTERNAL, ENV_LEVEL_CONTAINERIZED)
+
+# 一条命令就能把环境起全的容器编排文件
+COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DOCKERFILE_NAMES = ("dockerfile",)
+
+# 需要另一个进程或服务才能用的依赖信号：服务端框架、数据库与消息队列的客户端。
+# 只调 HTTP 接口（axios 之类）不算：很多纯前端项目把数据放在源码或本地存储里，
+# 这里要判的是"这个仓库自己跑不起来、得先有别的服务"。
+EXTERNAL_SERVICE_MARKERS = (
+    # Node：服务端框架与外部数据库/队列客户端
+    "express", "koa", "fastify", "@hapi/", "@nestjs/", "meteor",
+    "mysql", "mysql2", "pg", "sequelize", "typeorm", "prisma", "mongoose",
+    "mongodb", "redis", "ioredis", "amqplib", "kafkajs", "grpc",
+    "next", "nuxt", "socket.io",
+    # Python
+    "django", "flask", "fastapi", "tornado", "gunicorn", "uvicorn",
+    "sqlalchemy", "psycopg", "pymysql", "mysqlclient", "pymongo",
+    "celery", "kombu", "alembic", "peewee",
+    # Java / Kotlin / Scala
+    "spring-boot-starter", "spring-data", "mybatis", "hibernate",
+    "mysql-connector", "postgresql", "jedis", "lettuce", "kafka-clients",
+    # Go
+    "gorm.io", "go-sql-driver/mysql", "jackc/pgx", "mongo-driver",
+    "go-redis", "gin-gonic/gin", "labstack/echo", "gofiber/fiber", "beego",
+    # PHP / Ruby / .NET
+    "laravel/framework", "thinkphp", "pdo_mysql", "mysqli",
+    "rails", "sidekiq", "activerecord",
+    "entityframeworkcore", "npgsql", "microsoft.data.sqlclient", "dapper",
+)
+
+# 只有这些文件会被读内容，避免把依赖目录扫一遍
+_MANIFEST_NAMES = (
+    "package.json", "requirements.txt", "pyproject.toml", "pipfile",
+    "pom.xml", "build.gradle", "build.gradle.kts", "go.mod",
+    "composer.json", "gemfile", "cargo.toml",
+)
+_SCAN_SKIP_DIRS = {".git", "node_modules", "dist", "build", "target", ".venv", "venv",
+                   "__pycache__", ".tools", "vendor", ".next", "coverage", ".gradle"}
+_MANIFEST_MAX_BYTES = 512 * 1024
+
+
+def _iter_repo_files(root: Path, max_depth: int = 3) -> list[Path]:
+    """按层数上限列文件，跳过依赖与产物目录；只用来判环境等级，不做全仓扫描。"""
+    root = Path(root)
+    found: list[Path] = []
+    if not root.exists():
+        return found
+    stack = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name in _SCAN_SKIP_DIRS or entry.name.startswith("."):
+                    continue
+                if depth + 1 <= max_depth:
+                    stack.append((entry, depth + 1))
+                continue
+            found.append(entry)
+    return found
+
+
+def _compose_first_service(path: Path) -> str:
+    """compose 文件里 services: 之后的第一条服务名；没有服务返回空串。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:_MANIFEST_MAX_BYTES]
+    except OSError:
+        return ""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip().startswith("services:"):
+            for follow in lines[index + 1:]:
+                if not follow.strip() or follow.lstrip().startswith("#"):
+                    continue
+                if not follow.startswith((" ", "\t")):
+                    break  # services 段落到此结束
+                stripped = follow.strip()
+                if stripped.endswith(":") and not stripped.startswith("-"):
+                    return stripped[:-1]
+                break
+    return ""
+
+
+def detect_env_level(repo_root: Path) -> dict:
+    """按仓库实际内容判定「环境可复现等级」，返回等级 + 判定依据。
+
+    规则顺序固定，命中即停：
+      1) 有 compose 文件且至少一个 service → 已容器化，可一键起环境；
+      2) 没有 compose、但有 Dockerfile：还有外部服务信号 → 有外部依赖，未容器化；
+         没有外部服务信号 → 已容器化，可一键起环境（docker build + docker run 两步）；
+      3) 没有容器文件、但命中外部服务信号 → 有外部依赖，未容器化；
+      4) 都没有 → 无外部依赖。
+    """
+    root = Path(repo_root)
+    evidence: list[str] = []
+    compose: list[str] = []
+    dockerfiles: list[str] = []
+    manifests: list[Path] = []
+    for path in _iter_repo_files(root):
+        name = path.name.lower()
+        rel = str(path.relative_to(root))
+        if name in COMPOSE_FILENAMES:
+            service = _compose_first_service(path)
+            if service:
+                compose.append(f"{rel}（service: {service}）")
+        elif name in DOCKERFILE_NAMES or name.endswith(".dockerfile"):
+            dockerfiles.append(rel)
+        elif name in _MANIFEST_NAMES or name.endswith(".csproj"):
+            manifests.append(path)
+
+    hits: list[str] = []
+    for path in manifests:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:_MANIFEST_MAX_BYTES].lower()
+        except OSError:
+            continue
+        rel = str(path.relative_to(root))
+        for marker in EXTERNAL_SERVICE_MARKERS:
+            if marker in text:
+                hits.append(f"{rel} 含 {marker}")
+                break
+    for name in ("backend", "server", "api", "service", "services"):
+        candidate = root / name
+        if candidate.is_dir() and any(
+                (candidate / manifest).exists()
+                for manifest in ("package.json", "requirements.txt", "pyproject.toml",
+                                 "pom.xml", "build.gradle", "go.mod", "composer.json",
+                                 "Gemfile", "Dockerfile")):
+            hits.append(f"存在独立的 {name}/ 服务目录")
+
+    if compose:
+        return {"等级": ENV_LEVEL_CONTAINERIZED, "依据": compose, "需要人工确认": False,
+                "说明": "有 compose 文件且带 service，一条 docker compose up -d 能起整套环境"}
+    if dockerfiles:
+        evidence.extend(f"{item}（Dockerfile）" for item in dockerfiles)
+        if hits:
+            return {"等级": ENV_LEVEL_EXTERNAL, "依据": evidence + hits, "需要人工确认": True,
+                    "说明": "只有 Dockerfile、没有 compose，且还有外部服务信号，一条命令起不全"}
+        return {"等级": ENV_LEVEL_CONTAINERIZED, "依据": evidence, "需要人工确认": True,
+                "说明": "只有 Dockerfile，需要 docker build 与 docker run 两步"}
+    if hits:
+        return {"等级": ENV_LEVEL_EXTERNAL, "依据": hits, "需要人工确认": False,
+                "说明": "命中外部服务依赖，仓库自己跑不起来"}
+    return {"等级": ENV_LEVEL_NO_DEP, "依据": [], "需要人工确认": False,
+            "说明": "没有容器文件，也没有外部服务依赖"}
+
+
+def env_level_repo(parent: Path, folder: str | None = None) -> Path | None:
+    """挑一个能代表这批数据的仓库路径：优先任务目录下 originA（基准提交的克隆）。"""
+    parent = Path(parent)
+    if folder:
+        candidate = parent / folder / "originA"
+        if candidate.exists():
+            return candidate
+    manifest = read_json(parent / REPO_MANIFEST, {}) or {}
+    for task in manifest.get("tasks", []) or []:
+        candidate = parent / str(task.get("folder", "")) / "originA"
+        if candidate.exists():
+            return candidate
+    return None
+
 
 # 工作簿任务类型 → 结果表任务类型的映射，等平台枚举确定后只改这里
 TASK_TYPE_MAP = {

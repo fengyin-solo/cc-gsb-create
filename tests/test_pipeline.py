@@ -697,6 +697,13 @@ def test_artifact_path_blacklist_covers_dependency_dirs() -> None:
     assert not C.is_artifact_path("frontend-admin/js/admin-common.js")
     # 大小写与 Windows 分隔符都要认
     assert C.is_artifact_path("Backend\\Node_Modules\\x.js")
+    # 目录名里带 out 的源码目录不是构建产物：about/ 与 layout/ 被误伤过
+    assert not C.is_artifact_path("frontend-portal/src/views/about/index.vue")
+    assert not C.is_artifact_path("frontend-portal/src/components/layout/AppFooter.vue")
+    assert not C.is_artifact_path("src/views/about/testimonial-detail.vue")
+    # 真正的产物目录照旧挡住
+    assert C.is_artifact_path("frontend-portal/out/index.html")
+    assert C.is_artifact_path("app/web/out/assets/app.js")
 
 
 def test_commit_and_push_blocks_oversized_snapshot(tmp_path: Path, monkeypatch) -> None:
@@ -2771,3 +2778,100 @@ def test_review_can_opt_out_of_writing_the_table(tmp_path: Path) -> None:
                                  key_file="", no_append=True)
     R.cmd_review(args)
     assert RES.load_rows(parent) == []
+
+
+# ---------------------------------------------------------------- 环境可复现等级
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_env_level_compose_wins(tmp_path: Path) -> None:
+    """有 compose 且带 service：一条 docker compose up -d 能起全，判已容器化。"""
+    repo = tmp_path / "repo"
+    _write(repo / "docker-compose.yml",
+           "services:\n  frontend-portal:\n    build: ./frontend-portal\n")
+    _write(repo / "frontend-portal/package.json", '{"dependencies": {"vue": "^3.4.0"}}')
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_CONTAINERIZED
+    assert "frontend-portal" in got["依据"][0]
+
+
+def test_env_level_dockerfile_only_is_containerized_with_review(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write(repo / "Dockerfile", "FROM nginx:alpine\n")
+    _write(repo / "package.json", '{"dependencies": {"vue": "^3.4.0"}}')
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_CONTAINERIZED
+    assert got["需要人工确认"] is True      # 只有 Dockerfile，要两步命令
+
+
+def test_env_level_dockerfile_with_backend_service_is_external(tmp_path: Path) -> None:
+    """镜像只包了前端、后端还要另外起：不能写成已容器化。"""
+    repo = tmp_path / "repo"
+    _write(repo / "frontend/Dockerfile", "FROM nginx:alpine\n")
+    _write(repo / "backend/package.json", '{"dependencies": {"express": "^4.19.0"}}')
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_EXTERNAL
+    assert got["需要人工确认"] is True
+
+
+def test_env_level_external_service_without_container(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write(repo / "package.json", '{"dependencies": {"express": "^4.19.0", "mysql2": "^3.9.0"}}')
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_EXTERNAL
+    assert any("express" in item for item in got["依据"])
+
+
+def test_env_level_pure_frontend_is_no_dependency(tmp_path: Path) -> None:
+    """纯前端（哪怕接了 axios）自己就能跑，算无外部依赖。"""
+    repo = tmp_path / "repo"
+    _write(repo / "frontend-portal/package.json",
+           '{"dependencies": {"vue": "^3.4.0", "axios": "^1.6.8", "pinia": "^2.1.7"}}')
+    _write(repo / "frontend-portal/src/main.ts", "console.log('hi')\n")
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_NO_DEP
+    assert got["依据"] == []
+
+
+def test_env_level_backend_dir_counts(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _write(repo / "frontend/package.json", '{"dependencies": {"vue": "^3.4.0"}}')
+    _write(repo / "backend/requirements.txt", "django==5.0\n")
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_EXTERNAL
+    assert any("backend" in item for item in got["依据"])
+
+
+def test_env_level_skips_node_modules_and_empty_compose(tmp_path: Path) -> None:
+    """依赖目录里的 compose 不算，空的 services 段也不算。"""
+    repo = tmp_path / "repo"
+    _write(repo / "node_modules/pkg/docker-compose.yml", "services:\n  x:\n    image: y\n")
+    _write(repo / "docker-compose.yml", "version: '3'\nservices:\n")
+    got = C.detect_env_level(repo)
+    assert got["等级"] == C.ENV_LEVEL_NO_DEP
+
+
+def test_env_level_problems_flags_wrong_value(tmp_path: Path) -> None:
+    parent = tmp_path / "project"
+    repo = parent / "016421-codegen-1" / "originA"
+    _write(repo / "docker-compose.yml", "services:\n  portal:\n    build: .\n")
+    ok = RES.env_level_problems(parent, "016421-codegen-1", C.ENV_LEVEL_CONTAINERIZED)
+    assert ok == []
+    wrong = RES.env_level_problems(parent, "016421-codegen-1", C.ENV_LEVEL_NO_DEP)
+    assert wrong and "与仓库对不上" in wrong[0]
+    invalid = RES.env_level_problems(parent, "016421-codegen-1", "随手写的等级")
+    assert invalid and "取值不合法" in invalid[0]
+
+
+def test_resolve_env_level_meta_overrides_profile_and_detection(tmp_path: Path) -> None:
+    parent = tmp_path / "project"
+    repo = parent / "016421-codegen-1" / "originA"
+    _write(repo / "docker-compose.yml", "services:\n  portal:\n    build: .\n")
+    value, _ = RES.resolve_env_level(parent, "016421-codegen-1", {"环境可复现等级": C.ENV_LEVEL_NO_DEP})
+    assert value == C.ENV_LEVEL_NO_DEP          # 人工判定优先，但仍会被 validate 比对
+    value, meta = RES.resolve_env_level(parent, "016421-codegen-1", {})
+    assert value == C.ENV_LEVEL_CONTAINERIZED
+    assert meta["来源"] == "自动判定"

@@ -1,5 +1,20 @@
 # 变更记录
 
+## 2026-09-20 环境可复现等级改为按仓库判定
+
+- 新增 `gsb_common.detect_env_level()`：按基准提交的仓库内容判 `环境可复现等级`，
+  命中顺序是「compose 且带 service → 已容器化，可一键起环境」→「只有 Dockerfile：
+  有外部服务依赖算有外部依赖、没有算已容器化」→「无容器但有外部服务依赖 → 有外部依赖，未容器化」
+  →「都没有 → 无外部依赖」。依据会带上具体文件与依赖名，例如
+  `docker-compose.yml（service: frontend-portal）`、`backend/package.json 含 express`。
+- `gsb_result.py profile` 加 `--detect` / `--repo`：从仓库自动判定并打印依据；
+  `append` 在这一列缺失时自动判定写入；`validate` 把「取值不在平台三选一」与
+  「与仓库内容对不上」都拦下来（冻结记录降级为警告）。
+- 起因：cc-01642 是带 `docker-compose.yml` + `Dockerfile` 的纯前端项目，
+  一条 `docker compose up -d` 能起整套环境，却被填成「无外部依赖」。
+  新规则在 cc-9900003 / solo-6600035 / cc-02051 / cc-01642 四个历史项目上复现了原口径。
+- 判决口径写进 [references/result-workbook.md](references/result-workbook.md)。
+
 ## 2026-09-20 录屏默认改为无窗口 PTY
 
 - `gsb_recorder.py` 新增 `--terminal-capture headless|window`，默认 `headless`：

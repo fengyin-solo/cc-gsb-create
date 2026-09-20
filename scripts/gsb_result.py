@@ -58,6 +58,22 @@ def load_task_meta(parent: Path, folder: str) -> dict:
     return C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", {}) or {}
 
 
+def resolve_env_level(parent: Path, folder: str, meta: dict) -> tuple[str, dict]:
+    """环境可复现等级：题目 meta > 项目 profile > 按仓库自动判定。
+
+    这列在平台上是 select，只收 C.ENV_LEVELS 三个值，所以判不出来时返回空串
+    由 validate 报出来，不要随手填一个"看着像"的。
+    """
+    value = str(meta.get("环境可复现等级", "") or "").strip()
+    if value:
+        return value, {"来源": "profile/meta"}
+    repo = C.env_level_repo(parent, folder)
+    if not repo:
+        return "", {"来源": "没有可用的 originA 克隆，判不出来"}
+    detected = C.detect_env_level(repo)
+    return detected["等级"], {"来源": "自动判定", "repo": str(repo), **detected}
+
+
 def row_for(parent: Path, task: dict) -> dict:
     folder = task["子文件夹名称"]
     paths = C.task_paths(parent, folder)
@@ -67,6 +83,7 @@ def row_for(parent: Path, task: dict) -> dict:
     meta = {**profile, **load_task_meta(parent, folder)}
     manifest = C.load_manifest(parent)
     base_commit = manifest.get("base_commit", "")
+    env_level, _ = resolve_env_level(parent, folder, meta)
 
     row = {
         "编号": task["编号"],
@@ -78,7 +95,7 @@ def row_for(parent: Path, task: dict) -> dict:
         "Harness": meta.get("Harness", "Claude Code"),
         "Harness 版本": meta.get("Harness 版本", ""),
         "操作系统": meta.get("操作系统", "MacOS/Linux"),
-        "环境可复现等级": meta.get("环境可复现等级", ""),
+        "环境可复现等级": env_level,
         "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
         "GSB 结论": reason.get("结论", ""),
         "GSB 理由": reason.get("理由", ""),
@@ -143,7 +160,18 @@ def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
 def cmd_profile(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     profile = load_profile(parent)
-    for key, value in (("语言/框架", args.language), ("环境可复现等级", args.env_level),
+    env_level = args.env_level
+    detected: dict = {}
+    if str(env_level).strip().lower() in ("auto", "detect") or getattr(args, "detect", False):
+        repo = Path(args.repo).expanduser().resolve() if getattr(args, "repo", "") \
+            else C.env_level_repo(parent)
+        if not repo or not repo.exists():
+            C.die("要自动判定环境可复现等级，需要 --repo <仓库路径>，"
+                  "或父目录下已经有任务目录的 originA 克隆")
+        detected = C.detect_env_level(repo)
+        detected["repo"] = str(repo)
+        env_level = detected["等级"]
+    for key, value in (("语言/框架", args.language), ("环境可复现等级", env_level),
                        ("Harness 版本", args.harness_version), ("Harness", args.harness),
                        ("操作系统", args.os_name), ("任务难度", args.difficulty)):
         if value:
@@ -151,7 +179,8 @@ def cmd_profile(args) -> None:
     profile["updated_at"] = C.now_iso()
     if args.execute:
         C.write_json(profile_path(parent), profile)
-    C.print_json({"parent": str(parent), "execute": args.execute, "profile": profile})
+    C.print_json({"parent": str(parent), "execute": args.execute, "profile": profile,
+                  "判定依据": detected})
 
 
 def append_ready(parent: Path, numbers: list[int] | None = None, *,
@@ -191,6 +220,30 @@ def cmd_append(args) -> None:
                               execute=args.execute, overwrite=args.overwrite))
 
 
+def env_level_problems(parent: Path, folder: str, value: str) -> list[str]:
+    """环境可复现等级：取值要在平台的三个选项里，且与仓库实际内容一致。
+
+    这列在平台上是 select，填一个不在枚举里的写法建单会直接失败；填错枚举值虽然能过，
+    但和仓库对不上（2026-09-20 cc-01642 把带 compose 的项目填成"无外部依赖"就是这么来的）。
+    所以这里既查取值，也在能拿到 originA 时按同一套规则重算一遍比对。
+    """
+    problems: list[str] = []
+    if value not in C.ENV_LEVELS:
+        problems.append(
+            f"环境可复现等级取值不合法: {value or '<空>'}，"
+            f"只能是 {' / '.join(C.ENV_LEVELS)}")
+    repo = C.env_level_repo(parent, folder)
+    if not repo:
+        return problems
+    detected = C.detect_env_level(repo)
+    if detected["等级"] != value:
+        detail = "、".join(detected["依据"][:3]) or detected["说明"]
+        problems.append(
+            f"环境可复现等级与仓库对不上: 表里写 {value or '<空>'}，"
+            f"按仓库内容是 {detected['等级']}（依据：{detail}）")
+    return problems
+
+
 def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> list[str]:
     problems: list[str] = []
     for column in ("编号", "User Prompt", "任务类型", "任务难度", "语言/框架",
@@ -201,6 +254,7 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
     folder = str(row.get("子文件夹名称", "") or "")
+    problems.extend(env_level_problems(parent, folder, str(row.get("环境可复现等级", "") or "")))
     paths = C.task_paths(parent, folder) if folder else None
     facts = (C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}) if paths else {}
     frozen = bool(folder) and C.is_frozen(parent, folder)
@@ -317,6 +371,10 @@ def build_parser() -> argparse.ArgumentParser:
     profile.add_argument("--parent", required=True)
     profile.add_argument("--language", default="")
     profile.add_argument("--env-level", default="")
+    profile.add_argument("--detect", action="store_true",
+                         help="按仓库内容自动判定环境可复现等级（等价于 --env-level auto）")
+    profile.add_argument("--repo", default="",
+                         help="自动判定用的仓库路径，默认取父目录下第一个任务目录的 originA")
     profile.add_argument("--harness-version", default="")
     profile.add_argument("--harness", default="")
     profile.add_argument("--os-name", default="")
