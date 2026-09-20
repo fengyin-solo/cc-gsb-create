@@ -12,6 +12,7 @@ sys.path.insert(0, str(SKILL / "scripts"))
 
 import gsb_batch as B  # noqa: E402
 import gsb_common as C  # noqa: E402
+import gsb_supervise as SUP  # noqa: E402
 
 
 def _make_project(root: Path, name: str, folders: list[str], *,
@@ -171,6 +172,11 @@ def test_skill_documents_batch_entry_point() -> None:
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert "gsb_batch.py" in skill
     assert "多项目批量" in skill
+
+
+def test_claude_parallel_defaults_are_ten() -> None:
+    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == 10
+    assert SUP.build_parser().parse_args(["--parent", "."]).parallel == 10
 
 
 def test_detach_child_does_not_log_twice(tmp_path: Path, capsys) -> None:

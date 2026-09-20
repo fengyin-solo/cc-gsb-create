@@ -831,14 +831,14 @@ def test_classify_failure_marks_throttle_not_infra() -> None:
 
 def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) -> None:
     parent = tmp_path / "parent"
-    pressure = RUN.GatewayPressure(parent, 6)
-    assert pressure.parallel == 6
+    pressure = RUN.GatewayPressure(parent, 10)
+    assert pressure.parallel == 10
     monkeypatch.setattr(RUN, "THROTTLE_COOLDOWN_SECONDS", 0)
-    first = pressure.throttle(limit=8)
-    assert first["parallel"] < 6
-    assert first["limit"] == 8
+    first = pressure.throttle(limit=10)
+    assert first["parallel"] < 10
+    assert first["limit"] == 10
     assert pressure.relax() is True
-    assert pressure.parallel == 6
+    assert pressure.parallel == 10
     # 档位落盘，换进程不会又拉满
     assert RUN.pressure_path(parent).exists()
 
@@ -853,12 +853,12 @@ def test_scheduler_throttle_lowers_parallel_without_pausing(tmp_path: Path, monk
         ],
     })
     monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
-    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=10), post=True)
     assert "t1-A" in batch["results"]
     assert batch["deferred"] == {}
     pressure = C.read_json(RUN.pressure_path(parent), {}) or {}
     assert pressure["throttle_hits"] == 1
-    assert pressure["parallel"] < 6
+    assert pressure["parallel"] < 10
 
 
 def test_infra_cap_no_longer_mass_defers_the_queue(tmp_path: Path, monkeypatch) -> None:
@@ -2335,6 +2335,12 @@ def test_claude_slots_bound_concurrency() -> None:
     slots.release()
     assert slots.in_use == 1
     assert slots.try_acquire() is True
+
+
+def test_runner_parallel_default_is_ten() -> None:
+    args = RUN.build_parser().parse_args(["status", "--parent", "."])
+    assert args.parallel == 10
+    assert RUN.GATEWAY_CONCURRENCY_CEILING == 10
 
 
 def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:

@@ -719,7 +719,7 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
 
 
 def rate_limit_from_text(text: str) -> int | None:
-    """从限流报文里抠出并发上限（litellm 写的是 Current limit: 8）。"""
+    """从限流报文里抠出并发上限（litellm 写的是 Current limit: 10）。"""
     match = re.search(r"current limit:\s*(\d+)", str(text or ""), re.IGNORECASE)
     return int(match.group(1)) if match else None
 

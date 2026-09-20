@@ -25,7 +25,7 @@
   python3 scripts/gsb_batch.py status --root <父级目录>
   python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
-      --parallel 6 --execute --confirm BATCH          # 加 --detach 后台跑
+      --parallel 10 --execute --confirm BATCH         # 加 --detach 后台跑
 
 每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
 
@@ -450,7 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help='每个项目自己的范围，如 "cc-01642=1-10;cc-02051=1,3-5"')
         if name == "status":
             continue
-        p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--parallel", type=int, default=10)
         p.add_argument("--max-rounds", type=int, default=12)
         p.add_argument("--max-stall-rounds", type=int, default=2)
         p.add_argument("--wait-live-minutes", type=int, default=10,

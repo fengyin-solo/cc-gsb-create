@@ -57,11 +57,9 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
-# 2026-09-19 实测：`llm.jzxhnh.com` 与新的 `llm2.jzxhnh.com` 并发上限都是 8
-# （报文里 `max_parallel_requests ... Current limit: 8`，12 路并打只过 8 路、
-# 其余 429），而且是同一把 key 的整机共享额度，不是每个项目各一份。
-# 所以默认跑 6，最多允许压到 8；再往上只会互相挤成 429。
-GATEWAY_CONCURRENCY_CEILING = 8
+# 当前统一口径：默认与允许上限都是 10；网关若返回限流，调度器按 PRESSURE_STEPS
+# 自动降档并重排，不把整批冻住。
+GATEWAY_CONCURRENCY_CEILING = 10
 
 # 网关 / 网络 / 镜像类故障的现场特征：只认带上下文的写法，不认裸数字。
 #
@@ -1356,8 +1354,8 @@ class GatewayPressure:
     """网关并发档位：撞限流就降一档，安静够久再放回去。
 
     档位落在 `runs/gateway-pressure.json`，跨进程共享：run / pipeline / resume
-    换了进程也不会把并发重新拉满。2026-09-19 实测同一把 key 的并发上限是 8，
-    但它是共享的，本项目按 skill 默认的 6 路跑就会撞 429；降档比整批暂停有效得多。
+    换了进程也不会把并发重新拉满。同一把 key 的并发是整机共享的，撞限流时
+    按档位回落比整批暂停有效得多。
     """
 
     def __init__(self, parent: Path, parallel: int) -> None:
@@ -1530,7 +1528,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     continue
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
                 if mode == "run":
-                    # 两道闸都要过：pressure.parallel 是动态档位（撞限流会降到 4/3/2），
+                    # 两道闸都要过：pressure.parallel 是动态档位（撞限流会降到 7/5/3），
                     # claude_slots 是硬上限。只查槽位会把降档丢掉。
                     if claude_slots.in_use >= pressure.parallel or not claude_slots.try_acquire():
                         # 模型槽位满：把这一侧放回队首，等有槽位再起
@@ -1863,7 +1861,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--range", default="")
         p.add_argument("--image", default=C.DEFAULT_IMAGE)
         p.add_argument("--key-file", default=C.DEFAULT_KEY_FILE)
-        p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--parallel", type=int, default=10)
         p.add_argument("--timeout", type=int, default=DEFAULT_FIRST_TIMEOUT,
                        help="单侧第 1 轮的硬上限秒数")
         p.add_argument("--retry-timeout", type=int, default=DEFAULT_RETRY_TIMEOUT,
