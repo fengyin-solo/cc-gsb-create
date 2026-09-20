@@ -92,6 +92,9 @@ python3 scripts/gsb_reason.py adversarial --parent "$PARENT" --range 1-21 --exec
 python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
 
 # 6) 写本地结果表：按条落盘，随时可以只补几条；已经写过的编号自动跳过
+#    难度先判一次：特别复杂的判地狱，别整批一律困难
+python3 scripts/gsb_result.py difficulty --parent "$PARENT" --range 1-21 --verbose
+python3 scripts/gsb_result.py difficulty --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
   --execute --confirm APPEND
 python3 scripts/gsb_result.py validate --parent "$PARENT"
@@ -230,7 +233,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`，理由 200 到 500 汉字，只写模型运行差异 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
-| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
+| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`（特别复杂的判 `地狱`，别整批一律 `困难`）、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
 
 判 `Same` 的记录还必须在 `round-1.reason.json` 里带 `Same核查`（`需求覆盖` / `可运行性` /
 `改动质量` / `过程` 四项，每项 ≥30 汉字、合计 ≥120，至少两项落到锚点里的具体对象）；
@@ -290,6 +293,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁 |
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
+| 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
 

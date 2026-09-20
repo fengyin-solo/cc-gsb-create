@@ -268,6 +268,163 @@ def env_level_repo(parent: Path, folder: str | None = None) -> Path | None:
     return None
 
 
+# ---------------------------------------------------------------- 任务难度
+# 平台结果表的 `difficulty` 只有「困难 / 地狱」两档，选题难度天然有高有低，
+# 所以不许整批一律填困难：特别复杂的那几道要在验收时判成地狱。
+#
+# 这里的自动判定是**提示**，不是结论：机器只负责把「像地狱」的挑出来逼人判一次，
+# 真正落表的值以 `verify/round-1.meta.json` 为准（人工判定优先，其次用项目默认值）。
+# 判据只用本地能复算的证据：两侧产物 diff 的路径与规模、轨迹的返工规模、题面语义。
+
+DIFFICULTY_HARD = "困难"
+DIFFICULTY_HELL = "地狱"
+DIFFICULTY_LEVELS = (DIFFICULTY_HARD, DIFFICULTY_HELL)
+
+# 阈值按四个已完成项目的历史判定校准（cc-01642 / cc-9900003 / cc-02051 / solo-6600035），
+# 目标是只挑出明显更重的那几道，不是给全批升档。
+DIFFICULTY_BIG_DIFF_FILES = 40       # 单侧改动这么多文件，不解释也算地狱
+DIFFICULTY_BIG_DIFF_TOTAL = 70       # 两侧合起来这么多文件同理
+DIFFICULTY_CROSS_STACK_FILES = 30    # 跨前后端且改到这个规模
+DIFFICULTY_RELATIVE_FILES = 8        # 够上"本批最重"候选的最小规模
+DIFFICULTY_RELATIVE_SHARE = 0.15     # 每批按比例取最重的几条当候选
+DIFFICULTY_GRIND_FILES = 15          # 过程曲折（调用/失败很多）加上这个规模
+DIFFICULTY_HEAVY_TOOL_CALLS = 150    # 单侧工具调用到这个数算过程曲折
+DIFFICULTY_HEAVY_FAILURES = 10       # 单侧失败调用到这个数算过程曲折
+
+# 前后端只按「顶层目录名 + 文件后缀」分：一眼能看出来的才算，
+# 免得 src/api/comment.ts 这种前端接口层文件被当成后端，凭空判出「跨栈」。
+_FRONTEND_ROOTS = ("frontend", "web", "client", "ui", "www", "public", "portal", "admin")
+_FRONTEND_SUFFIXES = (".vue", ".tsx", ".jsx", ".svelte", ".html", ".css", ".scss", ".less")
+_BACKEND_ROOTS = ("backend", "server", "service", "services", "cmd", "internal",
+                  "handler", "handlers", "dao")
+_BACKEND_SUFFIXES = (".py", ".java", ".kt", ".go", ".rb", ".php", ".cs", ".sql")
+_BACKEND_MANIFESTS = ("pom.xml", "build.gradle", "build.gradle.kts", "go.mod",
+                      "requirements.txt", "gemfile", "composer.json")
+
+
+def _path_tier(path: str) -> str:
+    """这条改动路径属于哪一侧：frontend / backend / 空（分不出来）。"""
+    parts = [part for part in str(path or "").split("/") if part]
+    if not parts:
+        return ""
+    top = parts[0].lower()
+    name = parts[-1].lower()
+    suffix = name[name.rfind("."):] if "." in name else ""
+    if top.startswith("frontend") or top in _FRONTEND_ROOTS or suffix in _FRONTEND_SUFFIXES:
+        return "frontend"
+    if top in _BACKEND_ROOTS or suffix in _BACKEND_SUFFIXES or name in _BACKEND_MANIFESTS:
+        return "backend"
+    return ""
+_CONTRACT_PATH_RE = re.compile(
+    r"migration|schema|entit|models?/|repositor|mapper|controller|router|routes?/|"
+    r"middleware|auth|permission|token|interceptor|api/",
+    re.IGNORECASE,
+)
+
+_DEMAND_SPLIT_RE = re.compile(r"[；;。]")
+
+# 题面语义分六组：一个需求里同时要求好几组，才是真的复杂，而不是字数多。
+_SEMANTIC_GROUPS = (
+    ("状态与生命周期", ("状态", "受理", "流转", "有效期", "过期", "失效", "取消", "撤回",
+                        "归档", "时间线", "变更", "历史记录", "生命周期", "进度")),
+    ("统计与聚合", ("汇总", "合计", "统计", "平均", "占比", "图表", "条形图", "排行",
+                    "分布", "同比", "环比")),
+    ("权限与范围", ("权限", "访问范围", "可见", "角色", "身份", "无权限", "只读")),
+    ("订阅与提醒", ("订阅", "提醒", "通知", "推送")),
+    ("联动与口径", ("一致", "同步", "联动", "实时", "对应", "同一份", "口径")),
+    ("批量与上限", ("批量", "上限", "最多", "不超过", "逐条", "一次性", "达到上限")),
+)
+_CORE_SEMANTIC = ("状态与生命周期", "权限与范围", "订阅与提醒")
+
+
+def _diff_paths(diff: dict) -> list[str]:
+    return [str(item.get("path") or "").strip()
+            for item in (diff.get("files") or []) if str(item.get("path") or "").strip()]
+
+
+def semantic_groups(prompt: str) -> list[str]:
+    """题面里同时出现了哪几组复杂语义：状态流转、统计聚合、权限范围、订阅提醒等。"""
+    text = str(prompt or "")
+    return [name for name, words in _SEMANTIC_GROUPS if any(word in text for word in words)]
+
+
+def detect_difficulty(facts: dict) -> dict:
+    """按题面与两侧产物的本地证据给出「任务难度」建议，返回等级 + 判定依据。
+
+    命中下面任何一条就建议地狱（都是明显更重的形态，不是给全批升档）：
+      1) 跨前后端，且单侧改动 ≥ 25 个文件；
+      2) 单侧改动 ≥ 40 个文件，或两侧合计 ≥ 70 个文件；
+      3) 题面语义 ≥ 3 组，且并列需求 ≥ 5 件，且单侧改动 ≥ 8 个文件；
+      4) 状态流转 / 权限范围 / 订阅提醒 里命中 ≥ 2 组，且并列需求 ≥ 5 件、单侧 ≥ 10 个文件；
+      5) 过程曲折（单侧工具调用 ≥ 150 或失败 ≥ 10 次），且单侧改动 ≥ 15 个文件。
+    其余一律建议困难。这只是建议：落表的值以 `verify/round-1.meta.json` 的人工判定为准。
+    """
+    sides = [facts.get(side) or {} for side in SIDES]
+    diffs = [side.get("diff") or {} for side in sides]
+    traces = [side.get("trace_summary") or {} for side in sides]
+    prompt = str(facts.get("prompt") or "")
+
+    counts = [int(diff.get("file_count") or 0) for diff in diffs]
+    biggest, total = max(counts or [0]), sum(counts)
+    clauses = [part.strip() for part in _DEMAND_SPLIT_RE.split(prompt) if len(part.strip()) >= 8]
+    groups = semantic_groups(prompt)
+    core = [name for name in groups if name in _CORE_SEMANTIC]
+    calls = max([int(trace.get("tool_calls") or 0) for trace in traces] or [0])
+    failures = max([int(trace.get("failed_calls") or 0) for trace in traces] or [0])
+
+    cross_side, cross_sample = "", ""
+    for side, diff in zip(SIDES, diffs):
+        tiers = {path: _path_tier(path) for path in _diff_paths(diff)}
+        front = [path for path, tier in tiers.items() if tier == "frontend"]
+        back = [path for path, tier in tiers.items() if tier == "backend"]
+        if front and back:
+            cross_side, cross_sample = side, f"{front[0]} 与 {back[0]}"
+            break
+    contract = next((path for diff in diffs for path in _diff_paths(diff)
+                     if _CONTRACT_PATH_RE.search(path)), "")
+
+    evidence: list[str] = []
+    hit = ""
+    if cross_side and biggest >= DIFFICULTY_CROSS_STACK_FILES:
+        hit = "跨前后端且改动规模大"
+        evidence.append(f"{cross_side} 侧一次改动跨了前后端（{cross_sample}），"
+                        f"单侧改动 {biggest} 个文件")
+    elif biggest >= DIFFICULTY_BIG_DIFF_FILES:
+        hit = "单侧改动特别大"
+        evidence.append(f"单侧改动 {biggest} 个文件")
+    elif total >= DIFFICULTY_BIG_DIFF_TOTAL:
+        hit = "两侧改动合计特别大"
+        evidence.append(f"两侧改动合计 {total} 个文件")
+    elif len(groups) >= 3 and len(clauses) >= 5 and biggest >= 8:
+        hit = "题面语义复杂且要求多"
+        evidence.append(f"题面同时要求 {'、'.join(groups)}，并列写着 {len(clauses)} 件事")
+    elif len(core) >= 2 and len(clauses) >= 5 and biggest >= 10:
+        hit = "状态流转与权限订阅类要求多"
+        evidence.append(f"题面同时要求 {'、'.join(core)}，并列写着 {len(clauses)} 件事")
+    elif (calls >= DIFFICULTY_HEAVY_TOOL_CALLS or failures >= DIFFICULTY_HEAVY_FAILURES) \
+            and biggest >= DIFFICULTY_GRIND_FILES:
+        hit = "过程曲折且改动规模大"
+        evidence.append(f"单侧工具调用 {calls} 次、失败 {failures} 次，"
+                        f"单侧改动 {biggest} 个文件")
+
+    score = (biggest + 4 * len(groups) + 2 * len(clauses) + calls // 10
+             + (5 if cross_side else 0) + (2 if contract else 0))
+    level = DIFFICULTY_HELL if hit else DIFFICULTY_HARD
+    if hit:
+        note = f"{hit}，按特别复杂处理，验收时判一次难度"
+    else:
+        note = (f"没命中地狱级形态（单侧改动 {biggest} 个文件、两侧合计 {total} 个、"
+                f"题面语义 {len(groups)} 组、并列需求 {len(clauses)} 件、"
+                f"工具调用 {calls} 次），按困难处理")
+    return {"等级": level, "依据": evidence, "命中条": hit, "需要人工确认": bool(hit),
+            "复杂度分": score,
+            # 相对候选：本批里改动够大、题面语义又不止一组的，按复杂度分再挑最重的几条
+            "相对候选": bool(biggest >= DIFFICULTY_RELATIVE_FILES and len(groups) >= 2),
+            "单侧改动": biggest, "两侧改动": total, "语义组": groups,
+            "并列需求": len(clauses), "工具调用": calls, "失败调用": failures,
+            "涉及契约文件": contract, "说明": note}
+
+
 # 工作簿任务类型 → 结果表任务类型的映射，等平台枚举确定后只改这里
 TASK_TYPE_MAP = {
     "代码生成": "代码生成",

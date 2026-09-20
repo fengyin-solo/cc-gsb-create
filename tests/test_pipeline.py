@@ -629,6 +629,94 @@ def test_row_uses_task_meta_override(tmp_path: Path) -> None:
     assert row["Harness 版本"] == "2.1.197"
 
 
+def _heavy_facts(parent: Path, folder: str, *, files: int = 45) -> None:
+    """把这条的事实卡改成"跨前后端的大改动"，用来触发难度闸门。"""
+    path = parent / folder / "verify/round-1.facts.json"
+    facts = C.read_json(path, {}) or {}
+    paths = (["frontend/src/views/Dashboard.vue", "frontend/src/api/index.ts"]
+             + [f"frontend/src/components/Widget{i}.vue" for i in range(files // 2)]
+             + ["backend/src/main/java/com/demo/controller/AdminController.java",
+                "backend/src/main/resources/schema.sql"]
+             + [f"backend/src/main/java/com/demo/service/Service{i}.java" for i in range(files // 2)])
+    for side in ("A", "B"):
+        facts[side]["diff"] = {
+            "files": [{"change": "M", "path": item} for item in paths],
+            "file_count": len(paths),
+            "shortstat": f"{len(paths)} files changed, 900 insertions(+), 10 deletions(-)",
+            "test_case_count": 0,
+        }
+    facts["prompt"] = ("分享给同事要看得到状态与有效期，过期、无权限、取消都要说明；"
+                       "统计每个行业的项目数量与平均交付周期，能切换与合计；"
+                       "批量订阅栏目后在站内给出提醒，提醒最多留最近若干条。")
+    C.write_json(path, facts)
+
+
+def test_detect_difficulty_marks_cross_stack_big_change_as_hell(tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    _heavy_facts(parent, folder)
+    facts = C.read_json(parent / folder / "verify/round-1.facts.json", {})
+    detected = C.detect_difficulty(facts)
+    assert detected["等级"] == C.DIFFICULTY_HELL
+    assert detected["命中条"] == "跨前后端且改动规模大"
+    assert any("前后端" in item for item in detected["依据"])
+
+
+def test_detect_difficulty_keeps_small_task_hard() -> None:
+    """题面写得再花，产物没动到东西就不算特别复杂。"""
+    facts = {
+        "prompt": "分享、有效期、权限、订阅、提醒、批量、统计、合计、空态都要；"
+                  "状态变更留时间；没有记录时给出说明；切换后回来仍停在原处。",
+        "A": {"diff": {"files": [{"change": "M", "path": "src/App.vue"}], "file_count": 1},
+              "trace_summary": {"tool_calls": 20, "failed_calls": 0}},
+        "B": {"diff": {"files": [{"change": "M", "path": "src/App.vue"}], "file_count": 1},
+              "trace_summary": {"tool_calls": 18, "failed_calls": 1}},
+    }
+    assert C.detect_difficulty(facts)["等级"] == C.DIFFICULTY_HARD
+
+
+def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
+    """机器信号是地狱、表里还是默认困难时不许写表；判定过（哪怕仍判困难）就放行。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    task = C.select_tasks(parent, [1])[0]
+    _heavy_facts(parent, folder)
+    row = RES.row_for(parent, task)
+    problems = RES.validate_row(parent, row)
+    assert any("任务难度" in item and "地狱" in item for item in problems), problems
+
+    args = RES.build_parser().parse_args(
+        ["difficulty", "--parent", str(parent), "--execute"])
+    RES.cmd_difficulty(args)
+    meta = C.read_json(parent / folder / "verify/round-1.meta.json", {})
+    assert meta["任务难度"] == C.DIFFICULTY_HELL
+    assert meta["判定依据"]
+    assert not [item for item in RES.validate_row(parent, RES.row_for(parent, task))
+                if "任务难度" in item]
+
+
+def test_difficulty_accepts_written_hard_override(tmp_path: Path) -> None:
+    """人写困难 + 判定依据时认人的判定：机器信号只作为提醒。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    task = C.select_tasks(parent, [1])[0]
+    _heavy_facts(parent, folder)
+    C.write_json(parent / folder / "verify/round-1.meta.json",
+                 {"任务难度": "困难", "判定依据": "改动都是同一套模板的重复替换，没有新增逻辑"})
+    row = RES.row_for(parent, task)
+    assert row["任务难度"] == "困难"
+    assert not [item for item in RES.validate_row(parent, row) if "任务难度" in item]
+
+
+def test_difficulty_batch_warning_when_all_hard(tmp_path: Path, capsys) -> None:
+    """整批清一色困难要点出来，别让默认值堆满整列。"""
+    parent = _build_fake_parent(tmp_path)
+    row = RES.row_for(parent, C.select_tasks(parent, [1])[0])
+    rows = [dict(row, **{"编号": number}) for number in range(1, 7)]
+    warnings = RES.difficulty_batch_warnings(parent, rows)
+    assert any("全是困难" in item for item in warnings)
+
+
 def _git(args: list[str], cwd: Path) -> str:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True,
                           text=True, check=True).stdout.strip()

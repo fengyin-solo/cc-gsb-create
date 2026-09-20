@@ -500,6 +500,14 @@ def cmd_brief(args) -> None:
             "编号": task["编号"],
             "folder": folder,
             "prompt": C.prompt_for_side(task),
+            "任务难度建议": {
+                "口径": "验收时一起判难度：特别复杂的写地狱，别整批一律困难；"
+                        "这里只是机器信号（绝对形态 + 本批最重的那几条），落表的值以"
+                        "gsb_result.py difficulty --detect 的判定为准，人工改判就改"
+                        "verify/round-1.meta.json 的任务难度，并写清判定依据",
+                "机器判定": C.detect_difficulty(facts) if facts
+                else {"说明": "还没有事实卡，判不出来"},
+            },
             "写前必读": [
                 "结论只能是 A 更好 / Same / B 更好",
                 f"理由 {MIN_HAN} 到 {MAX_HAN} 个汉字，A、B 都要分别写好与不好，最后写为什么这样权衡",
@@ -1431,7 +1439,7 @@ ADVERSARIAL_PROMPT = """这条 pair-wise 对比已经判成 Same。只看下面�
 
 已写理由：{reason}
 
-只回一行 JSON：{{"判定":"确有差异: A 更好|确有差异: B 更好|确实等价","说明":"不超过 40 字"}}
+只回一行 JSON，键用双引号，花括号只写一层：{"判定":"确有差异: A 更好|确有差异: B 更好|确实等价","说明":"不超过 40 字"}
 """
 
 
@@ -1464,16 +1472,36 @@ def run_adversarial(parent: Path, folder: str, *, key_file=None) -> dict:
                        "说明": f"{result.get('reason')} {str(result.get('detail', ''))[:200]}".strip()})
         return record
     raw = str(result.get("text") or "")
-    try:
-        start, end = raw.find("{"), raw.rfind("}")
-        parsed = json.loads(raw[start:end + 1])
+    parsed = _parse_first_json(raw)
+    if parsed is None:
+        record.update({"判定": "模型复核不可用", "依据": [],
+                       "说明": f"解析失败；原文 {raw[:180]}"})
+    else:
         record.update({"判定": str(parsed.get("判定", "")).strip(),
                        "依据": [str(x) for x in (parsed.get("依据") or [])],
                        "说明": str(parsed.get("说明", "")).strip()[:600]})
-    except Exception as exc:  # noqa: BLE001 - 解析失败按不可用处理，不静默放过
-        record.update({"判定": "模型复核不可用", "依据": [],
-                       "说明": f"解析失败：{exc}；原文 {raw[:180]}"})
     return record
+
+
+def _parse_first_json(raw: str) -> dict | None:
+    """从模型输出里抠出第一个 JSON 对象。
+
+    2026-09-20 实测：提示里的花括号示例如果写成两层，模型会照抄成 {{"判定":...}}，
+    这里顺带容忍一层多余花括号与前后多余文字，不因为这种格式毛刺把复核判成不可用。
+    """
+    candidates: list[str] = []
+    start, end = raw.find("{"), raw.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(raw[start:end + 1])
+        candidates.append(raw[start:end + 1].replace("{{", "{").replace("}}", "}"))
+    for text in candidates:
+        try:
+            parsed = json.loads(text)
+        except Exception:  # noqa: BLE001 - 换下一种写法再试
+            continue
+        if isinstance(parsed, dict) and parsed.get("判定"):
+            return parsed
+    return None
 
 
 def cmd_adversarial(args) -> None:

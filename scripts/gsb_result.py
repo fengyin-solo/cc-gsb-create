@@ -6,6 +6,7 @@
       --env-level "有外部依赖，未容器化" --harness-version 2.1.197 --execute
   python3 scripts/gsb_result.py append   --parent <P> --range 1-21 --execute
   python3 scripts/gsb_result.py validate --parent <P>
+  python3 scripts/gsb_result.py difficulty --parent <P> --range 1-21 --execute
 """
 
 from __future__ import annotations
@@ -74,6 +75,36 @@ def resolve_env_level(parent: Path, folder: str, meta: dict) -> tuple[str, dict]
     return detected["等级"], {"来源": "自动判定", "repo": str(repo), **detected}
 
 
+def task_meta_difficulty(parent: Path, folder: str) -> tuple[str, list[str]]:
+    """这道题在验收时写下的难度判定（`verify/round-1.meta.json`）。
+
+    依据的键名跟已有数据对齐：主用 `判定依据`，也认 `任务难度依据`；写成字符串或
+    字符串列表都行。
+    """
+    meta = load_task_meta(parent, folder)
+    value = str(meta.get("任务难度", "") or "").strip()
+    evidence = meta.get("判定依据") or meta.get("任务难度依据") or []
+    if isinstance(evidence, str):
+        evidence = [evidence]
+    return value, [str(item) for item in evidence]
+
+
+def resolve_difficulty(parent: Path, folder: str, profile: dict) -> tuple[str, dict]:
+    """任务难度：题面判定 > 项目默认值。
+
+    这一列是两档枚举（困难 / 地狱），选题难度天然有高有低，不许整批一律填困难：
+    验收时要对每道题判一次，特别复杂的判成地狱。判定落在
+    `verify/round-1.meta.json`（`gsb_result.py difficulty --detect --execute` 起草、
+    人工改），机器信号只用来把"像地狱"的挑出来逼人判一次，不直接决定表里的值；
+    `validate_row` 会拦下"机器建议地狱但还没判定"的记录。
+    """
+    explicit, evidence = task_meta_difficulty(parent, folder)
+    if explicit:
+        return explicit, {"来源": "题面判定（verify/round-1.meta.json）", "依据": evidence}
+    return str(profile.get("任务难度", "") or "").strip(), \
+        {"来源": "项目默认值（gsb-project-profile.json）"}
+
+
 def row_for(parent: Path, task: dict) -> dict:
     folder = task["子文件夹名称"]
     paths = C.task_paths(parent, folder)
@@ -84,13 +115,14 @@ def row_for(parent: Path, task: dict) -> dict:
     manifest = C.load_manifest(parent)
     base_commit = manifest.get("base_commit", "")
     env_level, _ = resolve_env_level(parent, folder, meta)
+    difficulty, _ = resolve_difficulty(parent, folder, profile)
 
     row = {
         "编号": task["编号"],
         "子文件夹名称": folder,
         "User Prompt": C.prompt_for_side(task),
         "任务类型": C.TASK_TYPE_MAP.get(task["任务类型"], task["任务类型"]),
-        "任务难度": meta.get("任务难度", ""),
+        "任务难度": difficulty,
         "语言/框架": meta.get("语言/框架", ""),
         "Harness": meta.get("Harness", "Claude Code"),
         "Harness 版本": meta.get("Harness 版本", ""),
@@ -192,6 +224,7 @@ def append_ready(parent: Path, numbers: list[int] | None = None, *,
     保证"验收完一条就写一条，不等整批"和"哪条没过、为什么"口径一致。
     """
     parent = Path(parent)
+    clear_difficulty_cache()
     tasks = C.select_tasks(parent, numbers)
     existing = {str(r.get("编号")) for r in load_rows(parent)}
     rows, skipped = [], []
@@ -244,6 +277,149 @@ def env_level_problems(parent: Path, folder: str, value: str) -> list[str]:
     return problems
 
 
+_DIFFICULTY_FLAG_CACHE: dict[str, dict] = {}
+
+
+def clear_difficulty_cache() -> None:
+    """命令入口清一次：同一批数据在一次命令里只算一遍难度信号。"""
+    _DIFFICULTY_FLAG_CACHE.clear()
+
+
+def difficulty_flags(parent: Path, tasks: list[dict] | None = None) -> dict[str, dict]:
+    """整批的难度信号：哪些题像地狱（含绝对命中和本批最重的那几条）。
+
+    绝对命中看的是"跨栈大改、单侧特别大、状态订阅类要求特别多"这些形态；
+    相对命中解决"小项目里也有相对最复杂的那道"：本批改动够大、题面语义不止一组的题
+    里，按复杂度分取最重的前 15%（至少一条）。两路都只是"要人判一次"的信号，
+    落表的值仍以 `verify/round-1.meta.json` 为准。
+    """
+    key = str(parent)
+    if key in _DIFFICULTY_FLAG_CACHE:
+        return _DIFFICULTY_FLAG_CACHE[key]
+    if tasks is None:
+        tasks = [task for task in C.select_tasks(parent, None) if not C.is_skipped(task)]
+    info: dict[str, dict] = {}
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        facts = C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.facts.json", {}) or {}
+        if not facts:
+            continue
+        detected = C.detect_difficulty(facts)
+        info[folder] = {"编号": task["编号"], "等级": detected["等级"],
+                        "依据": list(detected["依据"]), "命中的形态": detected["命中条"],
+                        "说明": detected["说明"], "复杂度分": detected["复杂度分"],
+                        "候选": detected["相对候选"]}
+    share = max(1, int(round(len(info) * C.DIFFICULTY_RELATIVE_SHARE)))
+    candidates = [folder for folder, item in info.items()
+                  if item["候选"] and item["等级"] != C.DIFFICULTY_HELL]
+    candidates.sort(key=lambda folder: -info[folder]["复杂度分"])
+    for folder in candidates[:share]:
+        item = info[folder]
+        item["等级"] = C.DIFFICULTY_HELL
+        item["命中的形态"] = "本批里最重的几条"
+        item["依据"] = item["依据"] + [
+            f"本批里改动与需求最重的前 {share} 条之一（复杂度分 {item['复杂度分']}）"]
+    _DIFFICULTY_FLAG_CACHE[key] = info
+    return info
+
+
+def difficulty_problems(value: str) -> list[str]:
+    """任务难度只在「困难 / 地狱」两档里取值：平台两档都收，写法不对建单会挂。"""
+    if value in C.DIFFICULTY_LEVELS:
+        return []
+    return [f"任务难度取值不合法: {value or '<空>'}，"
+            f"只能是 {' / '.join(C.DIFFICULTY_LEVELS)}"]
+
+
+def difficulty_judgement_problems(parent: Path, folder: str, facts: dict,
+                                  value: str) -> list[str]:
+    """难度要在验收时判过，而且不许把机器信号里的地狱悄悄留在困难。
+
+    机器只给建议，最终落表的值以 `verify/round-1.meta.json` 的人工判定为准：
+    判困难也行，但要在 meta 里把理由写进 `任务难度依据`，这样"整批困难"就不是
+    默认值堆出来的，而是逐条判过的结论。
+    """
+    if not facts:
+        return []
+    detected = difficulty_flags(parent).get(folder)
+    if not detected:
+        return []
+    explicit, evidence = task_meta_difficulty(parent, folder)
+    if detected["等级"] == C.DIFFICULTY_HELL and value != C.DIFFICULTY_HELL:
+        if explicit and evidence:
+            return []          # 写清理由的人工判定优先
+        detail = "；".join(detected["依据"][:2]) or detected["说明"]
+        head = (f"任务难度是 {value}" if value else "任务难度还没判")
+        return [f"{head}，但按产物与题面信号是地狱（{detail}）："
+                "验收时判成地狱，或在 verify/round-1.meta.json 里用 判定依据 写清"
+                "为什么按困难处理"]
+    if value == C.DIFFICULTY_HELL and not explicit:
+        return [f"任务难度写的是地狱，但机器信号只到困难（{detected['说明']}）："
+                "把判定依据写进 verify/round-1.meta.json（任务难度 + 判定依据），或改回困难"]
+    return []
+
+
+def difficulty_hint(parent: Path, folder: str, row: dict) -> str:
+    """题面判定和产物信号打架时点一句：不改表，只提醒复核。
+
+    自动判定不会打架（表里就是按信号写的），会打架的只有人在 meta 里写的判定，
+    所以这里点出来的是"人写困难、产物像地狱"，反过来也提醒一句。
+    """
+    facts = C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.facts.json", {}) or {}
+    if not facts:
+        return ""
+    value = str(row.get("任务难度") or "").strip()
+    explicit, _ = task_meta_difficulty(parent, folder)
+    if explicit and value and explicit != value:
+        return (f"表里写的是 {value}，题面判定写的是 {explicit}；"
+                "两者对不上，确认一下哪一边是最终结论")
+    detected = difficulty_flags(parent).get(folder)
+    if not detected or not value or detected["等级"] == value:
+        return ""
+    detail = "；".join(detected["依据"][:3]) or detected["说明"]
+    return (f"任务难度写的是 {value}，按产物与过程信号是 {detected['等级']}"
+            f"（{detail}）；确认是有意为之，还是该按 references/result-workbook.md 的口径改判")
+
+
+def difficulty_distribution(parent: Path, rows: list[dict]) -> dict:
+    """整批难度分布 + 没判定的编号 + 判定与机器信号不一致的编号，给 validate 用。"""
+    counts = {level: 0 for level in C.DIFFICULTY_LEVELS}
+    conflict: list[str] = []
+    unjudged: list[str] = []
+    flags = difficulty_flags(parent)
+    for row in rows:
+        value = str(row.get("任务难度") or "").strip()
+        if value in counts:
+            counts[value] += 1
+        folder = str(row.get("子文件夹名称", "") or "")
+        detected = flags.get(folder) if folder else None
+        if not detected:
+            continue
+        if detected["等级"] == value:
+            continue
+        explicit, _ = task_meta_difficulty(parent, folder)
+        if explicit:
+            conflict.append(f"{row.get('编号')}（判定 {explicit}，信号 {detected['等级']}）")
+        elif detected["等级"] == C.DIFFICULTY_HELL:
+            unjudged.append(str(row.get("编号")))
+    return {**counts, "还没判定": unjudged, "与信号不一致": conflict}
+
+
+def difficulty_batch_warnings(parent: Path, rows: list[dict]) -> list[str]:
+    """整批难度分布的口径提醒：不许整批一律困难，复杂的那几道要判成地狱。"""
+    if len(rows) < 6:
+        return []
+    info = difficulty_distribution(parent, rows)
+    out: list[str] = []
+    if not info[C.DIFFICULTY_HELL]:
+        out.append(f"整批 {len(rows)} 条全是困难：特别复杂的题要在验收时判成地狱，"
+                   "逐条跑 gsb_result.py difficulty --detect 看信号"
+                   + (f"（还有 {len(info['还没判定'])} 条没判定）" if info["还没判定"] else ""))
+    if info["与信号不一致"]:
+        out.append(f"这几条写的是人工判定，和机器信号对不上，确认是有意为之：{info['与信号不一致']}")
+    return out
+
+
 def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> list[str]:
     problems: list[str] = []
     for column in ("编号", "User Prompt", "任务类型", "任务难度", "语言/框架",
@@ -254,10 +430,15 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
     folder = str(row.get("子文件夹名称", "") or "")
+    problems.extend(difficulty_problems(str(row.get("任务难度", "") or "").strip()))
     problems.extend(env_level_problems(parent, folder, str(row.get("环境可复现等级", "") or "")))
     paths = C.task_paths(parent, folder) if folder else None
     facts = (C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}) if paths else {}
     frozen = bool(folder) and C.is_frozen(parent, folder)
+    if folder and not frozen:
+        # 难度要判一次才算验收完：机器信号说地狱、表里却留困难的，先判（冻结记录不再翻）
+        problems.extend(difficulty_judgement_problems(
+            parent, folder, facts, str(row.get("任务难度", "") or "").strip()))
     if folder:
         reason = C.read_json(paths["verify"] / "round-1.reason.json", {}) or {
             "结论": row.get("GSB 结论", ""), "理由": row.get("GSB 理由", ""),
@@ -333,6 +514,9 @@ def row_warnings(parent: Path, row: dict) -> list[str]:
     }
     facts = C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}
     warnings = list(R.row_warnings(parent, folder, reason, facts))
+    hint = difficulty_hint(parent, folder, row)
+    if hint:
+        warnings.append(hint)
     # 结果表里的 Harness 版本是人填的档案值，和容器里实际跑出来的版本对不上要提醒一下
     declared = str(row.get("Harness 版本") or "").strip()
     if declared:
@@ -345,6 +529,7 @@ def row_warnings(parent: Path, row: dict) -> list[str]:
 
 def cmd_validate(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    clear_difficulty_cache()
     rows = load_rows(parent)
     if not rows:
         C.print_json({"parent": str(parent), "ok": False, "error": f"没有 {C.RESULT_NAME}"})
@@ -358,11 +543,75 @@ def cmd_validate(args) -> None:
              for r in rows if str(r.get("子文件夹名称")) not in frozen]
     batch = R.cross_record_problems(texts) if len(texts) >= 2 else []
     batch.extend(R.baseline_issue_batch_problems(texts))
+    warnings = R.same_ratio_warnings(texts)
+    warnings.extend(difficulty_batch_warnings(parent, rows))
     C.print_json({"parent": str(parent), "rows": len(rows),
                   "bad": [r for r in report if r["问题"]], "batch_problems": batch,
-                  "batch_warnings": R.same_ratio_warnings(texts),
+                  "batch_warnings": warnings,
+                  "难度分布": difficulty_distribution(parent, rows),
                   "warnings": [r for r in report if r["警告"]],
                   "ok": not any(r["问题"] for r in report) and not batch})
+
+
+def cmd_difficulty(args) -> None:
+    """验收时判难度：按事实卡给每道题一个建议，需要时写进题面判定文件。
+
+    机器建议只负责把「像地狱」的挑出来逼人判一次，最终落表的值以
+    `verify/round-1.meta.json` 为准：人写过的判定默认不改，要覆盖加 `--force`。
+    `--execute` 只给机器建议地狱、又还没判定过的题起草判定；加 `--all` 连建议困难的
+    一起写，这样每条都有一份判定记录。
+    """
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    clear_difficulty_cache()
+    flags = difficulty_flags(parent, [task for task in tasks if not C.is_skipped(task)])
+    rows = {str(row.get("编号")): row for row in load_rows(parent)}
+    items, written, kept = [], [], []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        if C.is_skipped(task):
+            items.append({"编号": task["编号"], "folder": folder, "建议": "",
+                          "原因": "代码理解类，不占结果表，跳过"})
+            continue
+        item = {"编号": task["编号"], "folder": folder,
+                "表里": str((rows.get(str(task["编号"])) or {}).get("任务难度") or "")}
+        explicit, evidence = task_meta_difficulty(parent, folder)
+        if explicit:
+            item["题面判定"] = explicit
+            item["判定依据"] = evidence
+        detected = flags.get(folder)
+        if not detected:
+            item.update({"建议": "", "原因": "还没有事实卡，先跑 gsb_facts.py --execute"})
+            items.append(item)
+            continue
+        item.update({"建议": detected["等级"], "依据": detected["依据"],
+                     "命中的形态": detected["命中的形态"], "说明": detected["说明"]})
+        # 人写过的判定默认不动；但"机器说地狱、人写困难又没写理由"这种默认值堆出来的
+        # 旧判定，--execute 时按建议改写（要保留就在 meta 里补 任务难度依据）
+        stale_override = bool(explicit) and detected["等级"] == C.DIFFICULTY_HELL \
+            and explicit != C.DIFFICULTY_HELL and not evidence
+        if explicit and not args.force and not stale_override:
+            kept.append(folder)
+            items.append(item)
+            continue
+        if args.execute and (args.all or detected["等级"] == C.DIFFICULTY_HELL):
+            meta = load_task_meta(parent, folder)
+            meta["任务难度"] = detected["等级"]
+            meta["判定依据"] = "；".join(detected["依据"]) or detected["说明"]
+            meta["updated_at"] = C.now_iso()
+            C.write_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", meta)
+            written.append(folder)
+        items.append(item)
+    judged = set(kept) | set(written)
+    pending = [item["folder"] for item in items
+               if item.get("建议") == C.DIFFICULTY_HELL and item["folder"] not in judged]
+    summary = {"parent": str(parent), "execute": bool(args.execute), "条数": len(items),
+               "写进题面判定": written, "保留已有判定": kept, "待判定": pending,
+               "建议分布": {level: sum(1 for i in items if i.get("建议") == level)
+                            for level in C.DIFFICULTY_LEVELS}}
+    if args.verbose:
+        summary["明细"] = items
+    C.print_json(summary)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -391,6 +640,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("validate")
     p.add_argument("--parent", required=True)
     p.add_argument("--range", default="")
+
+    p = sub.add_parser("difficulty")
+    p.add_argument("--parent", required=True)
+    p.add_argument("--range", default="")
+    p.add_argument("--execute", action="store_true",
+                   help="把建议地狱的判定写进 verify/round-1.meta.json")
+    p.add_argument("--all", action="store_true",
+                   help="连建议困难的题也写一份判定记录")
+    p.add_argument("--force", action="store_true",
+                   help="覆盖已经写过的题面判定（默认不动人写过的任务难度）")
+    p.add_argument("--verbose", action="store_true", help="打印每条的信号依据")
     return parser
 
 
@@ -400,7 +660,8 @@ def main() -> None:
         if args.confirm != "APPEND":
             C.die("append --execute 需要 --confirm APPEND")
     try:
-        {"profile": cmd_profile, "append": cmd_append, "validate": cmd_validate}[args.command](args)
+        {"profile": cmd_profile, "append": cmd_append, "validate": cmd_validate,
+         "difficulty": cmd_difficulty}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 
