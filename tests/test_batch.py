@@ -174,9 +174,9 @@ def test_skill_documents_batch_entry_point() -> None:
     assert "多项目批量" in skill
 
 
-def test_claude_parallel_defaults_are_ten() -> None:
-    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == 10
-    assert SUP.build_parser().parse_args(["--parent", "."]).parallel == 10
+def test_claude_parallel_defaults_are_six() -> None:
+    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == 6
+    assert SUP.build_parser().parse_args(["--parent", "."]).parallel == 6
 
 
 def test_detach_child_does_not_log_twice(tmp_path: Path, capsys) -> None:

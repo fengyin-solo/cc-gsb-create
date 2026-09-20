@@ -8,7 +8,7 @@
 
 用法：
   python3 scripts/gsb_supervise.py --parent <父目录> --range 1-26 \
-      --parallel 10 --execute --confirm SUPERVISE
+      --parallel 6 --execute --confirm SUPERVISE
   # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 
 每一轮的节拍：
@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 批量守护：一直推到全部交付")
     parser.add_argument("--parent", required=True)
     parser.add_argument("--range", default="")
-    parser.add_argument("--parallel", type=int, default=10)
+    parser.add_argument("--parallel", type=int, default=6)
     parser.add_argument("--max-rounds", type=int, default=12, help="最多推这么多轮")
     parser.add_argument("--max-stall-rounds", type=int, default=2,
                         help="连续这么多轮待交付数没减少就停下来报用户")

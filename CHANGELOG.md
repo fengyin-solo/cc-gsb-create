@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2026-09-20 Claude 跑题并发从 10 调回 6
+
+- `gsb_runner.py`、`gsb_supervise.py`、`gsb_batch.py` 的 `--parallel` 默认值由 10 改为 6，
+  `GATEWAY_CONCURRENCY_CEILING` 同步收回到 6（超过就照旧拦下，不会偷偷跑满）。
+- 限流降档沿用现有档位比例（`PRESSURE_STEPS` 1.0 / 0.67 / 0.5 / 0.34），
+  基准变 6 之后就是 6 → 4 → 3 → 2，撞 429 仍然只降档、退避、重排，不暂停整批。
+- 命令示例与口径同步更新：SKILL.md、[references/run-and-retry.md](references/run-and-retry.md)；
+  回归测试改名为 `test_runner_parallel_default_is_six` / `test_claude_parallel_defaults_are_six`，
+  并把压力降档测试的基准值从 10 改成 6。
+
 ## 2026-09-20 Same 加四角度留痕与独立复核
 
 - 四角度留痕（B）：判 `Same` 的 `round-1.reason.json` 必须带 `Same核查`，四个键固定为

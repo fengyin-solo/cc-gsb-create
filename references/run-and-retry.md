@@ -34,20 +34,20 @@
 
 ## 并发：令牌池
 
-全局同时跑 claude 的容器数不超过 10（模型网关的并发额度），一个任务的两侧各占一个令牌。
+全局同时跑 claude 的容器数不超过 6（模型网关的并发额度），一个任务的两侧各占一个令牌。
 其余环节按下面的上限并起来：
 
 | 环节 | 占令牌 | 并行度 |
 |---|---|---|
-| seed（rsync + 校验） | 否 | 10 |
-| 跑 claude | 是 | 10（全局） |
-| 采集轨迹 + 校验 | 否 | 10 |
+| seed（rsync + 校验） | 否 | 6 |
+| 跑 claude | 是 | 6（全局） |
+| 采集轨迹 + 校验 | 否 | 6 |
 | 提交推送 + 回读 | 否 | 4 |
 | 装依赖 + 构建 | 否 | 2 |
 | 起服务 + 录屏 | 否 | 1（串行） |
 | 写事实卡 / 文案 / 结果表 | 否 | 1 |
 
-调度用滑动窗口：先起满 10 个令牌，谁先跑完释放令牌就补下一个，直到范围内全部起过。
+调度用滑动窗口：先起满 6 个令牌，谁先跑完释放令牌就补下一个，直到范围内全部起过。
 同一任务的两侧尽量相邻入队，让两次跑的环境条件最接近。
 
 调度粒度是"一轮"而不是"一侧"：每轮跑完就释放槽位、立刻补下一个，
@@ -157,7 +157,7 @@
 
 | 类型 | 判据 | 处理 |
 |---|---|---|
-| 限流 | 429 / `max_parallel_requests` / `RateLimitError` | 不是网关挂了：**整批并发降一档**（10→7→5→3），这一侧带抖动退避重排；安静 3 分钟后每档慢慢放回。不停批、不算模型失败次数 |
+| 限流 | 429 / `max_parallel_requests` / `RateLimitError` | 不是网关挂了：**整批并发降一档**（6→4→3→2），这一侧带抖动退避重排；安静 3 分钟后每档慢慢放回。不停批、不算模型失败次数 |
 | 基础设施 | TLS / SSL_ERROR / 401 / 403 / 网关不可达 / 镜像拉不到 / 全程没有工具调用且重试刷满 | 不算模型失败次数，这一侧按原轮次重排队；暂停开新轮、每 45 秒探活一次，恢复后自动接着跑；**最多冻 10 分钟**，到点直接继续排队（不再把剩下的侧一次性 `deferred`） |
 | 推送 | `push_failed`（预检、推送、回读失败） | 只重推，不重跑模型；**回读失败（推送已发出但读不到）不计失败次数**，只复核一次；连续 4 次真失败才转 `deferred` 等 `resume` |
 | 模型 | `timeout` / `stalled` / `no_changes` / 非基础设施的 `environment_failed` | 排到队尾重试；同类指纹连续 2 次就熔断这一侧转 `deferred` |
@@ -187,7 +187,7 @@ python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
 ```bash
 python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
-  --parallel 10 --execute --confirm SUPERVISE
+  --parallel 6 --execute --confirm SUPERVISE
 # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 ```
 
@@ -197,7 +197,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 两个 recorder 抢同一个屏幕只会两边都变慢。
 
 同一把 key 同一时间只跑一个批次。网关的并发额度按 key 在多个批次/项目之间共享，
-当前统一按 10 路运行；若实际撞到 429，调度器会自动降档并退避重排。
+当前统一按 6 路运行；若实际撞到 429，调度器会自动降档并退避重排。
 
 ## 重置工作区
 
@@ -239,7 +239,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 
 ```bash
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
-  --parallel 10 --detach --execute --confirm RUN
+  --parallel 6 --detach --execute --confirm RUN
 ```
 
 `resume` 只挑状态不是 `pushed` 的侧，先打印要补哪些，再走同一套滚动调度；
