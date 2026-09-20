@@ -180,6 +180,19 @@ EVIDENCE_PATTERNS = [
     re.compile(r"(Error|error|Exception|failed|Traceback|exit code|EADDRINUSE|ModuleNotFound)"),
 ]
 
+# Same 是兜底，不是默认结论：两边确实分不出高下时才用，而且要说清为什么分不出。
+# 这里不强制"必须写出一条差异"（有些题真的等价），但要求 Same 的论证足够具体：
+# 至少两处具体对象，并且收尾点明两边不相上下。
+SAME_MIN_HAN = 260
+SAME_MIN_EVIDENCE = 2
+SAME_TIE_MARKERS = (
+    "分不出高下", "难以分出", "难分高下", "不相上下", "差不多", "打到平手", "打成平手",
+    "平手", "各有取舍", "互相抵消", "相互抵消", "抵消", "各有优劣", "不分伯仲",
+)
+# 整批 Same 占比：超过这个比例就不像"真的都等价"，更像没去找差异
+SAME_RATIO_PROBLEM = 0.5
+SAME_RATIO_WARNING = 0.3
+
 # 口吻：理由要像人看完两个提交后说的话，不是实现清单，也不是 A/B 逐句对仗的报表
 IDENTIFIER_PATTERNS = [
     re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z]{1,5}\b"),        # 文件名：Viewer.tsx
@@ -998,11 +1011,37 @@ def check_one(text: str, verdict: str) -> list[str]:
             problems.append(f"{message}（命中 {found.group(0)}）")
     if not any(pattern.search(text) for pattern in EVIDENCE_PATTERNS):
         problems.append("没有任何具体文件名、命令或报错原文")
-    if verdict == "Same" and han < 260:
+    if verdict == "Same" and han < SAME_MIN_HAN:
         problems.append("Same 的说明太短，要写清等价点与相互抵消的优劣")
+    if verdict == "Same":
+        # Same 只做兜底：先按需求覆盖、可运行性、改动质量、过程四个角度找差异，
+        # 找不到才判 Same，并且要把"为什么分不出高下"落到具体对象上。
+        objects = anchor_evidence_tokens(text) + evidence_objects(text)
+        if len(set(objects)) < SAME_MIN_EVIDENCE:
+            problems.append(
+                f"Same 至少要点到 {SAME_MIN_EVIDENCE} 处具体对象（文件名、命令、报错或界面元素），"
+                "先说清两边各自做到什么，再说明为什么分不出高下")
+        if not any(marker in text for marker in SAME_TIE_MARKERS):
+            problems.append(
+                "Same 的收尾要写明为什么两边分不出高下（例如两边差不多、各有取舍相互抵消）")
     if "A" not in text or "B" not in text:
         problems.append("没有分别写 A 与 B")
     return problems
+
+
+def evidence_objects(text: str) -> list[str]:
+    """理由里点到的界面元素与英文报错原文也算具体对象。
+
+    引号里的界面文案（按钮、栏目标题一类）与常见界面名词都算，这样纯前端题
+    在没有新文件名时也能满足"点到具体对象"。
+    """
+    tokens: list[str] = []
+    for pattern in EVIDENCE_PATTERNS[2:]:
+        tokens.extend(match.group(0) for match in pattern.finditer(text))
+    tokens.extend(re.findall(r"[「“\"]([^」”\"]{2,20})[」”\"]", text))
+    tokens.extend(re.findall(
+        r"(按钮|图标|弹层|弹窗|输入框|卡片|面板|标签|表单项|提示条|提醒|入口|页脚|页头|铃铛|时间轴)", text))
+    return tokens
 
 
 def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[list[str], list[dict]]:
@@ -1120,6 +1159,7 @@ def cross_record_problems(items: list[dict]) -> list[str]:
     lengths = [han_count(item["理由"]) for item in items]
     if len(lengths) >= 2 and max(lengths) - min(lengths) < 60:
         problems.append(f"整批长度差只有 {max(lengths) - min(lengths)} 字，至少要有 60 字差")
+    problems.extend(same_ratio_problems(items))
     seen: dict[str, str] = {}
     for item in items:
         for sentence in re.split(r"[。；\n]", item["理由"]):
@@ -1130,6 +1170,33 @@ def cross_record_problems(items: list[dict]) -> list[str]:
                 problems.append(f"整句在两条记录里重复: {sentence[:30]}")
             seen[sentence] = item["folder"]
     return problems
+
+
+def same_ratio_problems(items: list[dict]) -> list[str]:
+    """Same 只做兜底：整批 Same 太多，多半是没按四个角度去找差异。
+
+    超过一半直接拦下，超过三成给提示（提示走 batch_warnings）。
+    """
+    if len(items) < 6:
+        return []
+    same = [item["folder"] for item in items if item.get("verdict") == "Same"]
+    ratio = len(same) / len(items)
+    if ratio > SAME_RATIO_PROBLEM:
+        return [f"整批 Same 占 {len(same)}/{len(items)}（{ratio:.0%}），超过一半；"
+                "Same 只做兜底，逐条按需求覆盖、可运行性、改动质量、过程四个角度复核，"
+                f"有可证差异就改判：{same}"]
+    return []
+
+
+def same_ratio_warnings(items: list[dict]) -> list[str]:
+    if len(items) < 6:
+        return []
+    same = [item["folder"] for item in items if item.get("verdict") == "Same"]
+    ratio = len(same) / len(items)
+    if SAME_RATIO_WARNING < ratio <= SAME_RATIO_PROBLEM:
+        return [f"整批 Same 占 {len(same)}/{len(items)}（{ratio:.0%}），偏高；"
+                f"再按四个角度复核这几条：{same}"]
+    return []
 
 
 def cmd_check(args) -> None:
@@ -1164,10 +1231,13 @@ def cmd_check(args) -> None:
         report.append(entry)
         if folder not in frozen:
             # 冻结记录不进批级查重与初始环境配额
-            items.append({"folder": folder, "理由": text, "group": C.project_group(parent)})
+            items.append({"folder": folder, "理由": text, "verdict": verdict,
+                          "group": C.project_group(parent)})
     batch = cross_record_problems(items) if len(items) >= 2 else []
     batch.extend(baseline_issue_batch_problems(items))
+    batch_warnings = same_ratio_warnings(items)
     C.print_json({"parent": str(parent), "rows": report, "batch_problems": batch,
+                  "batch_warnings": batch_warnings,
                   "warnings": [{"folder": r["folder"], "warnings": r["warnings"]}
                                for r in report if r.get("warnings")],
                   "ok": not any(r["problems"] for r in report) and not batch})

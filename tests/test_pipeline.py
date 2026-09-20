@@ -2875,3 +2875,42 @@ def test_resolve_env_level_meta_overrides_profile_and_detection(tmp_path: Path) 
     value, meta = RES.resolve_env_level(parent, "016421-codegen-1", {})
     assert value == C.ENV_LEVEL_CONTAINERIZED
     assert meta["来源"] == "自动判定"
+
+
+# ---------------------------------------------------------------- Same 只做兜底
+
+def _same_reason(*, objects: int, tie: bool) -> str:
+    """造一条长度够的 Same 理由，用来单独验对象数与收尾口径。"""
+    head = ("A 与 B 都把列表与详情改成从同一份实现取数，字段、跳转与空列表表现都对得上。"
+            "三处的日期写法都是同一套，刷新后仍然一致。")
+    body = ("frontend-portal/src/utils/date.ts 与 frontend-portal/src/components/common/NewsCard.vue "
+            "两处都可以对照，" if objects >= 2 else "只有 frontend-portal/src/utils/date.ts 一处可以对照，")
+    tail = ("两边在展示上没有差别，两者差不多。" if tie
+            else "两边的做法可以互相替代。")
+    filler = ("改动范围都不大，展示逐项对得上，字段缺值时两边一样，点击上去的落点也一样，"
+              "条数、日期与空态说明都一致，这一版的重点只在于把实现收拢。" * 4)
+    return f"{head}{body}{filler}{tail}"
+
+
+def test_same_reason_needs_two_objects_and_tie_ending() -> None:
+    ok = R.check_one(_same_reason(objects=2, tie=True), "Same")
+    assert not [p for p in ok if "Same" in p or "分不出高下" in p], ok
+    few = R.check_one(_same_reason(objects=1, tie=True), "Same")
+    assert any("具体对象" in p for p in few), few
+    no_tie = R.check_one(_same_reason(objects=2, tie=False), "Same")
+    assert any("分不出高下" in p for p in no_tie), no_tie
+
+
+def test_many_same_records_are_flagged() -> None:
+    items = []
+    for index in range(6):
+        items.append({"folder": f"task-{index}", "verdict": "Same" if index < 4 else "A 更好",
+                      "理由": f"第 {index} 条的对比文案" * 20})
+    problems = R.cross_record_problems(items)
+    assert any("Same 占" in item for item in problems), problems
+    three = [{"folder": f"task-{i}", "verdict": "Same" if i < 3 else "B 更好",
+              "理由": f"第 {i} 条的对比文案" * 20} for i in range(6)]
+    assert not [p for p in R.cross_record_problems(three) if "Same 占" in p]
+    warnings = R.same_ratio_warnings(three)
+    assert warnings and "偏高" in warnings[0]
+    assert R.same_ratio_warnings(items[:3]) == []      # 少于 6 条不按比例判

@@ -354,12 +354,13 @@ def cmd_validate(args) -> None:
     # 已提交冻结的记录不参与批级查重与初始环境配额：平台上那份改不了
     frozen = C.submitted_status(parent)
     texts = [{"folder": str(r.get("子文件夹名称")), "理由": str(r.get("GSB 理由", "")),
-              "group": C.project_group(parent)}
+              "verdict": str(r.get("GSB 结论", "")), "group": C.project_group(parent)}
              for r in rows if str(r.get("子文件夹名称")) not in frozen]
     batch = R.cross_record_problems(texts) if len(texts) >= 2 else []
     batch.extend(R.baseline_issue_batch_problems(texts))
     C.print_json({"parent": str(parent), "rows": len(rows),
                   "bad": [r for r in report if r["问题"]], "batch_problems": batch,
+                  "batch_warnings": R.same_ratio_warnings(texts),
                   "warnings": [r for r in report if r["警告"]],
                   "ok": not any(r["问题"] for r in report) and not batch})
 

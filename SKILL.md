@@ -79,6 +79,8 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 # {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
 # 理由开头直接从两边产物的差异写起（不要用这条、这道题指代题目），收尾写比较结果
 # （整体上 A 更好这类说法，不写所以给 A）；初始环境问题一条都不写
+# Same 只做兜底：先按需求覆盖 / 可运行性 / 改动质量 / 过程四个角度逐条找可证差异，
+# 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
 # 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
@@ -277,6 +279,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
 | 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁 |
+| Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；整批 Same 超过一半直接拦，超过三成给提示，要求按四个角度复核后改判 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
