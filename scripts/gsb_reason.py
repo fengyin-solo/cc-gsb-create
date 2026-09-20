@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -192,6 +193,15 @@ SAME_TIE_MARKERS = (
 # 整批 Same 占比：超过这个比例就不像"真的都等价"，更像没去找差异
 SAME_RATIO_PROBLEM = 0.5
 SAME_RATIO_WARNING = 0.3
+
+# Same 的四角度留痕：写 Same 之前必须逐条查过，并且把"查了什么、为什么没差异"落成证据。
+SAME_CHECK_KEY = "Same核查"
+SAME_CHECK_ANGLES = ("需求覆盖", "可运行性", "改动质量", "过程")
+SAME_CHECK_MIN_HAN = 30          # 每个角度至少 30 个汉字
+SAME_CHECK_TOTAL_HAN = 120       # 四个角度合计至少 120 个汉字
+SAME_CHECK_MIN_ANCHORED = 2      # 至少两项能对到声明的锚点里的具体对象
+ADVERSARIAL_NAME = "round-1.same-adversarial.json"
+SAME_APPROVAL_NAME = "same-approved.json"
 
 # 口吻：理由要像人看完两个提交后说的话，不是实现清单，也不是 A/B 逐句对仗的报表
 IDENTIFIER_PATTERNS = [
@@ -1044,11 +1054,90 @@ def evidence_objects(text: str) -> list[str]:
     return tokens
 
 
+# ---------------------------------------------------------------- Same 的四角度留痕与独立复核
+
+def same_check_problems(parent: Path, folder: str, reason: dict) -> list[str]:
+    """Same 必须带四角度核查：需求覆盖 / 可运行性 / 改动质量 / 过程。
+
+    每一项要写清"查了什么、看到什么、为什么不算差异"，所以设了字数下限；
+    另外至少两项要能对上声明的锚点里的具体对象，避免空对空。
+    """
+    if str(reason.get("结论", "")) != "Same":
+        return []
+    block = reason.get(SAME_CHECK_KEY)
+    if not isinstance(block, dict):
+        return [f"Same 需要 {SAME_CHECK_KEY}：按 {'、'.join(SAME_CHECK_ANGLES)} 四个角度"
+                "逐项写清查了什么、为什么不算差异；用 gsb_reason.py same-check 可生成骨架"]
+    problems: list[str] = []
+    anchors = load_anchors(parent, folder)
+    declared = reason.get("依据")
+    blob = anchor_blob(anchors, [str(x).strip() for x in (declared or [])]) if anchors else ""
+    total = 0
+    anchored = 0
+    for angle in SAME_CHECK_ANGLES:
+        text = str(block.get(angle, "") or "").strip()
+        if not text:
+            problems.append(f"{SAME_CHECK_KEY} 缺 {angle}")
+            continue
+        han = han_count(text)
+        total += han
+        if han < SAME_CHECK_MIN_HAN:
+            problems.append(f"{SAME_CHECK_KEY} 的 {angle} 只有 {han} 个汉字，"
+                            f"至少 {SAME_CHECK_MIN_HAN} 个，要写清查了什么、为什么不算差异")
+        if blob:
+            tokens = anchor_evidence_tokens(text) + evidence_objects(text)
+            if any(token_in_anchors(token, blob) for token in tokens):
+                anchored += 1
+    if total and total < SAME_CHECK_TOTAL_HAN:
+        problems.append(f"{SAME_CHECK_KEY} 四项合计只有 {total} 个汉字，"
+                        f"至少 {SAME_CHECK_TOTAL_HAN} 个")
+    if blob and anchored < SAME_CHECK_MIN_ANCHORED:
+        problems.append(f"{SAME_CHECK_KEY} 里至少 {SAME_CHECK_MIN_ANCHORED} 项要落到具体对象"
+                        "（文件名、命令或界面元素），只写看过没问题这种话不算")
+    return problems
+
+
+def adversarial_path(parent: Path, folder: str) -> Path:
+    return verify_dir(parent, folder) / ADVERSARIAL_NAME
+
+
+def approval_path(parent: Path) -> Path:
+    return Path(parent) / "runs" / SAME_APPROVAL_NAME
+
+
+def load_approvals(parent: Path) -> dict:
+    return C.read_json(approval_path(parent), {}) or {}
+
+
+def adversarial_problems(parent: Path, folder: str) -> list[str]:
+    """Same 必须过独立复核：由另一个会话带着锚点专门去找差异，找不到才算等价。"""
+    approved = load_approvals(parent)
+    if folder in (approved.get("folders") or []):
+        return []
+    record = C.read_json(adversarial_path(parent, folder), {}) or {}
+    if not record:
+        return [f"Same 还没有独立复核：跑 python3 scripts/gsb_reason.py adversarial "
+                f"--parent <父目录> --range <编号> --execute（产物 {ADVERSARIAL_NAME}）"]
+    verdict = str(record.get("判定", "")).strip()
+    if verdict == "确实等价":
+        return []
+    if verdict in ("确有差异: A 更好", "确有差异: B 更好"):
+        side = verdict.split(":")[-1].strip()
+        detail = str(record.get("说明", ""))[:120]
+        return [f"独立复核认为两边有可证差异（{side}）：{detail}；"
+                "要么改判并重写理由，要么在 same-approved.json 里给出人工确认理由"]
+    return [f"独立复核没有给出可用判定（{verdict or '空'}）：{str(record.get('说明', ''))[:120]}；"
+            "网关不可用时按人工确认处理，先补一次复核或走 confirm-same"]
+
+
 def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[list[str], list[dict]]:
     """一条记录的全部闸门：风格 + 事实卡新鲜度 + 与证据核对 + 数字出处。"""
     text = str(reason.get("理由", ""))
     verdict = str(reason.get("结论", ""))
     problems = check_one(text, verdict)
+    if verdict == "Same":
+        problems.extend(same_check_problems(parent, folder, reason))
+        problems.extend(adversarial_problems(parent, folder))
     problems.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
     evidence: list[dict] = []
     if C.is_frozen(parent, folder):
@@ -1304,6 +1393,133 @@ def cmd_review(args) -> None:
                   "写表错误": landed.get("error", "")})
 
 
+def cmd_same_check(args) -> None:
+    """给 Same 记录补四角度核查骨架；已有内容不动，只补缺的键。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        reason = load_reason(parent, folder)
+        if str(reason.get("结论", "")) != "Same":
+            continue
+        block = reason.get(SAME_CHECK_KEY)
+        created = not isinstance(block, dict)
+        if created:
+            block = {angle: "" for angle in SAME_CHECK_ANGLES}
+            reason[SAME_CHECK_KEY] = block
+        if args.execute and created:
+            C.write_json(reason_path(parent, folder), reason)
+        rows.append({"编号": task["编号"], "folder": folder, "生成骨架": created,
+                     "待填": [a for a in SAME_CHECK_ANGLES if not str(block.get(a, "")).strip()]})
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": rows,
+                  "写法": f"照 facts.json 的 anchors 逐项写 {SAME_CHECK_KEY}："
+                          f"每项 ≥{SAME_CHECK_MIN_HAN} 个汉字、合计 ≥{SAME_CHECK_TOTAL_HAN} 个，"
+                          f"至少 {SAME_CHECK_MIN_ANCHORED} 项要落到具体对象"})
+
+
+# 网关的 CDN 对长提示会在 90 秒左右掐断（2026-09-20 实测 504），所以这条独立复核
+# 走"短简报 + 小 token 预算 + 明确要求不要展开分析"：提示变长或让它逐角度分析都会超时。
+ADVERSARIAL_PROMPT = """这条 pair-wise 对比已经判成 Same。只看下面素材，直接判断有没有可证的差异（哪一侧更好），没有就判等价，不要展开分析。
+
+素材：
+{anchors}
+
+题面摘要：{prompt}
+
+已写理由：{reason}
+
+只回一行 JSON：{{"判定":"确有差异: A 更好|确有差异: B 更好|确实等价","说明":"不超过 40 字"}}
+"""
+
+
+def run_adversarial(parent: Path, folder: str, *, key_file=None) -> dict:
+    facts = C.read_json(verify_dir(parent, folder) / FACTS_NAME, {}) or {}
+    reason = load_reason(parent, folder)
+    anchors = facts.get("anchors") or {}
+    note = "\n".join(f"{key}: {str((value or {}).get('text', ''))[:800]}"
+                     for key, value in anchors.items()) or "（没有锚点，说明事实卡没生成）"
+
+    def build(note_text: str, limit: int, reason_limit: int, prompt_limit: int) -> str:
+        return (ADVERSARIAL_PROMPT
+                .replace("{anchors}", note_text[:limit])
+                .replace("{prompt}", str(facts.get("prompt", ""))[:prompt_limit])
+                .replace("{reason}", str(reason.get("理由", ""))[:reason_limit]))
+
+    started = time.time()
+    result = C.call_model(build(note, 1500, 600, 300), key_file=key_file or None, max_tokens=150)
+    seconds = round(time.time() - started, 1)
+    if not result.get("ok"):
+        # 还是超时就再砍一半素材重试一次，仍失败按不可用处理（转人工确认，不静默放过）
+        trimmed = "\n".join(line[:200] for line in note.splitlines())
+        started = time.time()
+        result = C.call_model(build(trimmed, 600, 300, 150), key_file=key_file or None, max_tokens=100)
+        seconds = round(seconds + time.time() - started, 1)
+    record: dict = {"folder": folder, "编号": facts.get("编号"), "时间": C.now_iso(),
+                    "素材锚点": sorted(anchors), "耗时秒": seconds}
+    if not result.get("ok"):
+        record.update({"判定": "模型复核不可用", "依据": [],
+                       "说明": f"{result.get('reason')} {str(result.get('detail', ''))[:200]}".strip()})
+        return record
+    raw = str(result.get("text") or "")
+    try:
+        start, end = raw.find("{"), raw.rfind("}")
+        parsed = json.loads(raw[start:end + 1])
+        record.update({"判定": str(parsed.get("判定", "")).strip(),
+                       "依据": [str(x) for x in (parsed.get("依据") or [])],
+                       "说明": str(parsed.get("说明", "")).strip()[:600]})
+    except Exception as exc:  # noqa: BLE001 - 解析失败按不可用处理，不静默放过
+        record.update({"判定": "模型复核不可用", "依据": [],
+                       "说明": f"解析失败：{exc}；原文 {raw[:180]}"})
+    return record
+
+
+def cmd_adversarial(args) -> None:
+    """每条 Same 都要过一遍独立复核：另一个会话带着锚点专门找差异。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        reason = load_reason(parent, folder)
+        if str(reason.get("结论", "")) != "Same":
+            continue
+        record = run_adversarial(parent, folder, key_file=args.key_file or None)
+        if args.execute:
+            C.write_json(adversarial_path(parent, folder), record)
+        rows.append({"编号": task["编号"], "folder": folder,
+                     "判定": record.get("判定"), "说明": str(record.get("说明", ""))[:160]})
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": rows,
+                  "ok": all(r["判定"] == "确实等价" for r in rows) if rows else True,
+                  "提示": "判定为确有差异的要么改判重写理由，要么用 confirm-same 留人工确认"})
+
+
+def cmd_confirm_same(args) -> None:
+    """独立复核给不出结论（或与人工判断不一致）时，由人把 Same 放行并留痕。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    folders: list[str] = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        if str(load_reason(parent, folder).get("结论", "")) == "Same":
+            folders.append(folder)
+    payload = load_approvals(parent)
+    merged = sorted(set(payload.get("folders") or []) | set(folders))
+    payload.update({"folders": merged, "note": args.note or payload.get("note", ""),
+                    "updated_at": C.now_iso()})
+    if args.execute:
+        C.write_json(approval_path(parent), payload)
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "放行": folders,
+                  "当前人工确认名单": merged,
+                  "提示": "确认理由会写进 runs/same-approved.json；validate 与提交都会认它"})
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 理由")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1327,6 +1543,20 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
     review.add_argument("--no-append", action="store_true",
                         help="复核通过也不自动写结果表（默认写完就落表）")
+    same_check = sub.add_parser("same-check")
+    same_check.add_argument("--parent", required=True)
+    same_check.add_argument("--range", default="")
+    same_check.add_argument("--execute", action="store_true")
+    adversarial = sub.add_parser("adversarial")
+    adversarial.add_argument("--parent", required=True)
+    adversarial.add_argument("--range", default="")
+    adversarial.add_argument("--execute", action="store_true")
+    adversarial.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
+    confirm = sub.add_parser("confirm-same")
+    confirm.add_argument("--parent", required=True)
+    confirm.add_argument("--range", default="")
+    confirm.add_argument("--note", default="", help="人工确认理由，会写进 same-approved.json")
+    confirm.add_argument("--execute", action="store_true")
     return parser
 
 
@@ -1334,7 +1564,8 @@ def main() -> None:
     args = build_parser().parse_args()
     try:
         {"brief": cmd_brief, "check": cmd_check, "todo": cmd_todo,
-         "review": cmd_review}[args.command](args)
+         "review": cmd_review, "same-check": cmd_same_check,
+         "adversarial": cmd_adversarial, "confirm-same": cmd_confirm_same}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

@@ -40,6 +40,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gsb_common as C  # noqa: E402
+import gsb_reason as G  # noqa: E402
 import gsb_result as R  # noqa: E402
 
 HOME = Path(os.environ.get("CODING_AGENT_SATISFACTION_HOME", "~/.codex/coding-agent-satisfaction")).expanduser()
@@ -513,6 +514,20 @@ def select_rows(parent: Path, args) -> list[dict]:
     return rows
 
 
+def same_batch_gate(parent: Path, rows: list[dict]) -> tuple[list[str], list[str]]:
+    """提交前的批级 Same 闸门：和 gsb_reason.py check / gsb_result.py validate 同一套口径。
+
+    单条闸门（四角度核查 + 独立复核）在 validate_row 里逐条拦；这里补的是整批占比：
+    Same 超过一半直接拦（这一批先别提，回去按四个角度复核改判），三到五成给提示。
+    """
+    items = [{"folder": str(row.get("子文件夹名称", "")),
+              "理由": str(row.get("GSB 理由", "")),
+              "verdict": str(row.get("GSB 结论", "")),
+              "group": C.project_group(parent)}
+             for row in rows if not is_discarded(row)]
+    return G.same_ratio_problems(items), G.same_ratio_warnings(items)
+
+
 def cmd_preview(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     api, _ = connect()
@@ -520,14 +535,18 @@ def cmd_preview(args) -> None:
     fields = schema.get("fields", [])
     existing = platform_records(api)
     keys = {record_key(r) for r in existing if any(record_key(r))}
+    rows = select_rows(parent, args)
+    batch_same, batch_same_warnings = same_batch_gate(parent, rows)
     report = []
-    for row in select_rows(parent, args):
+    for row in rows:
         number = row.get("编号")
         if is_discarded(row):
             report.append({"编号": number, "跳过": "数据状态是废弃"})
             continue
         data, problems, uploads = build_payload(row, fields)
         record_problems = R.validate_row(parent, row, require_review=not getattr(args, "skip_review", False))
+        if batch_same and str(row.get("GSB 结论", "")) == "Same":
+            record_problems.extend(batch_same)
         if local_status(row):
             record_problems.append(f"本地已记提交状态: {local_status(row)}")
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
@@ -544,7 +563,9 @@ def cmd_preview(args) -> None:
         })
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "schema_fingerprint": schema.get("fingerprint"),
-                  "platform_records": len(existing), "rows": report})
+                  "platform_records": len(existing),
+                  "批级问题": batch_same, "批级提示": batch_same_warnings,
+                  "rows": report})
 
 
 def create_record(api: Api, body: dict, *, tries: int = 3) -> tuple[int, dict]:
@@ -734,6 +755,15 @@ def cmd_submit(args) -> None:
     schema = form_schema(api)
     fields = schema.get("fields", [])
     fingerprint = schema.get("fingerprint")
+    rows = select_rows(parent, args)
+    batch_same, batch_same_warnings = same_batch_gate(parent, rows)
+    if batch_same:
+        # 整批 Same 偏多时先别提：回去按四个角度复核，有可证差异就改判再提交
+        C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                      "ok": False, "批级问题": batch_same, "批级提示": batch_same_warnings,
+                      "提示": "Same 只做兜底，先把上面这些记录按四个角度复核（或 confirm-same 人工放行）再提交",
+                      "will_submit": [], "skipped": [], "failed": []})
+        return
     if args.execute:
         ensure_status_column(parent)
         existing = platform_records(api)
@@ -745,7 +775,7 @@ def cmd_submit(args) -> None:
     # 只有显式 --poll 才退回"提一条等一条"的旧口径。
     results: list[dict] = []
     queue: list[dict] = []
-    for row in select_rows(parent, args):
+    for row in rows:
         if is_discarded(row):
             results.append({"编号": row.get("编号"), "ok": True, "skipped": "数据状态是废弃，永不提交"})
             continue
