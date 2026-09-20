@@ -3,6 +3,12 @@
 两次跑各录一段，落 `records/A/recording.mp4` 与 `records/B/recording.mp4`。
 录的是产物实际运行，跑不起来也要录，把报错过程录出来，不要剪掉失败片段。
 
+默认启动段用 **headless PTY**：在伪终端里跑真实 `serve_cmd`，把真实 stdout / stderr
+与回车换行按时间渲染成终端画面，再用 Playwright 录成视频；原始 ANSI 控制序列保留在
+raw log 里用于复核。整个过程不打开
+Terminal.app、不占当前桌面，也不需要屏幕录制权限。旧的 Terminal 窗口录制保留为
+`--terminal-capture window`，只在需要核对窗口画面时显式使用。
+
 ## 起不来分两种，别混在一起
 
 **setup 没过**（`setup_cmd` 退出码非 0：装依赖超时、构建失败这类）是**我们自己的**
@@ -37,9 +43,9 @@
 所以现在拆成两步：
 
 1. **预准备**（`prepare_side`）：录制之前先把 A / B 两侧的 `setup_cmd` **并行**跑完；
-2. **录制**（`record_side`）：仍然一次只录一个屏幕，带上预准备的结论，不再跑第二遍 setup。
+2. **录制**（`record_side`）：一次只录一个侧，带上预准备的结论，不再跑第二遍 setup。
 
-一条 382.5 秒的录屏里，屏幕上的素材只有 30 秒，其余都在 setup；拆开以后串行段就只剩
+一条 382.5 秒的录屏里，可用素材只有 30 秒，其余都在 setup；拆开以后串行段就只剩
 录终端与录页面那几十秒。两侧共用一个 compose 项目名或共享数据卷的项目，在
 `recording-plan.json` 里写 `"prepare_parallel": false` 关掉并行准备。
 
@@ -64,10 +70,13 @@
 python3 scripts/gsb_recorder.py doctor
 ```
 
-一次把缺的东西说清：ffmpeg、playwright、终端开窗能力、屏幕录制权限、caffeinate、屏幕状态。
+按当前采集模式一次把缺的东西说清，避免跑到一半才发现依赖不足。
 `run --execute` 之前会自动跑一遍，没过就停下（确实要跳过加 `--skip-doctor`）。
 
-终端开窗有两条路：
+默认 `--terminal-capture headless` 时，体检只检查 ffmpeg、Playwright 与 PTY 启动能力，
+不要求 Terminal 自动化权限或屏幕录制权限。
+
+只有显式切回 `--terminal-capture window` 时，才检查终端开窗。窗口模式有两条路：
 
 - `applescript`：`do script` 开窗再按窗口号录，需要把 Apple 事件发给 Terminal 的自动化权限；
 - `document`：写一个 `.terminal` 文档用 `open -a Terminal` 打开，**不需要自动化授权**，
@@ -77,7 +86,7 @@ python3 scripts/gsb_recorder.py doctor
 ## 硬约束
 
 - 分辨率 1280×720，编码 H.264 + yuv420p，时长 90 秒以内。
-- 画面里只允许出现终端窗口与产品页面，不许把桌面、聊天软件、通知录进去。
+- 画面里只允许出现终端画面与产品页面，不许把桌面、聊天软件、通知录进去。
 - 内容必须包含两段：终端启动（一直录到服务就绪，或者录到启动失败的报错）
   与页面上的功能运行。服务起得来却没有页面段的录屏直接判不合格。
 - 启动段至少录 10 秒、压完不超过 50 秒；启动慢的按比例快放，就绪那一刻不能丢。
@@ -113,36 +122,42 @@ python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both 
 python3 scripts/gsb_recorder.py check --parent "$PARENT"
 ```
 
-`--parallel` 默认 1（串行）。窗口录制会占用用户桌面，只有确认环境干净时才考虑调大。
+`--parallel` 默认 1（串行）。headless 模式不占桌面，但仍会同时启动服务与浏览器，
+只有确认真实项目之间不会互抢端口、数据卷或 CPU 时才考虑调大。
 
 录屏是**独占资源**：`run --execute` 会在 `<父目录>/runs/recorder.lock` 上拿单实例锁，
-已经有一个 recorder 在跑就直接退出并报出对方 pid。2026-09-19 实测两个 recorder 同时在跑，
-抢同一个屏幕和终端窗口，两边都变慢、还可能把对方的窗口录进画面。
+已经有一个 recorder 在跑就直接退出并报出对方 pid。headless 不抢屏幕，但会让两侧服务、
+构建缓存和 Chromium 互抢资源；窗口模式还额外抢屏幕与 Terminal 窗口。
 确认要并行再加 `--allow-concurrent`。
 
-**屏幕锁着时在跑 setup 之前就快速失败**：锁屏会让 `screencapture` 一直挂住，
-旧实现要先把 docker 镜像重新构建一遍才发现根本录不了，每次白烧几分钟。
-现在 `record_side` 一进来就先问屏保状态，锁着直接报「先解锁再录屏」。
+**headless 模式不依赖屏幕解锁**：PTY 与无头浏览器都不调用 `screencapture`，锁屏时也能跑。
+只有显式切到 `--terminal-capture window` 时，`record_side` 才会在跑 setup 之前检查屏保状态，
+锁着直接报「先解锁再录屏」。
 
 ## 三段式做法
 
 ### 第一段：终端启动
 
-开一个终端窗口跑项目启动命令，用窗口录制抓这一段。录制不再按固定秒数掐断，
-而是一边录一边探端口：端口起来后再多录 2 秒把就绪日志收进去，起不来就录到等待上限。
-这样启动成功的 done 与启动失败的报错都在画面里，不会只录到前半截。
+默认在 PTY 里直接运行项目启动命令，不需要 Terminal.app。录制不再按固定秒数掐断，
+而是一边采集真实输出一边探端口：端口起来后再多录 2 秒把就绪日志收进去，起不来就录到
+等待上限。这样启动成功的 done 与启动失败的报错都在画面里，不会只录到前半截。
+
+PTY 原始字节（含 ANSI 控制序列）同时写到 `records/<侧>/segments/terminal.raw.log`，
+视频里的命令、输出和时间顺序都可以用这份原始记录复核。启动段录完后服务进程继续运行，页面段访问同一个进程，
+页面录完才按进程组统一停服务。
 
 ```bash
-# 脚本里做的事：起 screencapture -v，端口就绪或等到上限后发 SIGINT 收尾
-screencapture -x -o -v -l <终端窗口号> /tmp/start.mov
+# 默认：PTY 启动 + 终端画面录制，不开窗口
+python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 \
+  --side both --terminal-capture headless --execute --confirm RECORD
 ```
 
 启动段超过 50 秒的按比例快放压到 50 秒以内，页面演示段照旧完整保留。
-如果自适应录制拿不到文件（个别环境里 `screencapture -v` 收尾异常），
-加 `--terminal-mode fixed` 退回按固定秒数定时录制；这条只影响录法，不改产物。
+`--terminal-mode auto` 会一直录到服务就绪；显式 `--terminal-mode fixed` 按固定秒数录。
 
-窗口录制优先用 AppleScript 操作 Terminal（要自动化权限），没有授权就自动退回
-`.terminal` 文档方式；`gsb_recorder.py doctor` 会先告诉你走哪条路。
+需要保留旧窗口画面时才显式加 `--terminal-capture window`。窗口模式优先用 AppleScript
+操作 Terminal（要自动化权限），没有授权就自动退回 `.terminal` 文档方式；
+`gsb_recorder.py doctor --terminal-capture window` 会先告诉你走哪条路。
 
 ### 第二段：页面功能演示
 
@@ -166,6 +181,9 @@ screencapture -x -o -v -l <终端窗口号> /tmp/start.mov
 
 ## 本机实测过的事实，别重复踩
 
+- **headless PTY 不弹终端、不占桌面**：`serve_cmd` 在伪终端中运行，真实 stdout / stderr
+  写到 `terminal.raw.log`，Playwright 只录渲染后的终端画面。页面段仍使用无头 Chromium，
+  服务在页面录完后按进程组停止；实测 66000019-bug-9-A 全程无可见窗口。
 - **屏幕睡着时窗口录制会假死**：`CGDisplayIsAsleep` 为 1 的时候，`screencapture -v` 和
   `-v -V <秒>` 都会一直挂着、连输出文件都不建（实测挂满 25 秒仍未结束，SIGINT 也退不出来），
   而同一时刻 `screencapture -x` 单张截图照样成功，所以只看截图会误判成权限没问题。
@@ -177,8 +195,8 @@ screencapture -x -o -v -l <终端窗口号> /tmp/start.mov
 - `-o` 去掉窗口阴影，画面尺寸更干净。
 - Retina 屏上录制输出是点数的 2 倍：`-R 100,100,320,180` 得到 640×360 像素。
   要用区域录制凑 720p，就录 640×360 点。
-- 屏幕录制权限本机已具备（能读到窗口标题、录到真实画面）。换机器要重新授权。
-- 本机没有把 Apple 事件发给 Terminal 的授权（`-1743`），所以实际走的是
+- 窗口模式需要的屏幕录制权限本机已具备（能读到窗口标题、录到真实画面）；headless 不需要。
+- 本机没有把 Apple 事件发给 Terminal 的授权（`-1743`），所以切回窗口模式时实际走的是
   `.terminal` 文档 + `open -a Terminal` 这条路。2026-09-18 实测：文档方式下
   `screencapture -v` 收到 SIGINT 会正常收尾落盘（录 6.58 秒得到 7.35 秒的文件），
   自适应录制拿到的就绪时刻也能记进 `segments.ready_seconds`。
@@ -208,18 +226,25 @@ screencapture -x -o -v -l <终端窗口号> /tmp/start.mov
 
 - `setup_cmd`：录屏前跑一次，用来装依赖、初始化数据库。它在工作区里跑，失败就直接停下报错。
   这一步必须在**提交推送之后**才有机会执行，依赖目录不会进产物 commit。
-- `serve_cmd`：在终端窗口里跑，`{port}` 会替换成分配到的端口。要同时起多个服务就写在一个
+- `serve_cmd`：在 headless PTY（或显式选择的终端窗口）里跑，`{port}` 会替换成分配到的端口。要同时起多个服务就写在一个
   shell 命令里（前端的端口由 `{port}` 决定，后端的固定端口写死在命令里）。
 - 支持的动作：`click`、`fill`、`set_files`（上传本地文件，写 `path` 或 `files`）、
-  `press`、`wait`、`wait_for`，除 `wait` 外都需要 `selector`。
+  `press`、`wait`、`wait_for`、`reload`、`goto`（写 `url` 或 `path`），除 `wait`、
+  `reload`、`goto` 外都需要 `selector`。
+- 单页应用里有些数据只在首屏挂载时取（例如房间详情），从列表点进详情页只换路由、
+  不重新挂载就会停在半成品页面。遇到这种路径先照实点进去，再补一步 `reload`，
+  让页面走一遍完整的首次加载；录出来的是产品真实表现，不是我们替它补数据。
 
 ## 停服务与收尾
 
-停服务是按**终端会话的 tty** 停的：录屏窗口里的所有进程（前端、后端、它们拉起的子进程）
-都挂在同一个 tty 上，一次性全部收掉，最后回读端口确认已释放。
-不要按端口杀进程，也不能碰到用户自己终端里的进程。
+headless 模式按**PTY 进程组**停：前端、后端和它们拉起的子进程都在同一个进程组里，
+先发 SIGTERM，超时再 SIGKILL，最后回读端口确认已释放。
 
-关窗口也只用自己那个窗口 id，先给 tab 发 `exit` 再关，关完回读窗口列表确认。
+`--terminal-capture window` 仍按**终端会话的 tty** 停：录屏窗口里的所有进程一次性收掉。
+两种模式都不要按端口杀进程，也不能碰到用户自己终端里的进程。
+
+窗口模式关窗口只用自己那个窗口 id，先给 tab 发 `exit` 再关，关完回读窗口列表确认。
+headless 模式没有窗口可关，收尾结果记 `window_closed: not_applicable`。
 
 ## 约束
 

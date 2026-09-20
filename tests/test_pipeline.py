@@ -1536,7 +1536,8 @@ def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
         stop_when = kw.get("stop_when")
         ready = bool(stop_when and stop_when())
         seen["listening"] = ready
-        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+        return {"capture": kw.get("capture", "headless"), "session": object(),
+                "window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
                 "seconds": 12, "mode": kw.get("mode", "auto"), "screen": {},
                 "ready_seconds": 5.0 if ready else None, "listening": ready,
                 "timed_out": not ready}
@@ -1559,14 +1560,14 @@ def _patch_recorder_io(monkeypatch, *, listening: bool, page_ok: bool = True):
         Path(target).write_bytes(b"mp4")
         return {"duration": 34.0, "width": 1280, "height": 720}
 
-    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_terminal_capture", fake_terminal)
     monkeypatch.setattr(REC, "port_in_use", lambda port: listening)
     monkeypatch.setattr(REC, "record_page", fake_page)
     monkeypatch.setattr(REC, "normalize", fake_normalize)
     monkeypatch.setattr(REC, "concat", fake_concat)
     monkeypatch.setattr(REC, "probe_mp4",
                         lambda path: {"duration": 34.0, "width": 1280, "height": 720})
-    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "stop_terminal_capture", lambda terminal, port: {"stopped": []})
     monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
     return seen
 
@@ -1877,6 +1878,35 @@ def test_recording_check_requires_both_segments() -> None:
     assert any("就绪那一刻" in p for p in REC.recording_problems(good, cut))
 
 
+def test_headless_capture_is_default_and_doctor_skips_window_checks(monkeypatch) -> None:
+    args = REC.build_parser().parse_args(["run", "--parent", "."])
+    assert args.terminal_capture == "headless"
+    monkeypatch.setattr(REC, "terminal_automation_ok",
+                        lambda **kw: pytest.fail("headless 体检不该探测 Terminal 开窗"))
+    monkeypatch.setattr(REC, "screen_recording_ok",
+                        lambda: pytest.fail("headless 体检不该要求屏幕录制权限"))
+    report = REC.doctor_report("headless")
+    assert report["ok"] is True
+    assert any("headless PTY" in c["detail"] for c in report["checks"])
+
+
+def test_headless_screen_buffer_handles_crlf_and_ansi() -> None:
+    screen = REC.ScreenBuffer()
+    screen.feed(b"\x1b[32mhello\x1b[0m\r\nworld\r\n")
+    assert screen.snapshot() == "hello\nworld"
+
+
+def test_headless_terminal_stops_whole_process_group(tmp_path: Path) -> None:
+    session = REC.start_headless_terminal("printf 'ready\\n'; sleep 30", tmp_path)
+    deadline = time.time() + 3
+    while time.time() < deadline and "ready" not in session.screen.snapshot():
+        time.sleep(0.05)
+    assert "ready" in session.screen.snapshot()
+    result = REC.stop_headless_terminal(session, 0)
+    assert result["leftovers"] == []
+    assert result["port_released"] is True
+
+
 def test_failed_rerecord_keeps_previous_recording(tmp_path: Path, monkeypatch) -> None:
     """重录失败不许覆盖已有的合格录屏，失败现场落到 attempts 里。"""
     parent, task = _record_parent(tmp_path, {"serve_cmd": "npm run start -- --port {port}",
@@ -1889,7 +1919,7 @@ def test_failed_rerecord_keeps_previous_recording(tmp_path: Path, monkeypatch) -
     def boom(command, out_path, **kw):
         raise RuntimeError("screencapture 挂了")
 
-    monkeypatch.setattr(REC, "record_terminal", boom)
+    monkeypatch.setattr(REC, "record_terminal_capture", boom)
     with pytest.raises(RuntimeError):
         REC.record_side(parent, task, "A", execute=True)
     assert (records / "recording.mp4").read_bytes() == b"old-good-video"
@@ -1923,7 +1953,8 @@ def test_slow_start_is_compressed_and_still_covers_ready(tmp_path: Path,
     def fake_terminal(command, out_path, **kw):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"seg")
-        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+        return {"capture": kw.get("capture", "headless"),
+                "window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
                 "seconds": 82.0, "mode": "adaptive", "ready_seconds": 80.0,
                 "listening": True, "timed_out": False}
 
@@ -1937,14 +1968,14 @@ def test_slow_start_is_compressed_and_still_covers_ready(tmp_path: Path,
         return {"duration": 50.0 if "start" in source.name else 39.0,
                 "width": 1280, "height": 720}
 
-    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_terminal_capture", fake_terminal)
     monkeypatch.setattr(REC, "record_page", fake_page)
     monkeypatch.setattr(REC, "normalize", fake_normalize)
     monkeypatch.setattr(REC, "concat", lambda parts, target: (
         Path(target).write_bytes(b"mp4"), {"duration": 89.0, "width": 1280, "height": 720})[1])
     monkeypatch.setattr(REC, "probe_mp4",
                         lambda path: {"duration": 89.0, "width": 1280, "height": 720})
-    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "stop_terminal_capture", lambda terminal, port: {"stopped": []})
     monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
     entry = REC.record_side(parent, task, "A", execute=True)
     segments = entry["segments"]
@@ -1999,7 +2030,8 @@ def test_adaptive_recording_falls_back_to_fixed(tmp_path: Path, monkeypatch) -> 
             raise REC.C.GsbError("screencapture 没有拿到可用的 start.mov")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"seg")
-        return {"window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
+        return {"capture": kw.get("capture", "window"),
+                "window_id": 1, "as_window_id": 2, "title_token": "t", "tty": "ttys001",
                 "seconds": 14, "mode": "fixed", "ready_seconds": None,
                 "listening": None, "timed_out": False}
 
@@ -2008,7 +2040,7 @@ def test_adaptive_recording_falls_back_to_fixed(tmp_path: Path, monkeypatch) -> 
         target.write_bytes(b"page")
         return target
 
-    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_terminal_capture", fake_terminal)
     monkeypatch.setattr(REC, "record_page", fake_page)
     monkeypatch.setattr(REC, "normalize", lambda source, target, **kw: (
         Path(target).write_bytes(b"norm"), {"duration": 14.0, "width": 1280, "height": 720})[1])
@@ -2017,9 +2049,9 @@ def test_adaptive_recording_falls_back_to_fixed(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(REC, "probe_mp4",
                         lambda path: {"duration": 34.0, "width": 1280, "height": 720})
     monkeypatch.setattr(REC, "port_in_use", lambda port: True)
-    monkeypatch.setattr(REC, "stop_service", lambda tty, port, **kw: {"stopped": []})
+    monkeypatch.setattr(REC, "stop_terminal_capture", lambda terminal, port: {"stopped": []})
     monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **k: True)
-    entry = REC.record_side(parent, task, "A", execute=True)
+    entry = REC.record_side(parent, task, "A", execute=True, terminal_capture="window")
     assert entry["terminal_fallback"] == "fixed"
     assert entry["segments"]["has_page"] is True
     assert entry["segments"]["terminal_covers_ready"] is None
@@ -2471,16 +2503,17 @@ def test_setup_failed_records_short_clip_and_marks_invalid(tmp_path: Path,
     def fake_terminal(command, out_path, **kw):
         calls.append(kw)
         out_path.write_bytes(b"0")
-        return {"seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
+        return {"capture": kw.get("capture", "headless"),
+                "seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
                 "tty": "", "mode": "fixed", "window_mode": "auto"}
 
-    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_terminal_capture", fake_terminal)
     monkeypatch.setattr(REC, "normalize",
                         lambda src, dst, **kw: {"duration": 14.0, "width": 1280, "height": 720})
     monkeypatch.setattr(REC, "concat", lambda parts, target: {})
     monkeypatch.setattr(REC, "probe_mp4",
                         lambda path: {"width": 1280, "height": 720, "duration": 14.0})
-    monkeypatch.setattr(REC, "stop_service", lambda *a, **kw: {})
+    monkeypatch.setattr(REC, "stop_terminal_capture", lambda *a, **kw: {})
     monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **kw: True)
 
     entry = REC._record_side_body(
@@ -2558,16 +2591,17 @@ def _recording_commons(monkeypatch, calls: list):
     def fake_terminal(command, out_path, **kw):
         calls.append(kw)
         out_path.write_bytes(b"0")
-        return {"seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
+        return {"capture": kw.get("capture", "headless"),
+                "seconds": float(kw.get("seconds") or kw.get("max_seconds") or 0),
                 "tty": "", "mode": "fixed", "window_mode": "auto"}
 
-    monkeypatch.setattr(REC, "record_terminal", fake_terminal)
+    monkeypatch.setattr(REC, "record_terminal_capture", fake_terminal)
     monkeypatch.setattr(REC, "normalize",
                         lambda src, dst, **kw: {"duration": 14.0, "width": 1280, "height": 720})
     monkeypatch.setattr(REC, "concat", lambda parts, target: {})
     monkeypatch.setattr(REC, "probe_mp4",
                         lambda path: {"width": 1280, "height": 720, "duration": 14.0})
-    monkeypatch.setattr(REC, "stop_service", lambda *a, **kw: {})
+    monkeypatch.setattr(REC, "stop_terminal_capture", lambda *a, **kw: {})
     monkeypatch.setattr(REC, "close_terminal_window", lambda *a, **kw: True)
 
 

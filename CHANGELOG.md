@@ -1,5 +1,18 @@
 # 变更记录
 
+## 2026-09-20 录屏默认改为无窗口 PTY
+
+- `gsb_recorder.py` 新增 `--terminal-capture headless|window`，默认 `headless`：
+  在 PTY 中运行真实 `serve_cmd`，按时间渲染 stdout / stderr 与回车换行，
+  原始 ANSI 控制序列写 raw log；终端启动段由 Playwright 录制，不再打开 Terminal.app、
+  不占桌面、不要求屏幕录制权限。
+- 启动段录完不杀服务，继续沿用现有无头浏览器页面段；页面演示完成后按 PTY 进程组
+  统一停止服务并确认端口释放。PTY 原始字节写 `segments/terminal.raw.log`，用于复核视频内容。
+- 旧实现保留为 `--terminal-capture window`；只有显式使用该模式时才检查 Terminal 自动化、
+  屏幕录制权限和锁屏状态。`doctor`、`check`、运行元数据与测试同步区分两种采集方式。
+- 用已完成任务 `66000019-bug-9-A` 做了真实样片验证：启动命令、Vite 输出、页面访问、
+  新建白板交互均保留，全程无可见窗口，服务清理后 5109 / 3001 均无监听。
+
 ## 2026-09-20 统一 Claude 跑题并发为 10
 
 - `gsb_runner.py`、`gsb_supervise.py`、`gsb_batch.py` 的 `--parallel` 默认值统一为 10，

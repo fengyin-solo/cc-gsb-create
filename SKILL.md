@@ -64,7 +64,7 @@ python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 # 3) 收轨迹 + 校验 + 提交推送，谁先跑完先收谁
 python3 scripts/gsb_runner.py collect --parent "$PARENT" --range 1-21 --execute
 
-# 4) 录屏：先体检，再录终端启动段（录到就绪或超时）+ 页面功能段，720p、90 秒以内
+# 4) 录屏：先体检，再录无窗口 PTY 启动段 + 页面功能段，720p、90 秒以内
 python3 scripts/gsb_recorder.py doctor --parent "$PARENT"
 python3 scripts/gsb_recorder.py run --parent "$PARENT" --range 1-21 --side both \
   --execute --confirm RECORD
@@ -146,7 +146,7 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
 - 全局 `--range` 会套到每个项目上：哪个项目没有这些编号，会在开跑前一次性报出来
   （各项目编号集合不一样，别指望一个 `--range` 通吃）。
 - **只串行，不并行**：同一把网关 key 的并发是整台机器共享的，两个批次一起开只会互相挤成
-  429；录屏还要独占屏幕与终端窗口。所以批次在 `<root>/runs/gsb-batch.lock` 上有全局锁，
+  429；录屏也要串行占用服务与浏览器资源。所以批次在 `<root>/runs/gsb-batch.lock` 上有全局锁，
   第二个批次直接退出；某个项目上已经有守护或录屏在跑时，默认最多等 10 分钟
   （`--wait-live-minutes`），不会并行硬上。
 - 已经全部交付的项目默认跳过，`--no-skip-done` 才重排；`--stop-on-error` 让某个项目失败后
@@ -258,7 +258,7 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网才暂停开新轮，探活 45 秒一次、最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
 | 单实例 | `gsb_recorder.py run`、`gsb_supervise.py` | 录屏与守护各有 `runs/recorder.lock` / `runs/supervise.lock`，第二个进程直接退出（确要并行加 `--allow-concurrent`） |
-| 录屏体检 | `gsb_recorder.py doctor` | ffmpeg / playwright / 终端开窗 / 屏幕录制权限 / 屏幕状态，`run --execute` 前自动跑 |
+| 录屏体检 | `gsb_recorder.py doctor` | 默认 headless PTY 只查 ffmpeg / playwright / PTY；显式 `--terminal-capture window` 时才查 Terminal 开窗、屏幕录制权限与屏幕状态，`run --execute` 前自动跑 |
 | 录屏两段齐全 | `gsb_recorder.py check` | 服务起得来必须有页面段；启动段要录到就绪那一刻且不少于 8 秒；超 90 秒压段不丢段；setup 没过（装依赖/构建没跑通）算无效录屏、自动补录最多 3 次，产物起不来则照实录进理由 |
 | 录屏可复现 | `gsb_recorder.py run` | 只起服务、只点界面，不改代码不改配置；失败不覆盖已有合格录屏，现场落 `attempts/` |
 | 环境噪声 | `gsb_reason.py check` | 动手改代码前反复撞网络/依赖报错、或 setup 没过：这条按无效轮重跑，不写理由 |

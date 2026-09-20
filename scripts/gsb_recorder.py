@@ -2,7 +2,7 @@
 """录屏：终端启动段 + 页面功能段，合成 720p、90 秒以内的单文件。
 
 三段式（见 references/recording.md）：
-  1. 终端窗口录制启动命令（窗口录制，被其他窗口遮挡也能录到窗口自身内容）
+  1. PTY 录制启动命令与真实输出（默认不打开终端窗口；可切回旧窗口录制）
   2. 无头浏览器录制页面功能演示（不占用用户桌面）
   3. ffmpeg 统一到 1280x720 并拼接
 
@@ -15,10 +15,13 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import plistlib
+import pty
 import re
+import select
 import signal
 import shutil
 import shlex
@@ -26,6 +29,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -47,6 +51,9 @@ STARTUP_WAIT_SECONDS = 150        # 启动复核最多等这么久，还不起�
 MIN_TERMINAL_SEGMENT = 8          # 收上来的启动段短于这个数就不算合格
 SETUP_FAILED_TERMINAL_SECONDS = TERMINAL_SECONDS  # setup 没过就别再等 150 秒启动
 MAX_AUTO_RECORD_ATTEMPTS = 3      # 同一侧自动重录到这个次数就停手，交人工判断
+HEADLESS_SCREEN_LINES = 400       # 无窗口终端只保留最近这么多行，避免长日志撑爆页面
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])")
 
 
 # ---------------------------------------------------------------- 工具
@@ -260,6 +267,20 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def process_group_pids(pgid: int) -> list[int]:
+    """列出一个进程组里的进程；headless 模式用它核对服务是否收干净。"""
+    result = C.run_command(["ps", "-axo", "pid=,pgid="], timeout=20)
+    pids = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            continue
+        pid, group = (int(part) for part in parts)
+        if group == pgid:
+            pids.append(pid)
+    return sorted(pids)
+
+
 def osascript(script: str) -> str:
     result = C.run_command(["osascript", "-e", script])
     return (result.stdout or result.stderr).strip()
@@ -305,6 +326,166 @@ def wake_display(seconds: int) -> dict:
     return {"asleep_before": before, "asleep_after": display_asleep()}
 
 
+class ScreenBuffer:
+    """把 PTY 字节流收成一个可显示的文本屏；支持常见的回车、换行与退格。"""
+
+    def __init__(self, limit: int = HEADLESS_SCREEN_LINES) -> None:
+        self.lines: list[str] = []
+        self.current = ""
+        self.limit = limit
+        self.pending_cr = False
+        self.lock = threading.Lock()
+
+    def feed(self, chunk: bytes) -> None:
+        text = ANSI_RE.sub("", chunk.decode("utf-8", errors="replace"))
+        with self.lock:
+            for char in text:
+                if self.pending_cr:
+                    self.pending_cr = False
+                    if char == "\n":
+                        self.lines.append(self.current.rstrip())
+                        self.current = ""
+                        continue
+                    self.current = ""
+                if char == "\r":
+                    self.pending_cr = True
+                elif char == "\n":
+                    self.lines.append(self.current.rstrip())
+                    self.current = ""
+                elif char == "\b":
+                    self.current = self.current[:-1]
+                elif char >= " " or char == "\t":
+                    self.current += char
+            self.lines = self.lines[-self.limit:]
+
+    def snapshot(self) -> str:
+        with self.lock:
+            rows = self.lines + ([self.current] if self.current else [])
+            return "\n".join(rows).rstrip()
+
+
+class HeadlessTerminalSession:
+    """PTY 启动的进程与输出读取线程；录制结束后由页面段继续使用。"""
+
+    def __init__(self, proc: subprocess.Popen, master: int, screen: ScreenBuffer,
+                 raw_handle, reader: threading.Thread, raw_path: Path) -> None:
+        self.proc = proc
+        self.master = master
+        self.screen = screen
+        self.raw_handle = raw_handle
+        self.reader = reader
+        self.raw_path = raw_path
+        self.closed = False
+
+
+def _drain_headless_pty(master: int, proc: subprocess.Popen, screen: ScreenBuffer,
+                        raw_handle) -> None:
+    try:
+        while True:
+            readable, _, _ = select.select([master], [], [], 0.25)
+            if readable:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if chunk:
+                    raw_handle.write(chunk)
+                    raw_handle.flush()
+                    screen.feed(chunk)
+                elif proc.poll() is not None:
+                    break
+            elif proc.poll() is not None:
+                break
+    finally:
+        try:
+            raw_handle.close()
+        except OSError:
+            pass
+
+
+def start_headless_terminal(command: str, work: Path) -> HeadlessTerminalSession:
+    """在 PTY 中启动真实命令，持续捕获终端字节但不打开任何窗口。"""
+    work.mkdir(parents=True, exist_ok=True)
+    master, slave = pty.openpty()
+    env = os.environ.copy()
+    env.update({
+        "TERM": "xterm-256color",
+        "COLORTERM": env.get("COLORTERM", "truecolor"),
+        "LANG": env.get("LANG", "en_US.UTF-8"),
+    })
+    try:
+        proc = subprocess.Popen(
+            ["bash", "-lc", command],
+            cwd=work,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=os.setsid,
+        )
+    except BaseException:
+        os.close(master)
+        os.close(slave)
+        raise
+    os.close(slave)
+    os.set_blocking(master, False)
+    raw_path = work / "terminal.raw.log"
+    raw_handle = raw_path.open("wb", buffering=0)
+    screen = ScreenBuffer()
+    reader = threading.Thread(
+        target=_drain_headless_pty,
+        args=(master, proc, screen, raw_handle),
+        daemon=True,
+        name="gsb-headless-pty",
+    )
+    reader.start()
+    return HeadlessTerminalSession(proc, master, screen, raw_handle, reader, raw_path)
+
+
+def stop_headless_terminal(session: HeadlessTerminalSession, port: int,
+                           *, timeout: float = 10.0) -> dict:
+    """按进程组停掉 PTY 启动的服务，并等待输出线程退出。"""
+    pgid = int(session.proc.pid)
+    pids = process_group_pids(pgid)
+    if pids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                session.proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+            if not process_group_pids(pgid):
+                break
+            time.sleep(0.25)
+    forced = process_group_pids(pgid)
+    if forced:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        session.proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    session.reader.join(timeout=3)
+    if not session.closed:
+        try:
+            os.close(session.master)
+        except OSError:
+            pass
+        session.closed = True
+    deadline = time.time() + 5
+    while time.time() < deadline and port_in_use(port):
+        time.sleep(0.25)
+    leftovers = process_group_pids(pgid)
+    return {"stopped": pids, "forced": forced, "mode": "headless",
+            "leftovers": leftovers, "port_released": not port_in_use(port)}
+
+
 # ---------------------------------------------------------------- 录制
 
 def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECONDS,
@@ -342,6 +523,167 @@ def record_terminal(command: str, out_path: Path, seconds: int = TERMINAL_SECOND
         print(f"[recorder] Apple 事件开窗失败，改用 .terminal 文档方式：{str(exc)[:160]}", flush=True)
     return _record_terminal_document(command, out_path, seconds=seconds, stop_when=stop_when,
                                      min_seconds=min_seconds, max_seconds=max_seconds, mode=mode)
+
+
+def _headless_terminal_html(title: str, command: str, port: int) -> str:
+    return f"""<!doctype html>
+<meta charset="utf-8">
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; width: 1280px; height: 720px; overflow: hidden;
+                background: #0d1117; }}
+  body {{ padding: 26px 34px; font-family: -apple-system, BlinkMacSystemFont,
+          "PingFang SC", sans-serif; }}
+  .window {{ height: 668px; border: 1px solid #30363d; border-radius: 14px;
+             overflow: hidden; background: #0b0f14;
+             box-shadow: 0 18px 55px rgba(0,0,0,.42); }}
+  .bar {{ height: 50px; display: flex; align-items: center; gap: 10px;
+          padding: 0 18px; background: #161b22; border-bottom: 1px solid #30363d;
+          color: #c9d1d9; }}
+  .dot {{ width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; }}
+  .dot:nth-child(2) {{ background: #febc2e; }}
+  .dot:nth-child(3) {{ background: #28c840; }}
+  .title {{ margin-left: 10px; font-size: 15px; font-weight: 600;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .ready {{ margin-left: auto; color: #8b949e; font-size: 14px; white-space: nowrap; }}
+  .body {{ height: 618px; padding: 18px 22px; overflow: hidden; color: #d8dee9;
+           display: flex; flex-direction: column;
+           font: 18px/25px "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }}
+  .command {{ color: #8cc8ff; white-space: pre-wrap; word-break: break-word; }}
+  .output {{ flex: 1; min-height: 0; margin-top: 12px; overflow: hidden;
+             white-space: pre-wrap; word-break: break-word; }}
+</style>
+<div class="window">
+  <div class="bar">
+    <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+    <span class="title">Headless PTY · {html.escape(title)}</span>
+    <span class="ready" id="ready">端口 {port}：等待启动</span>
+  </div>
+  <div class="body">
+    <div class="command">$ {html.escape(command)}</div>
+    <div class="output" id="output"></div>
+  </div>
+</div>"""
+
+
+def record_terminal_headless(command: str, out_path: Path,
+                             seconds: int = TERMINAL_SECONDS, *,
+                             stop_when=None, min_seconds: int | None = None,
+                             max_seconds: int | None = None, mode: str = "auto",
+                             title: str = "", port: int = 0) -> dict:
+    """用 PTY 启动真实命令，并把真实输出渲染成终端启动段。
+
+    与窗口录制的关键区别：这里不打开 Terminal.app，也不需要屏幕录制权限。
+    函数结束时会故意保留服务进程，供后面的页面录制继续访问，调用方必须用
+    `stop_headless_terminal()` 收尾。
+    """
+    from playwright.sync_api import sync_playwright
+
+    adaptive = stop_when is not None and mode != "fixed"
+    min_seconds = int(min_seconds if min_seconds is not None else seconds)
+    max_seconds = int(max_seconds if max_seconds is not None else seconds)
+    limit = max_seconds if adaptive else seconds
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.unlink(missing_ok=True)
+    video_dir = Path(tempfile.mkdtemp(prefix="gsb-terminal-video-",
+                                      dir=str(out_path.parent)))
+    session: HeadlessTerminalSession | None = None
+    completed = False
+    try:
+        with sync_playwright() as play:
+            browser = play.chromium.launch(headless=True)
+            context = browser.new_context(
+                viewport={"width": TARGET_W, "height": TARGET_H},
+                record_video_dir=str(video_dir),
+                record_video_size={"width": TARGET_W, "height": TARGET_H},
+            )
+            page = context.new_page()
+            page.set_content(_headless_terminal_html(title or out_path.parent.name,
+                                                     command, port))
+            page.wait_for_timeout(250)
+            session = start_headless_terminal(command, out_path.parent)
+            started = time.time()
+            deadline = started + limit
+            ready_seconds = None
+            last_paint = 0.0
+            while True:
+                now = time.time()
+                if ready_seconds is None and stop_when and stop_when():
+                    ready_seconds = round(now - started, 2)
+                    page.evaluate(
+                        "(text) => { document.getElementById('ready').textContent = text; }",
+                        f"命令已就绪：{ready_seconds} 秒",
+                    )
+                if now - last_paint >= 0.10 or ready_seconds is not None:
+                    page.evaluate(
+                        "(text) => { const el = document.getElementById('output');"
+                        " el.textContent = text; el.scrollTop = el.scrollHeight; }",
+                        session.screen.snapshot(),
+                    )
+                    last_paint = now
+                if ready_seconds is not None and now - started >= max(
+                        min_seconds, ready_seconds + 2.0):
+                    break
+                if not adaptive and now - started >= seconds:
+                    break
+                if session.proc.poll() is not None:
+                    page.wait_for_timeout(500)
+                    break
+                if now >= deadline:
+                    break
+                time.sleep(0.05)
+            page.wait_for_timeout(800)
+            video = Path(page.video.path())
+            context.close()
+            browser.close()
+        shutil.move(video, out_path)
+        completed = True
+        return {
+            "capture": "headless",
+            "window_mode": "none",
+            "mode": "pty-adaptive" if adaptive else "pty-fixed",
+            "seconds": round(time.time() - started, 2),
+            "ready_seconds": ready_seconds,
+            "listening": bool(ready_seconds is not None) if adaptive else None,
+            "timed_out": adaptive and ready_seconds is None,
+            "session": session,
+            "raw_log": str(session.raw_path),
+        }
+    finally:
+        if not completed and session is not None:
+            stop_headless_terminal(session, 0)
+        shutil.rmtree(video_dir, ignore_errors=True)
+
+
+def record_terminal_capture(command: str, out_path: Path, *,
+                            capture: str = "headless",
+                            seconds: int = TERMINAL_SECONDS,
+                            stop_when=None, min_seconds: int | None = None,
+                            max_seconds: int | None = None, mode: str = "auto",
+                            window: str = "auto", title: str = "",
+                            port: int = 0) -> dict:
+    """按配置选择无窗口 PTY 或旧 Terminal 窗口录制。"""
+    if capture == "window":
+        return record_terminal(command, out_path, seconds=seconds,
+                               stop_when=stop_when, min_seconds=min_seconds,
+                               max_seconds=max_seconds, mode=mode, window=window)
+    return record_terminal_headless(command, out_path, seconds=seconds,
+                                    stop_when=stop_when, min_seconds=min_seconds,
+                                    max_seconds=max_seconds, mode=mode,
+                                    title=title, port=port)
+
+
+def stop_terminal_capture(terminal: dict, port: int) -> dict:
+    """按终端采集方式停止服务；窗口模式沿用 tty，headless 模式停进程组。"""
+    if terminal.get("capture") == "headless":
+        session = terminal.get("session")
+        if not isinstance(session, HeadlessTerminalSession):
+            return {"stopped": [], "mode": "headless",
+                    "note": "缺少 headless PTY 会话，跳过停服务",
+                    "port_released": not port_in_use(port)}
+        return stop_headless_terminal(session, port)
+    return stop_service(terminal.get("tty", ""), port,
+                        shell_pid=int(terminal.get("shell_pid") or 0))
 
 
 def _capture_window(out_path: Path, wid: int, launch, *, seconds: int, adaptive: bool,
@@ -617,6 +959,13 @@ def _run_step(page, step: dict) -> None:
         page.set_input_files(step["selector"], files, timeout=15000)
     elif action == "press":
         page.press(step.get("selector", "body"), step.get("key", "Enter"))
+    elif action == "reload":
+        # 单页应用里有些状态只在首屏加载时取（例如房间详情），刷新一下才能走到完整页面
+        page.reload(wait_until=step.get("wait_until", "load"),
+                    timeout=int(step.get("timeout", 30000)))
+    elif action == "goto":
+        page.goto(step.get("url") or step["path"], wait_until=step.get("wait_until", "load"),
+                  timeout=int(step.get("timeout", 30000)))
     elif action == "wait":
         page.wait_for_timeout(int(step.get("ms", 1000)))
     elif action == "wait_for":
@@ -685,7 +1034,7 @@ def prepare_side(parent: Path, task: dict, side: str, plan: dict, *,
     拆出来的原因：这一段实测占一条录屏的绝大部分时间——`0205126-engineering-26-B`
     整条录屏 382.5 秒，屏上的素材只有 30 秒，其余都在 docker compose down -v
     与重建后端镜像。它跟屏幕无关，于是可以在录制之前先把 A / B 两侧**并行**准备好，
-    真正需要独占屏幕的就只剩录终端与录页面那几十秒。
+    真正需要串行执行的只剩录终端与录页面那几十秒。
 
     方案里写 `"prepare_parallel": false` 可以关掉并行准备（两侧共用一个 compose
     项目名或共享数据卷的项目必须关）。
@@ -711,6 +1060,7 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
                 setup_timeout: int = DEFAULT_SETUP_TIMEOUT,
                 total_timeout: int = DEFAULT_RECORD_TIMEOUT,
                 terminal_mode: str = "auto", window_mode: str = "auto",
+                terminal_capture: str = "headless",
                 force: bool = False, prepared: dict | None = None) -> dict:
     folder = task["子文件夹名称"]
     records = C.side_dir(parent, folder, side, "records")
@@ -720,16 +1070,16 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
     port = free_port(C.SIDE_PORT_BASE[side] + task["编号"])
     serve_cmd = str(plan.get("serve_cmd", "")).replace("{port}", str(port))
     url = str(plan.get("url", f"http://127.0.0.1:{port}/")).replace("{port}", str(port))
-    entry = {"folder": folder, "side": side, "port": port, "url": url, "target": str(target)}
+    entry = {"folder": folder, "side": side, "port": port, "url": url, "target": str(target),
+             "terminal_capture": terminal_capture}
     if not execute:
         entry["dry_run"] = True
         entry["serve_cmd"] = serve_cmd
         return entry
     if not serve_cmd:
         raise C.GsbError(f"{folder} 的录制方案里没有 serve_cmd")
-    # 锁屏时 screencapture 会一直挂住：这里在跑 setup / 构建之前先快速失败，
-    # 否则每次都要白烧一次 docker build 才发现根本录不了。
-    if screen_locked():
+    # 窗口录制锁屏时 screencapture 会一直挂住；headless PTY 不依赖屏幕，可以直接跑。
+    if terminal_capture == "window" and screen_locked():
         raise C.GsbError("屏幕处于锁定状态，screencapture 会一直挂住；先解锁再录屏")
 
     # 新的一版先录到临时文件，成了才替换正式录屏；失败不覆盖已有的有效证据
@@ -743,7 +1093,8 @@ def record_side(parent: Path, task: dict, side: str, *, execute: bool,
     try:
         result = _record_side_body(parent, task, side, plan, entry, records, staging,
                                    serve_cmd, url, port, setup_timeout, total_timeout,
-                                   terminal_mode, window_mode, prepared=prepared)
+                                   terminal_mode, window_mode, terminal_capture,
+                                   prepared=prepared)
     except Exception as exc:  # noqa: BLE001 - 失败要落盘，别把整批带停
         entry.setdefault("failed_reason", str(exc)[:400])
         entry["seconds"] = round(time.time() - started, 1)
@@ -804,6 +1155,7 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
                       records: Path, target: Path, serve_cmd: str, url: str, port: int,
                       setup_timeout: int, total_timeout: int,
                       terminal_mode: str = "auto", window_mode: str = "auto",
+                      terminal_capture: str = "headless",
                       prepared: dict | None = None) -> dict:
     started = time.time()
     folder = task["子文件夹名称"]
@@ -838,25 +1190,29 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
     work.mkdir(exist_ok=True)
     # screencapture 不肯覆盖已存在的目标文件（实测 rc=1，Failed to save to final location），
     # 所以每次录之前先把上一轮的分段清掉。
-    for stale in ("start.mov", "page.webm", "start-720p.mp4", "page-720p.mp4"):
+    for stale in ("start.mov", "start.webm", "terminal.raw.log",
+                  "page.webm", "start-720p.mp4", "page-720p.mp4"):
         (work / stale).unlink(missing_ok=True)
-    start_seg = work / "start.mov"
+    start_seg = work / ("start.webm" if terminal_capture == "headless" else "start.mov")
     # 启动段一直录到端口起来（或等到超时），ready 日志与失败报错都要在画面里
     try:
         if setup_failed:
             # setup 都没过就别再等 150 秒：服务不可能起来，画面里只要有报错即可。
             # 2026-09-19 实测，这里每条白等 150 秒（4 条共 10 分钟）。
-            terminal = record_terminal(command, start_seg,
-                                       seconds=SETUP_FAILED_TERMINAL_SECONDS, mode="fixed",
-                                       window=window_mode)
+            terminal = record_terminal_capture(
+                command, start_seg, capture=terminal_capture,
+                seconds=SETUP_FAILED_TERMINAL_SECONDS, mode="fixed",
+                window=window_mode, title=f"{folder}-{side}", port=port)
             terminal["listening"] = False
         else:
-            terminal = record_terminal(command, start_seg, stop_when=lambda: port_in_use(port),
-                                       min_seconds=TERMINAL_MIN_SECONDS,
-                                       max_seconds=STARTUP_WAIT_SECONDS, mode=terminal_mode,
-                                       window=window_mode)
+            terminal = record_terminal_capture(
+                command, start_seg, capture=terminal_capture,
+                stop_when=lambda: port_in_use(port),
+                min_seconds=TERMINAL_MIN_SECONDS,
+                max_seconds=STARTUP_WAIT_SECONDS, mode=terminal_mode,
+                window=window_mode, title=f"{folder}-{side}", port=port)
     except C.GsbError as exc:
-        if terminal_mode != "auto":
+        if terminal_mode != "auto" or terminal_capture != "window":
             raise
         # 自适应录制拿不到文件（个别环境 screencapture -v 收尾异常）时退回定时录制，
         # 换个端口避免上一次拉起的服务还占着
@@ -867,8 +1223,9 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
         port = new_port
         entry.update({"port": port, "url": url, "terminal_fallback": "fixed"})
         start_seg.unlink(missing_ok=True)
-        terminal = record_terminal(command, start_seg, seconds=TERMINAL_SECONDS, mode="fixed",
-                                   window=window_mode)
+        terminal = record_terminal_capture(
+            command, start_seg, capture="window", seconds=TERMINAL_SECONDS,
+            mode="fixed", window=window_mode, title=f"{folder}-{side}", port=port)
     if terminal.get("listening") is None:
         # 定时录制不知道端口什么时候起来的，录完再补一次端口复核
         terminal["listening"] = wait_for_port(port, timeout=STARTUP_WAIT_SECONDS)
@@ -877,7 +1234,9 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
                         "wait_seconds": STARTUP_WAIT_SECONDS,
                         "ready_seconds": terminal.get("ready_seconds"),
                         "terminal_mode": terminal.get("mode", terminal_mode),
-                        "window_mode": terminal.get("window_mode", window_mode)}
+                        "terminal_capture": terminal.get("capture", terminal_capture),
+                        "window_mode": terminal.get("window_mode", window_mode),
+                        "raw_log": terminal.get("raw_log", "")}
     if not listening and not setup_failed:
         entry["startup_failed"] = (f"启动命令等了 {STARTUP_WAIT_SECONDS} 秒，"
                                    f"{port} 端口没有监听，服务没起来")
@@ -919,15 +1278,17 @@ def _record_side_body(parent: Path, task: dict, side: str, plan: dict, entry: di
             # 慢启动会快放压缩，所以这里比的是源录制时长有没有覆盖到就绪那一刻
             "terminal_covers_ready": covers,
             "source_terminal_seconds": terminal.get("seconds"),
+            "terminal_capture": terminal.get("capture", terminal_capture),
         }
         entry.update({"recording": info, "over_limit": info["duration"] > TOTAL_MAX,
                       "size_ok": (info["width"], info["height"]) == (TARGET_W, TARGET_H)})
     finally:
         try:
-            entry["service"] = stop_service(terminal.get("tty", ""), port,
-                                            shell_pid=int(terminal.get("shell_pid") or 0))
+            entry["service"] = stop_terminal_capture(terminal, port)
         finally:
-            if terminal.get("window_mode") == "document":
+            if terminal.get("capture") == "headless":
+                entry["window_closed"] = "not_applicable"
+            elif terminal.get("window_mode") == "document":
                 # 文档方式的窗口随 shell 退出自己关，不需要（也没有）Apple 事件权限
                 entry["window_closed"] = "auto"
             else:
@@ -963,7 +1324,7 @@ def other_recorder_pids() -> list[int]:
     """除了自己，还有没有别的 recorder 在跑。
 
     锁文件只能挡住"新版"进程；老版本进程不会上锁，所以再用 pgrep 兜一层，
-    免得升级过程中两个 recorder 同时抢屏幕。
+    免得升级过程中两个 recorder 同时抢服务与浏览器资源。
     """
     result = C.run_command(["pgrep", "-f", "gsb_recorder.py run"], timeout=20)
     pids: list[int] = []
@@ -984,13 +1345,13 @@ def cmd_run(args) -> None:
     if args.execute and not getattr(args, "allow_concurrent", False):
         busy = other_recorder_pids()
         if busy:
-            C.die(f"已经有一个录屏进程在跑（pid {busy}）：录屏要独占屏幕与终端窗口，"
+            C.die(f"已经有一个录屏进程在跑（pid {busy}）：录屏会占用服务与浏览器资源，"
                   "等它跑完再来；确认要并行再加 --allow-concurrent")
         lock = C.acquire_lock(lock_path, label=f"gsb_recorder --range {args.range or '全部'}")
         if not lock["ok"]:
             C.die(f"已经有一个录屏进程在跑（pid {lock['pid']}"
                   f"{'，' + lock['label'] if lock.get('label') else ''}"
-                  f"，起于 {lock.get('started_at', '?')}）：录屏要独占屏幕与终端窗口，"
+                  f"，起于 {lock.get('started_at', '?')}）：录屏会占用服务与浏览器资源，"
                   "等它跑完再来；确认要并行再加 --allow-concurrent")
         lock_held = True
     try:
@@ -1002,7 +1363,7 @@ def cmd_run(args) -> None:
 
 def _cmd_run_locked(args, parent: Path) -> None:
     if args.execute and not getattr(args, "skip_doctor", False):
-        report = doctor_report()
+        report = doctor_report(getattr(args, "terminal_capture", "headless"))
         if not report["ok"]:
             C.die("录屏体检没过，先解决这些再开跑： " + "；".join(
                 f"{c['check']}: {c['detail']}" for c in report["checks"]
@@ -1025,6 +1386,7 @@ def _cmd_run_locked(args, parent: Path) -> None:
                                total_timeout=args.total_timeout,
                                terminal_mode=getattr(args, "terminal_mode", "auto"),
                                window_mode=getattr(args, "window_mode", "auto"),
+                               terminal_capture=getattr(args, "terminal_capture", "headless"),
                                force=getattr(args, "force", False))
         except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累下一侧
             return {"编号": task["编号"], "folder": task["子文件夹名称"], "side": side,
@@ -1054,6 +1416,8 @@ def _cmd_run_locked(args, parent: Path) -> None:
                                        total_timeout=args.total_timeout,
                                        terminal_mode=getattr(args, "terminal_mode", "auto"),
                                        window_mode=getattr(args, "window_mode", "auto"),
+                                       terminal_capture=getattr(
+                                           args, "terminal_capture", "headless"),
                                        force=getattr(args, "force", False),
                                        prepared=prepared[side]))
             except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累另一侧
@@ -1070,8 +1434,8 @@ def _cmd_run_locked(args, parent: Path) -> None:
                 results.append(entry)
                 print(f"录屏 {len(results)}: {entry}", flush=True)
     else:
-        # 串行录制：A / B 的 setup 先并行准备好，再一条条录屏幕——
-        # 屏幕只有一个，但装依赖与构建不占屏幕，没必要排在同一条队里。
+        # 串行录制：A / B 的 setup 先并行准备好，再一条条录——
+        # 装依赖与构建可以并行，真正的启动采集和浏览器演示按侧串行。
         by_task: dict[str, tuple[dict, list[str]]] = {}
         for task, side in units:
             key = task["子文件夹名称"]
@@ -1263,7 +1627,7 @@ def document_window_ok() -> tuple[bool, str]:
     return True, "可以开 .terminal 文档并按窗口标题录"
 
 
-def doctor_report() -> dict:
+def doctor_report(terminal_capture: str = "headless") -> dict:
     """录屏前的体检：缺什么一次性说清，别让整批跑到一半才发现。"""
     checks = []
 
@@ -1281,30 +1645,34 @@ def doctor_report() -> dict:
         add("playwright", True, "已安装")
     except ImportError as exc:
         add("playwright", False, f"没装: {exc}")
-    ok, detail = terminal_automation_ok(probe_window=True)
-    if ok:
-        add("终端开窗", True, f"Apple 事件可用（{detail}）")
+    if terminal_capture == "headless":
+        add("终端采集", True, "headless PTY：不打开 Terminal，不依赖屏幕录制权限")
+        add("屏幕录制权限", None, "headless 模式不依赖屏幕录制", blocking=False)
     else:
-        doc_ok, doc_detail = document_window_ok()
-        add("终端开窗", doc_ok,
-            f"Apple 事件不可用（{detail}）；改用 .terminal 文档方式：{doc_detail}",
-            blocking=not doc_ok)
-    screen_ok, screen_detail = screen_recording_ok()
-    add("屏幕录制权限", screen_ok, screen_detail)
-    if shutil.which("caffeinate"):
-        add("caffeinate", True, shutil.which("caffeinate") or "")
-    else:
-        add("caffeinate", False, "找不到 caffeinate，屏幕睡着时窗口录制会挂死")
-    asleep = display_asleep()
-    add("屏幕状态", None if asleep is None else (not asleep),
-        "屏幕睡着了，录屏前会被唤醒" if asleep else "屏幕醒着", blocking=False)
+        ok, detail = terminal_automation_ok(probe_window=True)
+        if ok:
+            add("终端开窗", True, f"Apple 事件可用（{detail}）")
+        else:
+            doc_ok, doc_detail = document_window_ok()
+            add("终端开窗", doc_ok,
+                f"Apple 事件不可用（{detail}）；改用 .terminal 文档方式：{doc_detail}",
+                blocking=not doc_ok)
+        screen_ok, screen_detail = screen_recording_ok()
+        add("屏幕录制权限", screen_ok, screen_detail)
+        if shutil.which("caffeinate"):
+            add("caffeinate", True, shutil.which("caffeinate") or "")
+        else:
+            add("caffeinate", False, "找不到 caffeinate，屏幕睡着时窗口录制会挂死")
+        asleep = display_asleep()
+        add("屏幕状态", None if asleep is None else (not asleep),
+            "屏幕睡着了，录屏前会被唤醒" if asleep else "屏幕醒着", blocking=False)
     blocking_bad = [c for c in checks if c["blocking"] and c["ok"] is False]
     return {"ok": not blocking_bad, "checks": checks,
             "blocking": [c["check"] for c in blocking_bad]}
 
 
 def cmd_doctor(args) -> None:
-    report = doctor_report()
+    report = doctor_report(getattr(args, "terminal_capture", "headless"))
     C.print_json(report)
     if not report["ok"]:
         C.die("录屏体检没过： " + "；".join(
@@ -1375,7 +1743,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--parallel", type=int, default=1,
                            help="并发录制数，默认 1（串行，最稳）")
             p.add_argument("--allow-concurrent", action="store_true",
-                           help="允许第二个录屏进程同时跑（默认拒绝，抢屏幕会两边都变慢）")
+                           help="允许第二个录屏进程同时跑（默认拒绝，服务与浏览器会互抢资源）")
             p.add_argument("--only-missing", action="store_true", help="只补缺录屏的侧")
             p.add_argument("--retry-failed", action="store_true", help="只补缺的与上次失败的")
             p.add_argument("--retry-startup-failed", action="store_true",
@@ -1388,11 +1756,15 @@ def build_parser() -> argparse.ArgumentParser:
                            help="auto 一直录到服务就绪；fixed 退回按固定秒数定时录制")
             p.add_argument("--window-mode", choices=["auto", "applescript", "document"],
                            default="auto",
-                           help="开终端窗口的方式；没有 Apple 事件授权时会自动用 document")
+                           help="--terminal-capture window 时的开窗方式；无权限时自动用 document")
             p.add_argument("--force", action="store_true",
                            help="已有合格录屏时也重新录，默认失败不覆盖旧录屏")
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")
+        if name in ("run", "doctor"):
+            p.add_argument("--terminal-capture", choices=["headless", "window"],
+                           default="headless",
+                           help="启动段采集方式：默认 headless PTY，不弹终端；window 保留旧窗口录制")
     return parser
 
 

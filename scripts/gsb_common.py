@@ -628,8 +628,8 @@ def _pid_alive(pid: int) -> bool:
 def acquire_lock(path: Path, *, label: str = "") -> dict:
     """单实例锁：同一台机器上同一件独占资源的活只能有一个进程在干。
 
-    2026-09-19 实测：两个 recorder 同时在跑，抢同一个屏幕和终端窗口，
-    两边都变慢、还可能把对方的窗口录进画面。录屏与批量守护这类独占资源要上锁。
+    2026-09-19 实测：两个 recorder 同时在跑会抢服务、构建缓存与浏览器资源，
+    两边都变慢；窗口模式还会抢屏幕和终端窗口。录屏与批量守护这类独占资源要上锁。
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
