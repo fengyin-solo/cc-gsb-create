@@ -49,6 +49,23 @@
 已经进表的编号默认跳过，要改加 `--overwrite`。批级查重（句首雷同 / 整句重复 / 长度差）
 只在 `gsb_reason check` 与 `gsb_result validate` 里跑，收口时记得各跑一次不带 `--range` 的。
 
+### 收口重算：批级信号变了要回头补
+
+有两类信号**随整批变化**，一条一条写表时早期那几行可能是"当时够、后来不够"：
+
+- 难度相对档取「本批改动与需求最重的前 15%」，事实卡越写越多，早写的行可能后来才够
+  地狱，于是那一行不再通过闸门；
+- 批级查重（句首雷同 / 整句重复 / 长度差）只在两条以上之间成立，新写的行可能让旧行命中。
+
+```bash
+python3 scripts/gsb_result.py restage --parent "$PARENT"            # 只列影响面
+python3 scripts/gsb_result.py restage --parent "$PARENT" --execute   # 补判定并覆盖重写
+```
+
+`--execute` 只会自动处理"只差难度"的行：按机器信号补 `verify/round-1.meta.json` 的判定，
+再用 `append_ready(overwrite=True)` 重写那一行；查重命中的、以及还有别的问题的行原样列出来
+等人判断。
+
 ## 写表前的校验
 
 `gsb_result.py validate` 逐条核对：

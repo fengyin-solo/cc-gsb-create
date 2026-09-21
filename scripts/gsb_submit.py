@@ -430,12 +430,13 @@ def local_status(row: dict) -> str:
     return str(row.get(STATUS_COLUMN) or "").strip()
 
 
-def upload_file(api: Api, item: dict) -> tuple[int, dict]:
+def upload_file(api: Api, item: dict) -> tuple[int, dict, int]:
     """上传轨迹或录屏，带传输层重试。
 
     2026-09-21 实测：网关/对象存储会间歇性回 599（SSL EOF），同一条记录重传即可成功；
     上传是幂等的，重传只会多一个对象，不影响记录指向的那一份。
     平台明确拒绝（4xx 之类）不重试，直接返回让上层报错。
+    返回 (状态码, 响应, 用了几次)；重传次数会落进提交日志，事后能算链路健康度。
     """
     path: Path = item["path"]
     last: tuple[int, dict] = (599, {"detail": "network"})
@@ -447,10 +448,10 @@ def upload_file(api: Api, item: dict) -> tuple[int, dict]:
             last = api.request("POST", UPLOAD_PATH, multipart=((), (("file", path),)))
         status = last[0]
         if status == 200 or (status != 599 and status not in RETRY_STATUSES):
-            return last
+            return last[0], last[1], attempt
         if attempt < UPLOAD_TRIES:
             time.sleep(UPLOAD_BACKOFF[min(attempt - 1, len(UPLOAD_BACKOFF) - 1)])
-    return last
+    return last[0], last[1], max(1, UPLOAD_TRIES)
 
 
 def apply_upload(data: dict, item: dict, payload: dict) -> None:
@@ -782,11 +783,20 @@ def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprin
     if not execute:
         return {**entry, "ok": True, "dry_run": True, "payload": data}
 
+    retried: list[dict] = []
     for item in uploads:
-        status, payload = upload_file(api, item)
+        status, payload, tries = upload_file(api, item)
+        if tries > 1:
+            retried.append({"上传": f"{item['kind']}:{item['path'].name}", "重传次数": tries - 1})
         if status != 200:
-            return {**entry, "ok": False, "stage": "upload", "status": status, "detail": field_errors(payload)}
+            append_journal(parent, {**entry, "stage": "upload", "status": status,
+                                    "重传": retried, "detail": field_errors(payload)})
+            return {**entry, "ok": False, "stage": "upload", "status": status, "重传": retried,
+                    "detail": field_errors(payload)}
         apply_upload(data, item, payload)
+    if retried:
+        entry["上传重传"] = retried
+        print(json.dumps({"编号": number, "上传重传": retried}, ensure_ascii=False), flush=True)
     status, payload = create_record(api, {"data": data, "schema_fingerprint": fingerprint})
     if status not in (200, 201):
         append_journal(parent, {**entry, "stage": "create", "status": status, "detail": field_errors(payload)})
@@ -1237,11 +1247,19 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
         print(json.dumps({"编号": number, "同步表行": sync}, ensure_ascii=False), flush=True)
     if not execute:
         return {**entry, "ok": True, "dry_run": True, "payload": data}
+    retried: list[dict] = []
     for item in uploads:
-        up_status, payload = upload_file(api, item)
+        up_status, payload, tries = upload_file(api, item)
+        if tries > 1:
+            retried.append({"上传": f"{item['kind']}:{item['path'].name}", "重传次数": tries - 1})
         if up_status != 200:
-            return {**entry, "ok": False, "stage": "upload", "detail": field_errors(payload)}
+            append_journal(parent, {**entry, "stage": "upload", "status": up_status,
+                                    "重传": retried, "detail": field_errors(payload)})
+            return {**entry, "ok": False, "stage": "upload", "status": up_status, "重传": retried,
+                    "detail": field_errors(payload)}
         apply_upload(data, item, payload)
+    if retried:
+        entry["上传重传"] = retried
     up_status, payload = api.request("PUT", f"{COLLECTION_PATH}/{record['id']}",
                                      json_body={"data": data, "schema_fingerprint": fingerprint})
     if up_status != 200:

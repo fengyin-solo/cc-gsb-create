@@ -1,5 +1,34 @@
 # 变更记录
 
+## 2026-09-21 一条条写表 + 跑题效率两处修正
+
+**验收完一条就写表这条链路补上收口重算**。写表本来就一条条进（`append_ready` 是唯一
+入口，`review --execute` 复核通过当场落表），但两类信号随整批变化，早写的行会"当时够、
+后来不够"：难度相对档取本批最重的前 15%，证据越写越多；批级查重只在两条以上之间成立。
+新增 `gsb_result.py restage`：列影响面，`--execute` 时对"只差难度"的行按机器信号补
+`round-1.meta.json` 判定并 `append_ready(overwrite=True)` 重写那一行；查重命中的列出来
+等人改文案。两个项目实跑：26 / 20 行，受影响 0、需人工 0（当前本来就是干净的）。
+
+**跑题效率**：这一批两个项目的无效尝试占了大头（cc-01685 96 次尝试里 44 次白跑、
+cc-01709 102 次里 62 次白跑），查下去是两处可修的问题。
+
+- **网关报错落盘晚导致归类错**：10 次尝试被判成 `model|stalled|exit=None`，可归档流尾部
+  40KB 里明明有 `"error_status":504`（最后一次只在文件尾前 123 字节）——报错是在判完、
+  掐掉残留进程之后才刷进流里的。同类失败连撞两次就熔断这一侧（日志里 4 次
+  「连续 2 次同类失败：model|stalled|exit=None」）。现在判成 model 的
+  stalled / timeout / gateway_degraded 会等 8 秒重读一次流（`late_infra_marker()`），
+  出现网关现场就改判 throttle / infra 并留 `reclassified` 痕迹。拿本批真实归档流验证：
+  4 个样本里 3 个从 model 翻成 throttle。
+- **撞满一轮上限给一次宽限**：14 次 timeout 的平均耗时正好 3600 秒，都是"还在干活被
+  到点掐掉"。现在到点时空闲 ≤180 秒就再等 15 分钟（`timeout_grace_seconds()`，
+  只宽限一次、仍然有界），记录里落 `timeout_grace`。
+- **上传重传留痕**：`upload_file()` 返回用了几次，重传次数写进提交日志（之前 599 重传
+  只出现在终端输出里，事后算不出链路健康度）。
+
+自测：`python3 -m pytest tests -q` 206 passed；新增 `test_restage_backfills_written_rows_after_
+batch_signal_changes`、`test_late_gateway_error_reclassifies_stalled_attempt`、
+`test_timeout_grace_only_when_still_progressing`、`test_upload_retries_and_reports_attempts`。
+
 ## 2026-09-21 往平台写之前自动停掉数据预览服务
 
 预览服务是常驻进程、页面是渲染当时的快照：`submit` / `fix` / `audit` 一边往平台写、

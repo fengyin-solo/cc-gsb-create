@@ -614,6 +614,76 @@ def cmd_difficulty(args) -> None:
     C.print_json(summary)
 
 
+def write_difficulty_judgement(parent: Path, folder: str, detected: dict) -> dict:
+    """按机器信号给这一条起草难度判定（写进 verify/round-1.meta.json）。"""
+    meta = load_task_meta(parent, folder)
+    meta["任务难度"] = detected["等级"]
+    meta["判定依据"] = "；".join(detected["依据"]) or detected["说明"]
+    meta["updated_at"] = C.now_iso()
+    C.write_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", meta)
+    return meta
+
+
+def cmd_restage(args) -> None:
+    """收口重算：批级信号变了以后，把已经写进表的那几行补齐并重写。
+
+    验收完一条就写一条，但有两类信号是**随整批变化**的：
+    难度相对档（本批改动与需求最重的前 15%）随事实卡变多而变，早写的行可能后来才够得上
+    地狱，于是那一行不再通过闸门；批级查重（句首雷同 / 整句重复 / 长度差）只在两条以上
+    之间成立，新写的行可能让旧行命中。
+    这个命令把影响面列出来；`--execute` 时按机器信号补 `round-1.meta.json` 的判定，
+    并覆盖重写这些行（表里的 `任务难度` 与 `更新时间` 跟着更新）。查重命中的不自动改，
+    列出来等人判断。
+    """
+    parent = Path(args.parent).expanduser().resolve()
+    numbers = C.parse_range(args.range) if args.range else None
+    clear_difficulty_cache()
+    tasks = [task for task in C.select_tasks(parent, numbers) if not C.is_skipped(task)]
+    rows = {str(row.get("编号")): row for row in load_rows(parent)}
+    flags = difficulty_flags(parent, tasks)
+    affected, listed, rewritten = [], [], []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        row = rows.get(str(task["编号"]))
+        if not row:
+            continue  # 还没写表的不归这里管：append 那条路自己会判
+        problems = validate_row(parent, row)
+        if not problems:
+            continue
+        item = {"编号": task["编号"], "folder": folder, "问题": problems,
+                "难度类": [p for p in problems if "任务难度" in p]}
+        rest = [p for p in problems if "任务难度" not in p]
+        detected = flags.get(folder)
+        if detected and not rest:
+            item["按机器信号补判定"] = detected["等级"]
+            if args.execute:
+                write_difficulty_judgement(parent, folder, detected)
+                outcome = append_ready(parent, [int(task["编号"])], execute=True, overwrite=True)
+                if int(task["编号"]) in [int(x) for x in outcome.get("appended", [])]:
+                    rewritten.append(folder)
+                else:
+                    item["重写失败"] = outcome.get("skipped", [])
+            affected.append(item)
+        else:
+            listed.append(item)
+    # 批级查重：把已写表的理由放在一起再过一遍（冻结记录不参与，与 check 口径一致）
+    frozen = C.submitted_status(parent)
+    dedup_items = []
+    for row in rows.values():
+        folder = str(row.get("子文件夹名称") or "")
+        text = str(row.get("GSB 理由") or "")
+        if folder and text and folder not in frozen:
+            dedup_items.append({"folder": folder, "理由": text,
+                                "结论": str(row.get("GSB 结论") or ""),
+                                "group": C.project_group(parent)})
+    batch = R.cross_record_problems(dedup_items) if len(dedup_items) >= 2 else []
+    batch.extend(R.baseline_issue_batch_problems(dedup_items))
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "已写表": len(rows), "受影响": affected, "需人工": listed,
+                  "已重写": rewritten, "批级查重": batch,
+                  "提示": "难度类影响 --execute 会自动补判定并重写；查重命中要人工改文案"})
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 结果表")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -651,6 +721,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="覆盖已经写过的题面判定（默认不动人写过的任务难度）")
     p.add_argument("--verbose", action="store_true", help="打印每条的信号依据")
+    p = sub.add_parser("restage")
+    p.add_argument("--parent", required=True)
+    p.add_argument("--range", default="")
+    p.add_argument("--execute", action="store_true",
+                   help="按机器信号补难度判定并覆盖重写受影响的行")
     return parser
 
 
@@ -661,7 +736,7 @@ def main() -> None:
             C.die("append --execute 需要 --confirm APPEND")
     try:
         {"profile": cmd_profile, "append": cmd_append, "validate": cmd_validate,
-         "difficulty": cmd_difficulty}[args.command](args)
+         "difficulty": cmd_difficulty, "restage": cmd_restage}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

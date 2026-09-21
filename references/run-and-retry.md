@@ -102,6 +102,23 @@
 
 `wait_side` 另外用启动时间戳挡一层：比本轮启动时间旧的 `round-1.exitcode` 一律不认。
 
+## 失败归类的两个补丁（2026-09-21 实测）
+
+**判完之后落盘的网关报错要能翻案**：本批 cc-01709 有 10 次尝试被判成
+`model|stalled|exit=None`，可归档流尾部 40KB 里明明有 `"error_status":504`
+（最后一次只在文件尾前 123 字节）——网关报错是在判完、掐掉残留进程之后才刷进流里的。
+同类失败连撞两次就熔断这一侧（`MAX_SAME_FAILURE = 2`，日志里 4 次
+「连续 2 次同类失败：model|stalled|exit=None」就是这么来的）。现在 `run_attempt`
+在判成 model 且 verdict 是 stalled / timeout / gateway_degraded 时，杀完进程再等
+`RECLASSIFY_SETTLE_SECONDS`（8 秒）重读一次流，出现网关现场就把归类改成
+throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
+
+**撞满一轮上限时给一次宽限**：本批 14 次 timeout 的平均耗时正好 3600 秒，全是
+"还在干活被到点掐掉"，整侧重跑一次均值 25 分钟以上。现在到点那一刻如果这一侧
+的空闲时间 ≤ `TIMEOUT_GRACE_IDLE`（180 秒，说明还在出进展），就再等
+`TIMEOUT_GRACE_SECONDS`（15 分钟）；只宽限一次，超时判定仍然有界，
+`attempts.jsonl` 里记 `timeout_grace`。
+
 ## 凭据失效直接停
 
 流式输出里连续出现 `api_retry` 且 `error_status` 是 401 / `authentication_failed`，

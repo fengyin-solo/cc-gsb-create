@@ -745,6 +745,30 @@ def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
                 if "任务难度" in item]
 
 
+def test_restage_backfills_written_rows_after_batch_signal_changes(tmp_path: Path) -> None:
+    """收口重算：批级信号后来变严，已经写进表的行会被补判定并重写。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    task = C.select_tasks(parent, [1])[0]
+    # 先按普通规模写进表（这时机器信号还是困难）
+    assert RES.append_ready(parent, [1], execute=True)["appended"] == [1]
+    # 事实卡后来变大 → 本批信号升成地狱，这一行就不再过闸门
+    _heavy_facts(parent, folder)
+    RES.clear_difficulty_cache()   # 换了一条命令就是一个新进程，缓存本来就该重算
+    assert any("任务难度" in item for item in RES.validate_row(parent, RES.row_for(parent, task)))
+    before = {str(row["编号"]): row for row in RES.load_rows(parent)}
+    assert before["1"]["任务难度"] == C.DIFFICULTY_HARD
+
+    args = RES.build_parser().parse_args(["restage", "--parent", str(parent), "--execute"])
+    RES.cmd_restage(args)
+    meta = C.read_json(parent / folder / "verify/round-1.meta.json", {})
+    assert meta["任务难度"] == C.DIFFICULTY_HELL
+    after = {str(row["编号"]): row for row in RES.load_rows(parent)}
+    assert after["1"]["任务难度"] == C.DIFFICULTY_HELL
+    assert not [item for item in RES.validate_row(parent, RES.row_for(parent, task))
+                if "任务难度" in item]
+
+
 def test_difficulty_accepts_written_hard_override(tmp_path: Path) -> None:
     """人写困难 + 判定依据时认人的判定：机器信号只作为提醒。"""
     parent = _build_fake_parent(tmp_path)
@@ -1603,6 +1627,64 @@ def test_audit_command_is_dry_run_by_default() -> None:
     assert args.no_repair is True and args.repair_rounds == 3
     # --repair 是旧参数，仍然接受（现在默认就返修）
     assert SUB.build_parser().parse_args(["submit", "--parent", "x", "--repair"]).repair is True
+
+
+def test_late_gateway_error_reclassifies_stalled_attempt(tmp_path: Path) -> None:
+    """判失败之后才落盘的网关 5xx 要能把 model 归类修回 throttle（本批 10 次踩过）。"""
+    stream = tmp_path / "round-1.stream.jsonl"
+    stream.write_text('{"type":"assistant","text":"干活中"}\n', encoding="utf-8")
+    early = RUN.stream_tail(stream)
+    kind, fingerprint = RUN.classify_failure({"verdict": "stalled"},
+                                             {"progress": {"retries": 3}}, early)
+    assert kind == "model"
+    # 判完之后 CLI 才把网关报错刷进流里
+    with stream.open("a", encoding="utf-8") as handle:
+        handle.write('{"type":"result","error":{"error_status":504}}\n')
+    kind2, fp2, tail2, note = RUN.late_infra_marker(
+        {"verdict": "stalled"}, {"progress": {"retries": 3}},
+        stream, early, kind, fingerprint, settle=0)
+    assert kind2 == "throttle" and fp2.startswith("throttle|") and note
+    # 流没有新内容就不动归类
+    assert RUN.late_infra_marker({"verdict": "stalled"}, {}, stream, tail2,
+                                 kind2, fp2, settle=0)[3] is None
+    # 已经是网关类归类时不做这件事
+    assert RUN.late_infra_marker({"verdict": "stalled"}, {}, stream, early,
+                                 "throttle", "throttle|x", settle=0)[0] == "throttle"
+
+
+def test_timeout_grace_only_when_still_progressing() -> None:
+    """撞满一轮上限时只有"还在出进展"才宽限一次（本批 14 次 timeout 均值正好 3600 秒）。"""
+    assert RUN.timeout_grace_seconds({"timeout": True, "progress": {"idle": 30}},
+                                     post=True) == RUN.TIMEOUT_GRACE_SECONDS
+    assert RUN.timeout_grace_seconds({"timeout": True, "progress": {"idle": 900}}, post=True) == 0
+    assert RUN.timeout_grace_seconds({"timeout": True, "progress": {"idle": 30}}, post=False) == 0
+    assert RUN.timeout_grace_seconds(
+        {"timeout": True, "stalled": True, "progress": {"idle": 1}}, post=True) == 0
+
+
+def test_upload_retries_and_reports_attempts(tmp_path: Path, monkeypatch) -> None:
+    """上传重传次数要能报出来（事后算链路健康度），平台明确拒绝时不重传。"""
+    monkeypatch.setattr(SUB.time, "sleep", lambda *_: None)
+    target = tmp_path / "round-1.jsonl"
+    target.write_text("trace\n", encoding="utf-8")
+
+    class _Flaky:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def request(self, method, path, *, json_body=None, multipart=None, tries=None):
+            self.calls += 1
+            return (599, {"detail": "network"}) if self.calls < 3 else (200, {"id": 9})
+
+    api = _Flaky()
+    status, _payload, tries = SUB.upload_file(api, {"kind": "trace", "path": target})
+    assert (status, tries) == (200, 3) and api.calls == 3
+
+    class _Rejected:
+        def request(self, method, path, *, json_body=None, multipart=None, tries=None):
+            return 400, {"detail": "bad request"}
+
+    assert SUB.upload_file(_Rejected(), {"kind": "trace", "path": target})[2] == 1
 
 
 def test_platform_write_stops_preview_service(tmp_path: Path, monkeypatch) -> None:

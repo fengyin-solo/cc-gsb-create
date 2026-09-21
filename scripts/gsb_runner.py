@@ -57,6 +57,15 @@ HEARTBEAT_SECONDS = 30                   # 心跳落盘间隔
 PAUSE_POLL_SECONDS = 5                   # 暂停期间的轮询间隔
 MAX_SAME_FAILURE = 2                     # 同类失败连续这么多次就熔断这一侧
 MAX_PUSH_RETRIES = 4                     # 推送反复失败就停手，别无限重推
+# 2026-09-21 实测：网关 5xx 常在判失败之后才刷进流里（cc-01709 有 10 次尝试被判成
+# model|stalled，可归档流尾部 40KB 里明明有 "error_status":504，最后一次只在文件尾
+# 前 123 字节）。连撞两次同类失败就熔断这一侧，所以杀完残留要等它落盘再判一次。
+RECLASSIFY_SETTLE_SECONDS = 8
+RECLASSIFY_VERDICTS = ("stalled", "timeout", "gateway_degraded")
+# 撞满一轮上限时如果还在出进展，给一次宽限再等，别整侧重跑（本批 14 次 timeout
+# 的平均值正好 3600 秒，都是"还在干活被到点掐掉"）。
+TIMEOUT_GRACE_SECONDS = 900
+TIMEOUT_GRACE_IDLE = 180
 REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免整批同一秒再撞网关
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
@@ -765,6 +774,40 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
     return "model", f"model|{verdict}|exit={exit_code}"
 
 
+def late_infra_marker(record: dict, finished: dict, stream_path: Path,
+                      tail: str, kind: str, fingerprint: str,
+                      *, settle: float = RECLASSIFY_SETTLE_SECONDS,
+                      sleep=time.sleep) -> tuple[str, str, str, dict | None]:
+    """判失败之后再看一眼流：网关报错常在这时才落盘（见 RECLASSIFY_SETTLE_SECONDS）。
+
+    只在已经判成 model、而且是"被我们掐掉"的那几种 verdict 上做：等一会儿重读流，
+    如果这时出现了网关 / 网络现场，就把归类改成 throttle / infra——否则连撞两次
+    同类失败就把这一侧熔断成 deferred，其实只是网关在抖。
+    返回 (kind, fingerprint, tail, 修正说明或 None)。
+    """
+    if kind != "model" or str(record.get("verdict")) not in RECLASSIFY_VERDICTS:
+        return kind, fingerprint, tail, None
+    if settle:
+        sleep(settle)
+    late_tail = stream_tail(stream_path)
+    if late_tail == tail:
+        return kind, fingerprint, tail, None
+    late_kind, late_fingerprint = classify_failure(record, finished, late_tail)
+    if late_kind not in ("throttle", "infra"):
+        return kind, fingerprint, tail, None
+    note = {"从": kind, "到": late_kind, "指纹": late_fingerprint,
+            "依据": "判失败之后流里才出现网关故障现场"}
+    return late_kind, late_fingerprint, late_tail, note
+
+
+def timeout_grace_seconds(finished: dict, *, post: bool) -> int:
+    """撞满一轮上限时要不要宽限：还在出进展就给一次（见 TIMEOUT_GRACE_SECONDS）。"""
+    if not post or not finished.get("timeout") or finished.get("stalled"):
+        return 0
+    idle = float((finished.get("progress") or {}).get("idle") or 0)
+    return TIMEOUT_GRACE_SECONDS if idle <= TIMEOUT_GRACE_IDLE else 0
+
+
 # ---------------------------------------------------------------- 收轨迹
 
 def collect_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
@@ -1354,10 +1397,24 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         record.update(launch)
         print(f"[{folder}-{side}] 第 {attempt} 轮起跑 {C.now_iso()}", flush=True)
         finished = wait_side(parent, task, side, timeout=timeout,
-                             since=launch.get("launched_at"),
-                             stall_seconds=max(0, args.stall_minutes) * 60,
-                             tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
-                             retry_budget=max(0, args.retry_budget), progress_hook=hook)
+                            since=launch.get("launched_at"),
+                            stall_seconds=max(0, args.stall_minutes) * 60,
+                            tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
+                            retry_budget=max(0, args.retry_budget), progress_hook=hook)
+        grace = timeout_grace_seconds(finished, post=post)
+        if grace:
+            # 到点掐掉时如果这一侧还在出进展，给它一次宽限：整侧重跑一次平均要
+            # 25 分钟以上，宽限 15 分钟更划算。只宽限一次，超时判定仍然有界。
+            record["timeout_grace"] = {"seconds": grace,
+                                       "idle_at_deadline": (finished.get("progress") or {}).get("idle")}
+            print(f"[{folder}-{side}] 撞到一轮上限但还在出进展（空闲 "
+                  f"{(finished.get('progress') or {}).get('idle')}s），"
+                  f"宽限 {grace // 60} 分钟再等一次", flush=True)
+            finished = wait_side(parent, task, side, timeout=grace,
+                                 since=launch.get("launched_at"),
+                                 stall_seconds=max(0, args.stall_minutes) * 60,
+                                 tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
+                                 retry_budget=max(0, args.retry_budget), progress_hook=hook)
     finally:
         if slots is not None:
             # 模型跑完了（或者这一轮炸了）：收轨迹、提交、推送都走网络，
@@ -1419,8 +1476,14 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     if not record.get("ok"):
         # stream 在侧目录下，不在 task_paths 里；直接用 task_paths 取会 KeyError，
         # 把每一次失败都误判成 crashed|KeyError。
-        tail = stream_tail(side_paths(parent, folder, side)["stream"])
+        stream_path = side_paths(parent, folder, side)["stream"]
+        tail = stream_tail(stream_path)
         kind, fingerprint = classify_failure(record, finished, tail)
+        kind, fingerprint, tail, note = late_infra_marker(
+            record, finished, stream_path, tail, kind, fingerprint)
+        if note:
+            record["reclassified"] = note
+            print(f"[{folder}-{side}] 失败归类修正：{note}", flush=True)
         record.update({"kind": kind, "fingerprint": fingerprint})
         if kind == "throttle":
             record["gateway_limit"] = C.rate_limit_from_text(tail)
