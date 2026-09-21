@@ -938,6 +938,136 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
     assert RUN.pressure_path(parent).exists()
 
 
+def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
+    """网关自己吐的 5xx 与 429 同类：降并发重排，而不是暂停+探活。
+
+    2026-09-21 实测：账号 TPM 打满时长请求表现成 504，24 次这种失败走了 infra 分支，
+    全程不降并发、探针一过就满速重排，一轮烧掉 14 小时。
+    """
+    tail = '{"type":"system","subtype":"api_retry","error_status":504,"error":"server_error"}'
+    kind, fingerprint = RUN.classify_failure(
+        {"verdict": "stalled"}, {"progress": {"retries": 4, "tool_uses": 63}}, tail)
+    assert kind == "throttle"
+    assert fingerprint == "throttle|5xx_error_status"
+    # 502/503/504 的散文写法同样算压力
+    assert RUN.classify_failure(
+        {"verdict": "stalled"}, {"progress": {}}, "http/504 gateway timeout")[0] == "throttle"
+    # 真·断网与认证失败仍然走 infra
+    assert RUN.classify_failure(
+        {"verdict": "stalled"}, {"progress": {}}, "connection refused")[0] == "infra"
+    assert RUN.classify_failure(
+        {"verdict": "stalled"}, {"progress": {}}, '{"error_status":401}')[0] == "infra"
+
+
+def test_gateway_pressure_is_shared_across_projects(tmp_path: Path) -> None:
+    """同一把 key 的档位整机共享：一个项目降档，另一个项目立刻看到。"""
+    parent_a = tmp_path / "cc-01709"
+    parent_b = tmp_path / "cc-01685"
+    a = RUN.GatewayPressure(parent_a, 6)
+    assert a.parallel == 6
+    a.throttle(source="throttle|5xx_error_status")
+    b = RUN.GatewayPressure(parent_b, 6)
+    assert b.parallel == a.parallel < 6          # 另一个项目接手时已经是降档状态
+    assert b.throttle_hits == 1
+    assert C.read_json(C.shared_pressure_path(), {})["base_parallel"] == 6
+    # 项目内仍然镜像一份，status 与老口径读得到
+    assert C.read_json(RUN.pressure_path(parent_b), {})["parallel"] == b.parallel
+
+
+def test_gateway_pressure_machine_base_wins_over_cli(tmp_path: Path) -> None:
+    """base 由整机定：项目自己传 5 或 6 只是自己那道上限。"""
+    parent = tmp_path / "cc-01709"
+    first = RUN.GatewayPressure(parent, 6, machine_parallel=5)
+    assert first.base == 5 and first.parallel == 5
+    second = RUN.GatewayPressure(tmp_path / "cc-01685", 3)
+    assert second.base == 5                      # 沿用整机基准，不用自己的 3
+    assert second.parallel == 5
+    assert second.capacity == 3                  # 但自己只许开 3 路
+    assert first.capacity == 5
+
+
+def test_machine_lease_caps_concurrency_across_processes(tmp_path: Path) -> None:
+    """整机额度是同一个 key 的额度：两个调度进程合起来也不能超。"""
+    lease_dir = tmp_path / "slots"
+    one = RUN.ClaudeSlots(3, lease_dir=lease_dir, label="cc-01709")
+    other = RUN.ClaudeSlots(3, lease_dir=lease_dir, label="cc-01685")
+    assert one.try_acquire(machine_limit=2) is True
+    assert other.try_acquire(machine_limit=2) is True
+    # 整机只有 2 个槽位，第三个不管来自哪个进程都拿不到
+    assert one.try_acquire(machine_limit=2) is False
+    assert other.try_acquire(machine_limit=2) is False
+    one.release()
+    assert other.try_acquire(machine_limit=2) is True
+    assert len(list(lease_dir.glob("slot-*.lock"))) == 2
+
+
+def test_machine_lease_reclaims_dead_holder(tmp_path: Path) -> None:
+    """进程没了槽位就收回，别让一次 kill -9 永久漏一个并发额度。"""
+    lease_dir = tmp_path / "slots"
+    lease_dir.mkdir(parents=True)
+    finished = subprocess.Popen([sys.executable, "-c", "pass"])
+    finished.wait()
+    dead = lease_dir / "slot-01.lock"
+    C.write_json(dead, {"pid": finished.pid, "label": "已经死掉的批次",
+                        "started_at": C.now_iso(), "started_ts": time.time()})
+    slots = RUN.ClaudeSlots(1, lease_dir=lease_dir, label="新批次")
+    assert slots.try_acquire(machine_limit=1) is True
+    assert C.read_json(dead, {})["label"] == "新批次"
+    slots.release()
+    assert not dead.exists()
+
+
+def test_resume_action_needs_ok_streak_then_soft_resumes() -> None:
+    """探针过一次不算恢复：连续通过才放行，而且恢复时先降一档。"""
+    now = time.time()
+    assert RUN.resume_action({"ok": True}, cause="infra|x", ok_streak=0,
+                             now=now, until=now + 600) == ("wait", 1)
+    assert RUN.resume_action({"ok": True}, cause="infra|x", ok_streak=1,
+                             now=now, until=now + 600) == ("resume_soft", 0)
+    # 没暂停过（cause 为空）就正常恢复
+    assert RUN.resume_action({"ok": True}, cause="", ok_streak=1,
+                             now=now, until=now + 600) == ("resume", 0)
+    # 探针说限流：结束暂停并按降档并发继续
+    assert RUN.resume_action({"rate_limited": True, "limit": 3}, cause="infra|x",
+                             ok_streak=1, now=now, until=now + 600)[0] == "resume_limited"
+    # 连续失败到冻满 10 分钟就照常排队，不是 mass defer
+    assert RUN.resume_action({"ok": False}, cause="infra|x", ok_streak=0,
+                             now=now + 601, until=now)[0] == "give_up"
+    assert RUN.resume_action({"ok": False}, cause="infra|x", ok_streak=0,
+                             now=now, until=now + 600)[0] == "wait"
+
+
+def test_pause_probe_uses_real_generation(monkeypatch) -> None:
+    """暂停探活要发真实生成：1 token 探针在 TPM 打满时照样 200。"""
+    seen: dict = {}
+
+    def fake_check(key_file, image, **kwargs):
+        seen.update(kwargs)
+        return {"ok": True, "status": 200}
+
+    monkeypatch.setattr(C, "check_gateway", fake_check)
+    monkeypatch.setattr(C, "require_key_file", lambda path: Path("/tmp/key"))
+    out = RUN.probe_gateway_quick(_fake_args())
+    assert out["ok"] is True
+    assert seen["max_tokens"] == RUN.PROBE_TOKENS > 1
+
+
+def test_infra_failure_also_steps_parallel_down(tmp_path: Path, monkeypatch) -> None:
+    """真·断网也要收一档并发：网关已经不行了，没道理继续满速撞。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    _patch_scheduler(monkeypatch, {
+        ("t1-A", None): {"verdict": "gateway_degraded", "kind": "infra",
+                         "fingerprint": "infra|gateway_degraded"},
+    })
+    monkeypatch.setattr(RUN, "probe_gateway_quick", lambda args: {"ok": True})
+    monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
+    monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
+    RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    pressure = C.read_json(C.shared_pressure_path(), {}) or {}
+    assert pressure["throttle_hits"] >= 1
+    assert any("infra" in key for key in pressure["hits_by_source"])
+
+
 def test_scheduler_throttle_lowers_parallel_without_pausing(tmp_path: Path, monkeypatch) -> None:
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
     _patch_scheduler(monkeypatch, {
@@ -2585,7 +2715,7 @@ def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch
     class FakePressure:
         parallel = 1
 
-        def __init__(self, parent, limit):
+        def __init__(self, parent, limit, **kwargs):
             self.base = limit
 
         def relax(self):

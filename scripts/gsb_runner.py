@@ -47,6 +47,9 @@ DEFAULT_SIDE_BUDGET_MINUTES = 120        # 单侧累计墙钟预算，超了转 
 DEFAULT_BATCH_BUDGET_MINUTES = 360       # 整批墙钟预算，到点只收尾不开新轮
 INFRA_PAUSE_MAX_SECONDS = 10 * 60        # 网关不可达时最多冻这么久，别把整批按小时冻住
 INFRA_PROBE_SECONDS = 45                 # 等待期间的探活间隔
+INFRA_PROBE_OK_STREAK = 2                # 连续探活通过这么多次才认为网关真的回来了
+PROBE_TOKENS = 48                        # 暂停探活发一次真实生成；1 token 探针测不出 TPM/长请求超时
+SLOT_LEASE_TTL_SECONDS = 12 * 3600       # 整机槽位文件的兜底回收时间（防 PID 复用永久漏槽）
 MAX_INFRA_ROUNDS = 3                     # 同一侧反复撞基础设施故障就转 deferred
 MAX_INFRA_PAUSES = 12                    # 整批暂停到这里为止，之后只按侧重排，不再整批冻住
 HEARTBEAT_SECONDS = 30                   # 心跳落盘间隔
@@ -60,6 +63,17 @@ PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的
 # 当前统一口径：默认与允许上限都是 6（2026-09-20 按运行要求从 10 降回来）；
 # 网关若返回限流，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 GATEWAY_CONCURRENCY_CEILING = 6
+
+# 网关自己吐的 5xx 与 429 是同一类现场：这份额度现在不够用。
+#
+# 2026-09-21 实测教训：cc-01709 一轮里 297 次 504 / 276 次 429，其中"只有 5xx 没有 429"
+# 的 24 次失败（14.1 小时，占全部尝试耗时的 40%）走的是 infra 分支——暂停开新轮 + 探活，
+# 全程一次都不降并发，探活一过又满速排队，于是接着撞。根因是共享账号 TPM 打满：
+# 短探针 200、长请求 504，同一个原因的两副面孔。所以 5xx 家族归 throttle（降档 + 退避），
+# 只有真·断网（TLS/DNS/连接被拒/401）才走 infra 的暂停路径。
+GATEWAY_PRESSURE_MARKERS = frozenset({
+    "5xx_error_status", "502 bad gateway", "503 service", "504 gateway",
+})
 
 # 网关 / 网络 / 镜像类故障的现场特征：只认带上下文的写法，不认裸数字。
 #
@@ -391,23 +405,39 @@ class ClaudeSlots:
     模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
     """
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, lease_dir: Path | None = None,
+                 label: str = "") -> None:
         self.limit = max(1, int(limit))
+        self.lease_dir = Path(lease_dir) if lease_dir else None
+        self.label = label or f"pid-{os.getpid()}"
         self._sem = threading.Semaphore(self.limit)
         self._lock = threading.Lock()
         self._in_use = 0
+        self._leases: list[MachineLease] = []
 
     @property
     def in_use(self) -> int:
         with self._lock:
             return self._in_use
 
-    def try_acquire(self) -> bool:
-        """非阻塞拿一个槽位；拿不到就返回 False，让调度去跑别的侧。"""
+    def try_acquire(self, *, machine_limit: int | None = None) -> bool:
+        """非阻塞拿一个槽位；拿不到就返回 False，让调度去跑别的侧。
+
+        `machine_limit` 是整机共享额度：拿到进程内槽位之后还要在共享目录里占一个
+        真正的整机槽位，占不到就说明别的批次已经用满了，这一侧先不起。
+        """
         if not self._sem.acquire(blocking=False):
             return False
+        lease = None
+        if self.lease_dir is not None:
+            lease = MachineLease(self.lease_dir, self.label)
+            if not lease.try_take(machine_limit or self.limit):
+                self._sem.release()
+                return False
         with self._lock:
             self._in_use += 1
+            if lease is not None:
+                self._leases.append(lease)
         return True
 
     def release(self) -> None:
@@ -417,7 +447,76 @@ class ClaudeSlots:
                 print("[slots] 收到重复归还，忽略（并发口径保守处理）", flush=True)
                 return
             self._in_use -= 1
+            lease = self._leases.pop() if self._leases else None
+        if lease is not None:
+            lease.release()
         self._sem.release()
+
+
+class MachineLease:
+    """整机并发额度的跨进程占位：同一把 key 的所有批次共用一组槽位文件。
+
+    2026-09-21 实测：cc-01685 与 cc-01709 同时在跑，各自按自己的 `--parallel`
+    起容器，整机并发冲到 10+，把共享账号的 TPM 打满，长请求开始 504。
+    档位只约束单个进程，这里再用原子占位文件兜一层整机上限。
+
+    槽位文件里写着持有者 pid：进程没了（或占得太久）就收回，避免漏槽。
+    """
+
+    def __init__(self, directory: Path, label: str) -> None:
+        self.dir = Path(directory)
+        self.label = label
+        self.slot: Path | None = None
+
+    def try_take(self, limit: int) -> bool:
+        """在 1..limit 里抢一个槽位；整机满了返回 False。"""
+        limit = max(1, int(limit))
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # 共享目录都建不出来就别拦着跑：退回进程内口径
+            return True
+        for index in range(1, limit + 1):
+            path = self.dir / f"slot-{index:02d}.lock"
+            self._reclaim(path)
+            try:
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                continue
+            except OSError:
+                continue
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump({"pid": os.getpid(), "label": self.label,
+                           "started_at": C.now_iso(), "started_ts": time.time()}, stream)
+            self.slot = path
+            return True
+        return False
+
+    def _reclaim(self, path: Path) -> bool:
+        """持有者已经不在（或占得太久）就收回这个槽位文件。"""
+        if not path.exists():
+            return False
+        info = C.read_json(path, {}) or {}
+        pid = int(info.get("pid") or 0)
+        age = time.time() - float(info.get("started_ts") or 0)
+        if pid and C.pid_alive(pid) and age < SLOT_LEASE_TTL_SECONDS:
+            return False
+        try:
+            path.unlink()
+        except OSError:
+            return False
+        print(f"[slots] 回收僵尸槽位 {path.name}"
+              f"（持有者 pid={pid or '?'}，占了 {age / 60:.0f} 分钟）", flush=True)
+        return True
+
+    def release(self) -> None:
+        if self.slot is None:
+            return
+        try:
+            self.slot.unlink()
+        except OSError:
+            pass
+        self.slot = None
 
 
 class StreamWatcher:
@@ -436,7 +535,10 @@ class StreamWatcher:
                        '"type":"thinking_tokens"', '"type":"result"')
     LANDING_TOKENS = ('"type":"assistant"', '"type":"tool_use"', '"type":"result"')
     THROTTLE_TOKENS = ('"error_status":429', '"error_status": 429',
-                       "max_parallel_requests", "rate_limit", "ratelimiterror")
+                       "max_parallel_requests", "rate_limit", "ratelimiterror",
+                       # TPM 打满是限流的另一种写法，见 gsb_common.THROTTLE_MARKERS
+                       "tokens per minute", "tpm limit",
+                       "limit of the associated endpoint")
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -625,6 +727,11 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
     返回 (kind, fingerprint)。infra 不计入模型失败次数，push 也不重跑模型。
     throttle 是网关按并发限流（429），既不是网关挂了也不是模型的锅：
     处置是降并发 + 退避重排，绝不整批冻住。
+
+    网关自己吐的 5xx（502/503/504、`"error_status":5xx`）与 429 一样归 throttle：
+    2026-09-21 实测，账号 TPM 打满时长请求表现成 504，而 infra 分支只暂停+探活、
+    不降并发，探针一过就满速重排，一轮烧掉 14 小时。真·断网（TLS/DNS/连接被拒）
+    与认证失败仍然走 infra。
     """
     verdict = str(record.get("verdict") or "unknown")
     marker = infra_marker(tail)
@@ -637,7 +744,7 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
     # 交接网络的失败：推送预检 / 回读 / 进度里全是重试
     if verdict == "push_failed":
         return "push", f"push|{marker or 'network'}"
-    if throttled:
+    if throttled or marker in GATEWAY_PRESSURE_MARKERS:
         return "throttle", f"throttle|{marker or 'max_parallel_requests'}"
     if marker or verdict == "gateway_degraded":
         return "infra", f"infra|{marker or 'gateway_degraded'}"
@@ -1016,8 +1123,10 @@ def watch_status(parent: Path, args) -> None:
             pressure_text = ""
             if pressure:
                 pressure_text = (f" 网关并发 {pressure.get('parallel', '?')}"
-                                 f"/{pressure.get('base_parallel', '?')}"
-                                 f"（限流 {pressure.get('throttle_hits', 0)} 次")
+                                 f"/{pressure.get('base_parallel', '?')}（整机基准）")
+                if pressure.get("cli_parallel"):
+                    pressure_text += f" 本项目上限 {pressure['cli_parallel']}"
+                pressure_text += f"（限流 {pressure.get('throttle_hits', 0)} 次"
                 if pressure.get("limit"):
                     pressure_text += f"，key 上限 {pressure['limit']}"
                 pressure_text += "）"
@@ -1195,12 +1304,44 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
 
 
 def probe_gateway_quick(args) -> dict:
-    """暂停期间的探活：一次 1 token 调用，别拿两次长超时堵住调度。"""
+    """暂停期间的探活：发一次**真实生成**，别拿 1 token 探针糊弄。
+
+    2026-09-21 实测：账号 TPM 打满时，1 token 的探针照样 200，而真实请求持续 504。
+    用 1 token 探针判"网关已恢复"，13 次暂停里有 11 次只探一次就放行，暂停实际只花了
+    几秒，等于没暂停。这里改成一次几十 token 的生成（PROBE_TOKENS），并且仍然要求
+    连续通过 INFRA_PROBE_OK_STREAK 次才放行。
+    """
     try:
         key_file = C.require_key_file(args.key_file)
     except C.GsbError as exc:
         return {"ok": False, "reason": "key 文件有问题", "detail": str(exc)}
-    return C.check_gateway(key_file, args.image, timeout=60)
+    return C.check_gateway(key_file, args.image, timeout=90,
+                           max_tokens=PROBE_TOKENS,
+                           prompt="reply with the single word ok")
+
+
+def resume_action(probe: dict, *, cause: str, ok_streak: int, now: float,
+                  until: float, streak_required: int | None = None) -> tuple[str, int]:
+    """暂停期间探活之后往哪走：返回 (动作, 新的连续通过次数)。
+
+    动作：
+      wait            继续暂停（还没连续通过，或者还没冻够时间）
+      resume          探活连续通过，恢复正常并发
+      resume_soft     探活连续通过，但先降一档再跑（因基础设施故障暂停过的）
+      resume_limited  探活直接报限流：结束暂停并按降档并发继续
+      give_up         冻满 INFRA_PAUSE_MAX_SECONDS，照常排队（不 mass defer）
+    """
+    required = INFRA_PROBE_OK_STREAK if streak_required is None else max(1, streak_required)
+    if probe.get("rate_limited"):
+        return "resume_limited", 0
+    if probe.get("ok"):
+        streak = int(ok_streak or 0) + 1
+        if streak < required:
+            return "wait", streak
+        return ("resume_soft" if cause else "resume"), 0
+    if now > until:
+        return "give_up", 0
+    return "wait", 0
 
 
 class DownstreamRunner:
@@ -1353,39 +1494,91 @@ def pressure_path(parent: Path) -> Path:
 class GatewayPressure:
     """网关并发档位：撞限流就降一档，安静够久再放回去。
 
-    档位落在 `runs/gateway-pressure.json`，跨进程共享：run / pipeline / resume
-    换了进程也不会把并发重新拉满。同一把 key 的并发是整机共享的，撞限流时
-    按档位回落比整批暂停有效得多。
+    2026-09-21 起档位落在**整机共享**的
+    `<运行时目录>/gateway-pressure-<网关>-<key>.json`：同一把 key 的额度是整台机器
+    共享的，按项目各存一份时，一个项目撞限流另一个项目照样满速起（实测 cc-01685
+    记了 18 次限流、cc-01709 记了 11 次，两个文件互不知情）。项目目录下仍然同步
+    一份，`status` 与老口径读得到。
+
+    `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 5 或 6。
+    本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
     """
 
-    def __init__(self, parent: Path, parallel: int) -> None:
+    def __init__(self, parent: Path, parallel: int, *,
+                 shared_path: Path | None = None,
+                 machine_parallel: int | None = None) -> None:
         self.path = pressure_path(parent)
-        self.base = max(1, int(parallel))
-        stored = C.read_json(self.path, {}) or {}
+        self._shared_warned = False
+        self.shared_path = (Path(shared_path) if shared_path is not None
+                            else C.shared_pressure_path())
+        try:
+            stored = C.read_json(self.shared_path, None)
+        except OSError:
+            stored = None
+        if not isinstance(stored, dict) or not stored:
+            # 迁移：老版本把档位写在项目目录里，第一次跑新逻辑时继承过来
+            stored = C.read_json(self.path, {}) or {}
+            if stored:
+                stored = {**stored, "migrated_from": str(self.path)}
+        self.cli_base = max(1, int(parallel or 1))
+        if machine_parallel:
+            self.base = max(1, int(machine_parallel))
+        else:
+            self.base = max(1, int(stored.get("base_parallel") or self.cli_base))
         self.level = int(stored.get("level") or 0)
         self.level = max(0, min(self.level, len(PRESSURE_STEPS) - 1))
         self.last_throttle = float(stored.get("last_throttle") or 0.0)
         self.throttle_hits = int(stored.get("throttle_hits") or 0)
         self.limit = stored.get("limit")
+        self.last_source = stored.get("last_source") or ""
+        hits = stored.get("hits_by_source")
+        self.hits_by_source = dict(hits) if isinstance(hits, dict) else {}
+        self.migrated_from = stored.get("migrated_from")
+        self.save()   # 建/更新共享文件，并把整机基准写进去
 
     @property
     def parallel(self) -> int:
         return max(1, int(round(self.base * PRESSURE_STEPS[self.level])))
 
+    @property
+    def capacity(self) -> int:
+        """本项目实际能用的并发：整机档位与自己的 --parallel 取小。"""
+        return max(1, min(self.cli_base, self.parallel))
+
     def snapshot(self) -> dict:
-        return {
+        payload = {
             "base_parallel": self.base, "level": self.level, "parallel": self.parallel,
             "throttle_hits": self.throttle_hits,
             "last_throttle": round(self.last_throttle, 1) if self.last_throttle else 0,
             "limit": self.limit, "updated_at": C.now_iso(),
+            "cli_parallel": self.cli_base, "capacity": self.capacity,
+            "last_source": self.last_source, "hits_by_source": dict(self.hits_by_source),
+            "shared_path": str(self.shared_path),
         }
+        if self.migrated_from:
+            payload["migrated_from"] = self.migrated_from
+        return payload
 
     def save(self) -> None:
-        C.write_json(self.path, self.snapshot())
+        payload = self.snapshot()
+        # 整机共享的是权威档位：换个项目、换个进程读到的都是同一份
+        try:
+            C.write_json(self.shared_path, payload)
+        except OSError as exc:
+            # 共享目录写不了（权限/磁盘）不该把整批跑挂：退回项目内那一份，
+            # 整机槽位那边也有同样的兜底。
+            if not self._shared_warned:
+                self._shared_warned = True
+                print(f"[pressure] 整机档位写不进去（{exc}），这次退回项目内档位继续跑",
+                      flush=True)
+        # 项目内同步一份，`status` 与老口径读得到，不改变判据
+        C.write_json(self.path, payload)
 
-    def throttle(self, *, limit: int | None = None) -> dict:
-        """撞限流：记一笔并把并发降一档。"""
+    def throttle(self, *, limit: int | None = None, source: str = "throttle") -> dict:
+        """撞限流/网关压力：记一笔并把并发降一档。"""
         self.throttle_hits += 1
+        self.last_source = source
+        self.hits_by_source[source] = int(self.hits_by_source.get(source) or 0) + 1
         self.last_throttle = time.time()
         if limit:
             self.limit = int(limit)
@@ -1422,8 +1615,10 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     infra_rounds: dict[str, int] = {}
     push_retries: dict[str, int] = {}
     pause_count = {"value": 0}
-    pause = {"active": False, "until": 0.0, "last_probe": 0.0, "disabled": False}
-    pressure = GatewayPressure(parent, args.parallel)
+    pause = {"active": False, "until": 0.0, "last_probe": 0.0, "disabled": False,
+             "cause": "", "ok_streak": 0}
+    pressure = GatewayPressure(parent, args.parallel,
+                               machine_parallel=getattr(args, "machine_parallel", 0) or None)
     # 队列项：(任务, 侧, 第几轮, 模式, 最早可起跑时间)；最后一项给退避重排用
     queue: deque[tuple[dict, str, int, str, float]] = deque(
         (task, side, 1, "run", 0.0) for task, side in units)
@@ -1431,11 +1626,15 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     downstream_runner = (DownstreamRunner(parent, tasks_by_folder, args)
                          if downstream else None)
 
-    def requeue(task: dict, side: str, attempt: int, mode: str) -> None:
-        """重排到队尾，带一点抖动，避免整个批次同一秒再撞网关。"""
+    def requeue(task: dict, side: str, attempt: int, mode: str, *, scale: float = 1.0) -> None:
+        """重排到队尾，带一点抖动，避免整个批次同一秒再撞网关。
+
+        `scale` 给网关压力用：档位越深退避越久（退避本身就是降压力的一部分）。
+        """
         delay = float(uuid.uuid4().int % 1000) / 1000.0
         delay = REQUEUE_JITTER_SECONDS[0] + delay * (REQUEUE_JITTER_SECONDS[1]
                                                      - REQUEUE_JITTER_SECONDS[0])
+        delay *= max(1.0, float(scale))
         queue.append((task, side, attempt, mode, time.time() + delay))
 
     def state_snapshot() -> dict:
@@ -1470,29 +1669,47 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         pause["last_probe"] = now
         probe = probe_gateway_quick(args)
         print(f"[pause] 探活: {probe}", flush=True)
-        if probe.get("ok"):
-            pause["active"] = False
-            print("[pause] 网关已恢复，继续排队", flush=True)
-            return True
-        if probe.get("rate_limited"):
+        action, streak = resume_action(probe, cause=pause.get("cause", ""),
+                                       ok_streak=int(pause.get("ok_streak") or 0),
+                                       now=now, until=pause["until"])
+        pause["ok_streak"] = streak
+        if action == "wait":
+            if probe.get("ok"):
+                print(f"[pause] 探活通过 {streak}/{INFRA_PROBE_OK_STREAK} 次，"
+                      "再确认一次才放行（单次探活过得去不等于长请求过得去）", flush=True)
+            return False
+        if action == "resume_limited":
             # 限流不是网关挂了：结束暂停、降并发继续跑，别整批冻着
             pause["active"] = False
-            snapshot = pressure.throttle(limit=probe.get("limit"))
+            snapshot = pressure.throttle(limit=probe.get("limit"), source="probe_limited")
             print(f"[pause] 网关限流（并发上限 {snapshot.get('limit')}），"
                   f"暂停结束，并发降到 {snapshot['parallel']}", flush=True)
             return True
-        if now > pause["until"]:
+        if action == "give_up":
             # 等够了就继续排队：不把没跑的侧一次性 deferred。
             # 旧口径在这里 mass defer，实测把整批剩下的侧全推倒重来。
             pause["active"] = False
             print(f"[pause] 等网关恢复已超过 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟，"
                   "暂停结束、未跑的侧照常排队（按侧重排，不再整批 deferred）", flush=True)
             return True
-        return False
+        # 探活确实连续通过了：但因基础设施故障暂停过的，恢复时先降一档再跑，
+        # 别把满并发直接送回去（探针过得去不等于长请求过得去）。
+        pause["active"] = False
+        if action == "resume_soft":
+            snapshot = pressure.throttle(source="probe_recovered")
+            print(f"[pause] 网关连续 {INFRA_PROBE_OK_STREAK} 次探活通过，"
+                  f"按降档并发 {snapshot['parallel']} 继续排队", flush=True)
+        else:
+            print("[pause] 网关已恢复，继续排队", flush=True)
+        return True
 
     # 线程池只是"工人"，真正的模型并发由槽位管：收轨迹与推送走网络，可能几十上百秒，
     # 不该继续占着 claude 的并发额度（2026-09-19 实测单次推送最慢 108 分钟）。
-    claude_slots = ClaudeSlots(max(1, args.parallel))
+    lease_dir = (None if getattr(args, "no_machine_lease", False)
+                 else C.shared_slots_dir(getattr(args, "image", None),
+                                         getattr(args, "key_file", None)))
+    claude_slots = ClaudeSlots(max(1, args.parallel), lease_dir=lease_dir,
+                               label=f"{parent.name}-{os.getpid()}")
     args.claude_slots = claude_slots
     pool_capacity = max(1, args.parallel) + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
@@ -1529,8 +1746,14 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
                 if mode == "run":
                     # 两道闸都要过：pressure.parallel 是动态档位（撞限流会降到 4/3/2），
-                    # claude_slots 是硬上限。只查槽位会把降档丢掉。
-                    if claude_slots.in_use >= pressure.parallel or not claude_slots.try_acquire():
+                    # 本项目 --parallel 是自己那道上限（整机基准可能更大），
+                    # claude_slots 再在共享目录里占整机槽位（同 key 的别的批次也在抢）。
+                    # 只查槽位会把降档丢掉。
+                    capacity = max(1, min(int(pressure.parallel), max(1, int(args.parallel))))
+                    if (claude_slots.in_use >= capacity
+                            or not claude_slots.try_acquire(
+                                machine_limit=int(getattr(pressure, "base", None)
+                                                  or max(1, int(args.parallel))))):
                         # 模型槽位满：把这一侧放回队首，等有槽位再起
                         queue.appendleft(picked)
                         break
@@ -1597,12 +1820,18 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     requeue(task, side, info["attempt"] + 1, "push")
                     continue
                 if kind == "throttle":
-                    snapshot = pressure.throttle(limit=record.get("gateway_limit"))
-                    print(f"[throttle] {key} 撞上网关限流，并发降到 {snapshot['parallel']}"
-                          f"（基准 {snapshot['base_parallel']}），退避后重排", flush=True)
-                    requeue(task, side, info["attempt"] + 1, "run")
+                    snapshot = pressure.throttle(limit=record.get("gateway_limit"),
+                                                 source=str(record.get("fingerprint") or ""))
+                    print(f"[throttle] {key} 撞上网关压力（{record.get('fingerprint')}），"
+                          f"并发降到 {snapshot['parallel']}（整机基准 {snapshot['base_parallel']}），"
+                          "退避后重排", flush=True)
+                    requeue(task, side, info["attempt"] + 1, "run",
+                            scale=1 + int(snapshot.get("level") or 0))
                     continue
                 if kind == "infra":
+                    # 真·断网也要收一档：网关已经在出问题，没道理继续拿满并发去撞。
+                    # 安静够久 relax() 会自己放回去，不会一直缩着。
+                    snapshot = pressure.throttle(source=f"infra|{record.get('fingerprint')}")
                     infra_rounds[key] = infra_rounds.get(key, 0) + 1
                     if infra_rounds[key] >= MAX_INFRA_ROUNDS:
                         defer(task, side,
@@ -1612,9 +1841,12 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                         pause_count["value"] += 1
                         pause.update({"active": True,
                                       "until": time.time() + INFRA_PAUSE_MAX_SECONDS,
-                                      "last_probe": time.time()})
+                                      "last_probe": time.time(),
+                                      "cause": str(record.get("fingerprint") or "infra"),
+                                      "ok_streak": 0})
                         print(f"[{key}] 判定为基础设施故障，暂停开新轮"
-                              f"（最长 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟），等网关恢复",
+                              f"（最长 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟），"
+                              f"并发先降到 {snapshot['parallel']}，等网关恢复",
                               flush=True)
                     else:
                         if not pause["disabled"]:
@@ -1622,7 +1854,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                             print(f"[pause] 整批暂停次数到 {MAX_INFRA_PAUSES} 次上限，"
                                   "之后只按侧退避重排，不再冻结整批", flush=True)
                         print(f"[{key}] 基础设施故障，只把这一侧退避重排", flush=True)
-                    requeue(task, side, info["attempt"] + 1, "run")
+                    requeue(task, side, info["attempt"] + 1, "run",
+                            scale=1 + int(snapshot.get("level") or 0))
                     continue
 
                 # 模型侧失败：同类连续多次就熔断，零改动另算
@@ -1662,6 +1895,11 @@ def cmd_run(args) -> None:
         C.die(f"--parallel {args.parallel} 超过实测的网关共享次数上限 "
               f"{GATEWAY_CONCURRENCY_CEILING}：同一把 key 的并发是整台机器共享的，"
               "超了只会互相挤成 429，并不会更快")
+    machine_parallel = int(getattr(args, "machine_parallel", 0) or 0)
+    if machine_parallel > GATEWAY_CONCURRENCY_CEILING:
+        C.die(f"--machine-parallel {machine_parallel} 超过实测的网关共享次数上限 "
+              f"{GATEWAY_CONCURRENCY_CEILING}：整机额度就是这台机器能同时跑的 claude 数，"
+              "调大只会把共享账号的额度打满、长请求开始 504")
     # --detach 只有和 --execute 一起才真的起后台；单独给 --detach 仍然只出计划
     if args.detach and args.execute:
         return _detach_self(args)
@@ -1795,10 +2033,12 @@ def _detach_self(args) -> None:
     argv = [sys.executable, os.path.abspath(__file__), command]
     for key in ("parent", "range", "image", "key_file", "timeout", "retry_timeout",
                 "stall_minutes", "retry_budget", "side_budget_minutes",
-                "batch_budget_minutes"):
+                "batch_budget_minutes", "machine_parallel"):
         value = getattr(args, key, None)
         if value:
             argv += [f"--{key.replace('_', '-')}", str(value)]
+    if getattr(args, "no_machine_lease", False):
+        argv.append("--no-machine-lease")
     if getattr(args, "post", False) and command != "pipeline":
         argv.append("--post")
     if getattr(args, "with_downstream", False) and command != "pipeline":
@@ -1875,6 +2115,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--batch-budget-minutes", type=int, default=DEFAULT_BATCH_BUDGET_MINUTES,
                        help="整批墙钟预算，到点不再开新轮")
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
+        p.add_argument("--machine-parallel", type=int, default=0,
+                       help="整机共享的网关并发额度（写进整机档位文件，0=沿用已存的；"
+                            "所有项目共用这一份，不再由各项目自己定 5/6）")
+        p.add_argument("--no-machine-lease", action="store_true",
+                       help="不参与整机槽位占位（只在排查时用；正常不要加）")
         p.add_argument("--execute", action="store_true")
         p.add_argument("--confirm", default="")
         p.add_argument("--detach", action="store_true")

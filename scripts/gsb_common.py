@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -33,6 +34,12 @@ RESULT_SHEET = "gsb"
 # ANTHROPIC_MODEL=auto_model/urm 由镜像自带，key 仍然走 --env-file。
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
+
+# 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
+# 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。
+# 测试用 CC_GSB_RUNTIME_HOME 指到临时目录，别把真实额度状态写脏。
+RUNTIME_HOME_ENV = "CC_GSB_RUNTIME_HOME"
+DEFAULT_RUNTIME_HOME = "~/.codex/cc-gsb-create/runtime"
 
 SIDES = ("A", "B")
 SIDE_PORT_BASE = {"A": 5100, "B": 5500}
@@ -457,6 +464,11 @@ THROTTLE_MARKERS = (
     "max_parallel_requests", "ratelimiterror", "rate limit exceeded",
     "rate_limit_error", "too many requests", '"status":429', '"status": 429',
     "error_status\":429", "429 too many requests",
+    # 2026-09-21 实测：网关把"账号额度打满"写成 TPM 报文（HTTP 429），
+    # 而真实的长请求表现出来是 504 超时。这几个词是同一个原因的另一种写法，
+    # 不认它就会把限流误判成"网关挂了"。
+    "tokens per minute", "tpm limit", "tokens per minute (tpm) limit",
+    "limit of the associated endpoint",
 )
 
 
@@ -966,6 +978,11 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def pid_alive(pid: int) -> bool:
+    """给别的模块用的活进程判断（整机槽位回收要用）。"""
+    return _pid_alive(pid)
+
+
 def acquire_lock(path: Path, *, label: str = "") -> dict:
     """单实例锁：同一台机器上同一件独占资源的活只能有一个进程在干。
 
@@ -1022,11 +1039,59 @@ def gateway_base_url(image: str) -> str:
     return DEFAULT_GATEWAY_URL
 
 
-def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
+# ------------------------------------------------- 整机共享的网关额度状态
+#
+# 同一把 key 打同一个网关，额度是**整台机器共享**的：并发档位与槽位占位都必须放到
+# 一个共享目录里，按项目各存一份等于没存——2026-09-21 实测，cc-01685 的
+# gateway-pressure.json 记了 18 次限流、cc-01709 记了 11 次，两个文件互不知情，
+# 各自都能爬回满速，把共享账号的 TPM 打满。
+
+def runtime_home() -> Path:
+    """整机共享状态目录；测试用 CC_GSB_RUNTIME_HOME 指到临时目录。"""
+    override = os.environ.get(RUNTIME_HOME_ENV)
+    raw = override if override else DEFAULT_RUNTIME_HOME
+    return Path(raw).expanduser()
+
+
+@lru_cache(maxsize=8)
+def _gateway_identity_cached(image: str, key_file: str) -> str:
+    try:
+        host = gateway_base_url(image)
+    except Exception:
+        host = DEFAULT_GATEWAY_URL
+    host = (host.split("://")[-1].split("/")[0] or "gateway").lower()
+    host = re.sub(r"[^a-z0-9.-]+", "-", host).strip("-") or "gateway"
+    # key 文件路径进哈希：不同账号用不同的 key 文件，档位就该各算各的
+    digest = hashlib.sha1(key_file.encode("utf-8")).hexdigest()[:8]
+    return f"{host}-{digest}"
+
+
+def gateway_identity(image: str | None = None, key_file: str | Path | None = None) -> str:
+    """同一份额度（同一个网关 + 同一个 key 文件）的稳定短名。"""
+    key_path = str(Path(key_file or DEFAULT_KEY_FILE).expanduser())
+    return _gateway_identity_cached(image or DEFAULT_IMAGE, key_path)
+
+
+def shared_pressure_path(image: str | None = None, key_file: str | Path | None = None) -> Path:
+    """整机共享的并发档位文件。"""
+    return runtime_home() / f"gateway-pressure-{gateway_identity(image, key_file)}.json"
+
+
+def shared_slots_dir(image: str | None = None, key_file: str | Path | None = None) -> Path:
+    """整机共享的模型并发槽位目录。"""
+    return runtime_home() / f"slots-{gateway_identity(image, key_file)}"
+
+
+def check_gateway(key_file: Path, image: str, *, timeout: int = 40,
+                  max_tokens: int = 1, prompt: str = "ping") -> dict:
     """开跑前探活一次，把 key 失效 / 网关不可达挡在起容器之前。
 
     2026-09-17 实测：key 被服务端删掉后，claude 会一直重试到把整轮烧完，
     事后才发现是 401；网关 TLS 被重置时同理。所以先花一次 1 token 的调用问一句。
+
+    `max_tokens` / `prompt` 是给"暂停期间探活"用的：账号 TPM 打满时，1 token 的
+    探针照样 200，而真实请求持续 504（2026-09-21 实测）。要判"网关真的能干活了"
+    就得发一次真实生成，不能只 ping 一下。
     """
     import urllib.error
     import urllib.request
@@ -1035,8 +1100,8 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
     if not token:
         return {"ok": False, "reason": "key 文件里没有 ANTHROPIC_AUTH_TOKEN", "key_file": str(key_file)}
     url = f"{gateway_base_url(image)}/v1/messages"
-    payload = json.dumps({"model": "auto_model/urm", "max_tokens": 1,
-                          "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
+    payload = json.dumps({"model": "auto_model/urm", "max_tokens": max(1, int(max_tokens)),
+                          "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
     request = urllib.request.Request(url, data=payload, method="POST", headers={
         "x-api-key": token,
         "anthropic-version": "2023-06-01",
@@ -1044,7 +1109,8 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40) -> dict:
     })
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return {"ok": True, "status": response.status, "url": url}
+            return {"ok": True, "status": response.status, "url": url,
+                    "max_tokens": max(1, int(max_tokens))}
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:300]
         if exc.code == 429 or looks_like_throttle(body):

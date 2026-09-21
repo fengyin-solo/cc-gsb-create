@@ -161,6 +161,10 @@ def supervise(args) -> dict:
                "--parallel", str(args.parallel)]
         if args.range:
             cmd += ["--range", args.range]
+        if getattr(args, "machine_parallel", 0):
+            cmd += ["--machine-parallel", str(args.machine_parallel)]
+        if getattr(args, "no_machine_lease", False):
+            cmd.append("--no-machine-lease")
         for key in BUDGET_DEFAULTS:
             value = getattr(args, key, None)
             if value:
@@ -214,6 +218,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-rounds", type=int, default=12, help="最多推这么多轮")
     parser.add_argument("--max-stall-rounds", type=int, default=2,
                         help="连续这么多轮待交付数没减少就停下来报用户")
+    parser.add_argument("--machine-parallel", type=int, default=0,
+                        help="整机共享的网关并发额度（透传给 pipeline；0=沿用整机档位文件里的）")
+    parser.add_argument("--no-machine-lease", action="store_true",
+                        help="不参与整机槽位占位（只在排查时用）")
     for key, default in BUDGET_DEFAULTS.items():
         parser.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
                             help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
@@ -233,6 +241,10 @@ def main() -> None:
         argv += ["--range", args.range]
     argv += ["--parallel", str(args.parallel), "--max-rounds", str(args.max_rounds),
              "--max-stall-rounds", str(args.max_stall_rounds)]
+    if args.machine_parallel:
+        argv += ["--machine-parallel", str(args.machine_parallel)]
+    if args.no_machine_lease:
+        argv.append("--no-machine-lease")
     for key in BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:

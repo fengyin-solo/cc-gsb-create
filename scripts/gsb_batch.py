@@ -224,6 +224,9 @@ def run_project(project: Path, args, numbers: list[int] | None,
     cmd += ["--parallel", str(args.parallel),
             "--max-rounds", str(args.max_rounds),
             "--max-stall-rounds", str(args.max_stall_rounds)]
+    # 批次的 --parallel 就是这台机器的整机额度：显式告诉子进程，
+    # 免得第一个起来的项目拿自己那份较小的份额（例如 3）把整机基准写小。
+    cmd += ["--machine-parallel", str(args.parallel)]
     for key in SUP.BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:
@@ -275,6 +278,8 @@ def spawn_project(project: Path, args, numbers: list[int] | None, share: int,
     cmd += ["--parallel", str(max(1, share)),
             "--max-rounds", str(args.max_rounds),
             "--max-stall-rounds", str(args.max_stall_rounds)]
+    # 份额是本项目自己的上限，整机额度由批次统一给（见 spawn_project 的说明）
+    cmd += ["--machine-parallel", str(args.parallel)]
     for key in SUP.BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:

@@ -55,7 +55,8 @@ python3 scripts/gsb_runner.py status --parent "$PARENT"
 python3 scripts/gsb_runner.py seed --parent "$PARENT" --range 1-21 --execute
 
 # 2) 跑 A / B：滚动调度，一轮一提交，全局同时跑 claude 的容器数不超过 6
-#    （撞网关限流会自动降档到 4/3/2，不会再整批暂停）
+#    （撞网关限流或网关 5xx 都会整机降档，不会再整批暂停；并发基准由整机定，
+#      见 --machine-parallel）
 python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
 # 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
@@ -293,9 +294,10 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
 | 并发与预算 | `gsb_runner.py run` | claude 容器 ≤6、录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告 |
-| 限流降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` 判 `throttle`：并发降一档（6→4→3→2）、带抖动退避重排，不冻整批、不算模型失败；档位落 `runs/gateway-pressure.json` |
+| 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发降一档（6→4→3→2）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
-| 网关不可用 | `gsb_runner.py run` | 真·断网才暂停开新轮，探活 45 秒一次、最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
+| 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
+| 整机额度共享 | `gsb_runner.py run` | `base_parallel` 由整机定（`--machine-parallel`，批次用 `--parallel` 下发）；所有进程在同一份档位文件与共享槽位目录里抢整机额度——同一把 key 的并发不由各项目自己传 5 或 6 决定 |
 | 单实例 | `gsb_recorder.py run`、`gsb_supervise.py` | 录屏与守护各有 `runs/recorder.lock` / `runs/supervise.lock`，第二个进程直接退出（确要并行加 `--allow-concurrent`） |
 | 录屏体检 | `gsb_recorder.py doctor` | 默认 headless PTY 只查 ffmpeg / playwright / PTY；显式 `--terminal-capture window` 时才查 Terminal 开窗、屏幕录制权限与屏幕状态，`run --execute` 前自动跑 |
 | 录屏两段齐全 | `gsb_recorder.py check` | 服务起得来必须有页面段；启动段要录到就绪那一刻且不少于 8 秒；超 90 秒压段不丢段；setup 没过（装依赖/构建没跑通）算无效录屏、自动补录最多 3 次，产物起不来则照实录进理由 |

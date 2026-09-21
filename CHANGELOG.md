@@ -1,5 +1,41 @@
 # 变更记录
 
+## 2026-09-21 网关 5xx 也降档、探活改真实生成、额度状态整机共享
+
+病根是 cc-01709 的这一轮：8 小时里 40 侧只交付 32 侧，而**累计 35.3 小时的尝试耗时里
+只有 11.6 小时（33%）变成有效产出**，其余 67% 烧在"跑到一半被判卡住、然后整侧从零重跑"。
+查下来三件事各占一块，这次把三件都改掉：
+
+1. **网关自己吐的 5xx 归 `throttle`（降并发），不再走 infra 的暂停路径。**
+   原来 `classify_failure` 只在 429 / `max_parallel_requests` 时降档，
+   504 命中的是 `5xx_error_status` → 判 infra → 暂停开新轮 + 探活，**全程一次不降并发**。
+   这一轮 21 次 `stalled/infra` + 3 次 `timeout/infra` 共 14.1 小时（占 40%）全是这么烧的。
+   新增 `GATEWAY_PRESSURE_MARKERS`；infra 分支（真·断网）现在也同样先降一档；
+   两边的退避都按档位放大（`requeue(scale=1+level)`）。
+2. **暂停探活改成真实生成，并要连续通过。** 根因是共享账号 TPM 打满：探针原文就是
+   `The Tokens Per Minute (TPM) limit of the associated endpoint for your account has been
+   exceeded`，而 1 token 的探针在 TPM 打满时照样返回 200——13 次暂停里 11 次只探一次
+   就宣告"网关已恢复"，暂停实际只花了几秒。现在探活发 `PROBE_TOKENS`（48）个 token，
+   要连续 `INFRA_PROBE_OK_STREAK`（2）次通过才放行，且恢复时再降一档接着跑
+   （`resume_action()` 纯函数，好测）。TPM 报文也加进了 `THROTTLE_MARKERS`。
+3. **并发档位与槽位整机共享，base 由整机定。** 原来 `runs/gateway-pressure.json` 是
+   每个项目一份：cc-01685 记了 18 次限流、cc-01709 记了 11 次、cc-01679 记了 4 次，
+   互不知情，各自都能在安静 180 秒后爬回满速。现在档位落在
+   `~/.codex/cc-gsb-create/runtime/gateway-pressure-<网关>-<key>.json`
+   （`CC_GSB_RUNTIME_HOME` 可改，项目内仍镜像一份给 `status` 看），
+   `base_parallel` 是整机基准（`--machine-parallel`，批次用 `--parallel` 下发），
+   项目自己的 `--parallel` 只是自己那道上限；再加一层跨进程槽位占位
+   （`MachineLease`，原子占位文件 + pid 存活判断 + 12 小时 TTL 兜底），
+   同一把 key 的整机并发不会因为两个批次同时跑而翻倍。
+
+- 新增开关：`--machine-parallel`（整机额度）、`--no-machine-lease`（只排查用）；
+  `gsb_supervise.py` / `gsb_batch.py` 会透传。
+- 自测：`tests/test_pipeline.py` 补 8 条（5xx 判 pressure、档位跨项目共享、
+  整机基准压过项目 CLI、整机槽位跨进程封顶、僵尸槽位回收、`resume_action` 的
+  连续通过与软恢复、探活用真实生成、infra 也降档），并给测试加了
+  `tests/conftest.py` 隔离 `CC_GSB_RUNTIME_HOME`，免得自测改到真实在跑批次的档位。
+  全套 `python3 -m pytest tests -q` 185 passed。
+
 ## 2026-09-21 多项目批量改成共享额度叠着跑
 
 - 病根：`gsb_batch.py` 原来一个项目整条走完（跑题 → 推送 → 补录屏 → 事实卡）才起下一个。
