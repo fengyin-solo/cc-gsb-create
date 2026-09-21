@@ -260,9 +260,10 @@ def test_skill_documents_batch_entry_point() -> None:
     assert "多项目批量" in skill
 
 
-def test_claude_parallel_defaults_are_six() -> None:
-    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == 6
-    assert SUP.build_parser().parse_args(["--parent", "."]).parallel == 6
+def test_claude_parallel_defaults_follow_measured_capacity() -> None:
+    """批次的默认额度跟实测走（2026-09-21 定为 2），别各写一份。"""
+    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == C.DEFAULT_PARALLEL == 2
+    assert SUP.build_parser().parse_args(["--parent", "."]).parallel == C.DEFAULT_PARALLEL
 
 
 def test_detach_child_does_not_log_twice(tmp_path: Path, capsys) -> None:

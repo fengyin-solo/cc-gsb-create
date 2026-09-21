@@ -35,6 +35,15 @@ RESULT_SHEET = "gsb"
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
+# 模型并发默认值：跑 2 路。
+#
+# 2026-09-21 两次阶梯压测（流式真实生成、一次约 200 字输出，一次空载一次带载）：
+# 1 路与 2 路全过；3 路开始抖（同一档位复测有时全过、有时掉三分之一）；4 路以上
+# 掉一半到四分之三。失败形态是 5.0 秒 SSL 连接被掐断或长时间挂起，都不是 429 报文。
+# 网关是共享模型组，容量随时间漂移，所以默认按实测的稳定档定 2，上限另由
+# gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。显式要高仍可 --parallel N。
+DEFAULT_PARALLEL = 2
+
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
 # 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。
 # 测试用 CC_GSB_RUNTIME_HOME 指到临时目录，别把真实额度状态写脏。

@@ -2713,9 +2713,13 @@ def test_claude_slots_bound_concurrency() -> None:
     assert slots.try_acquire() is True
 
 
-def test_runner_parallel_default_is_six() -> None:
+def test_runner_parallel_default_is_two() -> None:
+    """默认并发按实测定 2：1 路与 2 路稳定，3 路起抖，4 路以上掉一半。
+
+    上限仍是 6，显式 `--parallel N` 或 `--machine-parallel N` 可以往上要。
+    """
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
-    assert args.parallel == 6
+    assert args.parallel == 2 == C.DEFAULT_PARALLEL
     assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
 
 

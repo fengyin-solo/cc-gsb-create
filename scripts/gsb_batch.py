@@ -625,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help='每个项目自己的范围，如 "cc-01642=1-10;cc-02051=1,3-5"')
         if name == "status":
             continue
-        p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
         p.add_argument("--no-overlap", action="store_true",
                        help="回到老口径：一个项目整条走完再起下一个（默认是共享额度叠着跑）")
         p.add_argument("--poll-seconds", type=float, default=15,

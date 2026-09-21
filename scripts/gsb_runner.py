@@ -60,8 +60,9 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
-# 当前统一口径：默认与允许上限都是 6（2026-09-20 按运行要求从 10 降回来）；
-# 网关若返回限流，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
+# 默认并发：口径与依据在 gsb_common.DEFAULT_PARALLEL。上限单独管，显式要更高才给。
+# 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
+DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
 GATEWAY_CONCURRENCY_CEILING = 6
 
 # 网关自己吐的 5xx 与 429 是同一类现场：这份额度现在不够用。
@@ -2115,7 +2116,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--range", default="")
         p.add_argument("--image", default=C.DEFAULT_IMAGE)
         p.add_argument("--key-file", default=C.DEFAULT_KEY_FILE)
-        p.add_argument("--parallel", type=int, default=6)
+        p.add_argument("--parallel", type=int, default=DEFAULT_PARALLEL)
         p.add_argument("--timeout", type=int, default=DEFAULT_FIRST_TIMEOUT,
                        help="单侧第 1 轮的硬上限秒数")
         p.add_argument("--retry-timeout", type=int, default=DEFAULT_RETRY_TIMEOUT,

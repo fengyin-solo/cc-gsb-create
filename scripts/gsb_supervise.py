@@ -214,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 批量守护：一直推到全部交付")
     parser.add_argument("--parent", required=True)
     parser.add_argument("--range", default="")
-    parser.add_argument("--parallel", type=int, default=6)
+    parser.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
     parser.add_argument("--max-rounds", type=int, default=12, help="最多推这么多轮")
     parser.add_argument("--max-stall-rounds", type=int, default=2,
                         help="连续这么多轮待交付数没减少就停下来报用户")

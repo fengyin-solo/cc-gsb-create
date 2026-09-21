@@ -1,5 +1,23 @@
 # 变更记录
 
+## 2026-09-21 默认并发从 6 改成 2（按实测稳定档）
+
+阶梯压测（流式真实生成、一次约 200 字输出，一次带载一次空载）两次都指向同一个结论：
+**1–2 路稳定，3 路起抖，4 路以上掉一半到四分之三**，失败形态是 5.0 秒 SSL 连接被掐断
+或长时间挂起（不是 429 报文）。空载那次反而比带载略差，说明上限由网关侧共享模型组的
+当下容量决定、会漂移，不是本机配置。
+
+- `gsb_common.DEFAULT_PARALLEL = 2`，`run` / `pipeline` / `resume` / `supervise` / `batch`
+  的 `--parallel` 默认值一起跟这个常量走，不再各写 6。允许上限 `GATEWAY_CONCURRENCY_CEILING`
+  仍是 6，显式 `--parallel N` 或 `--machine-parallel N` 可以往上要。
+- 为什么不靠自动降档兜底：梯子是**事后**的（要等一整侧被判死才降，那一侧最多 60 分钟已经烧掉），
+  而且 5 秒掐断这类失败在 `classify_failure` 里归 infra（`unexpected eof`），不走
+  "撞限流立刻降档"那条快路；加上 `relax()` 每 180 秒放回一档、守护每轮起新进程，
+  base 是 6 就等于每轮开头都先按 6 路冲一遍。实测账：cc-01709 累计 35.3 小时尝试耗时里
+  只有 11.6 小时（33%）变成有效产出。
+- 自测：`test_runner_parallel_default_is_two`、`test_claude_parallel_defaults_follow_measured_capacity`。
+  `python3 -m pytest tests -q` 186 passed。
+
 ## 2026-09-21 网关 5xx 也降档、探活改真实生成、额度状态整机共享
 
 病根是 cc-01709 的这一轮：8 小时里 40 侧只交付 32 侧，而**累计 35.3 小时的尝试耗时里
