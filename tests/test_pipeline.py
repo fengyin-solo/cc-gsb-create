@@ -2956,13 +2956,15 @@ def test_claude_slots_bound_concurrency() -> None:
     assert slots.try_acquire() is True
 
 
-def test_runner_parallel_default_is_two() -> None:
-    """默认并发按实测定 2：1 路与 2 路稳定，3 路起抖，4 路以上掉一半。
+def test_runner_parallel_default_is_six() -> None:
+    """默认并发 6（2026-09-21 用户指定；此前按实测稳定档定的是 2）。
 
-    上限仍是 6，显式 `--parallel N` 或 `--machine-parallel N` 可以往上要。
+    实测容量见 references/run-and-retry.md：1-2 路稳、3 路起抖、4 路以上掉一半，
+    所以跑满 6 路时看到降档与 stalled/timeout 变多是预期，靠降档梯子往回收。
+    上限与默认同为 6，显式要更低用 `--parallel N` / `--machine-parallel N`。
     """
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
-    assert args.parallel == 2 == C.DEFAULT_PARALLEL
+    assert args.parallel == 6 == C.DEFAULT_PARALLEL
     assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
 
 

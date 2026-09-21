@@ -1,5 +1,25 @@
 # 变更记录
 
+## 2026-09-21 默认并发从 2 调回 6（用户指定）
+
+用户指定把 claude 跑题的默认并发从 2 调成 6，两处一起改（只改常量不生效）：
+
+- `gsb_common.DEFAULT_PARALLEL = 6`：`run` / `pipeline` / `resume` / `supervise` / `batch`
+  的 `--parallel` 默认值都跟这个常量走，现在全是 6；上限 `GATEWAY_CONCURRENCY_CEILING`
+  本来就是 6，所以默认与上限同值。
+- 整机政策文件 `~/.codex/cc-gsb-create/runtime/machine-parallel.json` 从 2 改成 6。
+  这份政策**优先于默认值**，只改常量的话实际并发仍然会是 2，所以必须一起改；
+  要回到稳的那一档写 `2` 即可（`run --machine-parallel 2` 也会写它）。
+
+口径提醒（依据仍在 [references/run-and-retry.md](references/run-and-retry.md) 的
+「实测容量」）：两次阶梯压测的结论是 **1-2 路稳定、3 路起抖、4 路以上掉一半到四分之三**，
+失败形态是 5.0 秒 SSL 连接被掐断或长时间无响应（不是 429 报文）。所以跑满 6 路属于主动
+选"高并发低有效率"：会看到降档（`gateway-pressure-*.json` 的 level 往下走）与更多
+stalled/timeout，降档梯子会自动往回收并发。要省墙钟就显式给 `--parallel 2`。
+
+自测：`python3 -m pytest tests -q` 全绿；`test_runner_parallel_default_is_six`、
+`test_claude_parallel_defaults_follow_measured_capacity` 跟着改成断言 6。
+
 ## 2026-09-21 一条条写表 + 跑题效率两处修正
 
 **验收完一条就写表这条链路补上收口重算**。写表本来就一条条进（`append_ready` 是唯一
