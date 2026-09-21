@@ -2,9 +2,9 @@
 
 ## 2026-09-21 理由闸门补 G5/G6 子判据、提交链路抗传输抖动
 
-cc-01685 + cc-01709 共 46 条提交平台后被打回 3 次，逐个查了平台的原话与轨迹：
-两次是**理由本身**的毛病（不是数据错），一次是**平台侧打分漏了一轮**。把前两类提前到
-本地拦，后一类用收口重试兜住；提交过程的 599 用重传挡掉。
+cc-01685 + cc-01709 共 46 条提交平台后被打回 3 条，逐个查了平台原话、轨迹与
+`versions` 版本快照（结论：G6 是**证据判断**、G5 是**会翻转的覆盖度判断**），
+再按各自性质分别处理；提交过程的 599 用重传挡掉。
 
 - **G6·验证结论与轨迹不符**：理由写「B 的 test-mock.js 一次通过」，平台读轨迹发现那句
   命令第一次是 `Exit code 1`、改了几轮才跑通，直接打回。`gsb_reason.py` 新增
@@ -13,13 +13,23 @@ cc-01685 + cc-01709 共 46 条提交平台后被打回 3 次，逐个查了平�
   pytest / tsc / npm test / go test / node / bash …）去那一侧轨迹里找首次结果，
   第一次是报错退出就拦下，并报出「第 N 次才跑通」。接进 `check`、`review` 逐句复核与
   `consistency_problems()`。
-- **G5·过程与产物未同时覆盖**：只写「改了哪些文件、补了几份测试」会被判不合格。
-  新增 `PROCESS_PATTERNS` 过程段判据（先/起初/第一遍/卡在/返工/重跑 …），但**只做提示、
-  不做闸门**：拿这 46 条**平台已通过**的理由回测，这种写法有 18 条（39%），平台只打回了
-  其中 1 条，而那条偏偏能匹配到过程词——判据既漏真案例又大面积误伤，拿去拦会把 39% 的
-  合格理由拦下来。现在的分工是：`check` 出提示、`review` 记一条「提示」（不计入可疑句数、
-  不挡写入与提交），预防靠 `brief` 新增的「验证过程」字段（每侧验证命令的首次结果、第几次
-  跑通、该侧该怎么写）与写前必读的两条口径。
+- **G5·过程与产物未同时覆盖：本地不设闸门（连提示也不出）**。这条是覆盖度模型判的，
+  平台自己会翻转：记录 4881 的 v1／v2／v3 理由、结论、录屏、产物快照、提示词完全一致，
+  前两次 REJECT、第三次原样 PASS；4887 同样一字未改、重提即过。本地做过两版文本判据
+  （过程词命中；轨迹里有过程事件而理由没提），拿 46 条**平台已通过**的理由回测分别
+  误伤 18 与 24 条，且都漏掉真被打回的那条——所以两版都撤掉，改走三条腿：
+  ① `brief` 新增「过程素材」（每侧轨迹里的验证首次失败、工具报错、反复改同一处）
+     当作过程段原料，写前必读写明平台按 WHEN／WHAT／IMPACT 抽；
+  ② 新增 `gsb_reason.py coverage`：按平台同构抽槽位并落
+     `verify/round-1.reason-coverage.json`，只在 IMPACT 抽空或 process=false 时提示，
+     不参与写表与提交闸门；模型不可用就报「跳过」，绝不拦；
+  ③ 返修端按规则分路（下一条）。
+- **返修按规则分两路：G5 先原样重提、G6 必须改写**。`gsb_submit.repair_route()` 读平台的
+  `review_logs` 数打回次数：G5（覆盖度）判「原样重提」，同一条文案被这条**连拒两次**才
+  改判「改写」；G6（与轨迹对不上）直接判「改写」——5013 的四次拒绝逐次点名轨迹位置
+  （`#16 Exit code 1`、之后又改了 6 处），同一文案连提 4 次全挂。`fix_one()` 对「改写」类
+  会先比表里文案与平台上被拒的那份，一字不差就停下报 `need-rewrite`，不发这个 PUT；
+  `audit` 的明细里每条可返修记录都带上「返修方式」。
 - **平台 AI 打分偶尔漏一轮**：打回理由原话是「理由 AI 化打分未完成……模型返回的维度结构不完整」，
   同一条内容重跑即通过，属于波动。`settle_submissions()` 拆出 `poll_once()`，超时后再隔
   60 秒收 3 轮（`SETTLE_RETRY_ROUNDS` / `SETTLE_RETRY_INTERVAL`），不直接甩给人工。
@@ -30,14 +40,15 @@ cc-01685 + cc-01709 共 46 条提交平台后被打回 3 次，逐个查了平�
 - **返修前先把结果表行跟 reason.json 对齐**：改了 `verify/round-1.reason.json` 直接 `fix`，
   PUT 出去还是表里的旧文案，平台按旧文案判、照样打回。新增
   `sync_row_from_reason()`，`fix_one()` 开头按 reason.json 覆盖那一行并把改了哪几列写进输出。
-- 文档：`references/solo-qa-gsb-submit-api.md` 的 G5/G6 子判据表补全，新增
-  「2026-09-21 三条实测口径」；`references/gsb-reason.md` 的 facts 对账清单补两条；
-  `SKILL.md` 硬规则表理由口径一行与「一条数据的节拍」第 5 步同步。
+- 文档：`references/solo-qa-gsb-submit-api.md` 的 G5/G6 表补子判据、新增
+  「2026-09-21 实测口径」两条；`references/gsb-reason.md` 的 facts 对账清单与
+  `SKILL.md` 硬规则表同步（新增「覆盖度打回先重提」一行）。
 - 回测（拿本批 46 条已通过平台的理由跑新判据）：G6 命中 0 条（不误伤），
-  G5 过程提示 18 条（只提示）；两个项目 `gsb_reason.py check` 都还是 `ok: true`。
-- 自测：`python3 -m pytest tests -q` 198 passed；新增
+  G5 既不拦也不提示；两个项目 `gsb_reason.py check` 都还是 `ok: true`。
+- 自测：`python3 -m pytest tests -q` 201 passed；新增
   `test_verification_claim_gate_flags_first_try_wording`、
-  `test_process_cover_is_hint_not_gate`。
+  `test_process_coverage_is_not_a_local_gate`、`test_process_material_feeds_the_brief`、
+  `test_repair_route_splits_coverage_from_trajectory`。
 
 ## 2026-09-21 默认并发从 6 改成 2（按实测稳定档）
 

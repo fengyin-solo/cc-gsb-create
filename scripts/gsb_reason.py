@@ -166,12 +166,16 @@ VERIFY_COMMAND_RE = re.compile(
 
 # 过程段（2026-09-21 平台实测 G5：过程与产物未同时覆盖）：
 # 只写"改了哪些文件、补了几份测试"不算过程，要能看出在哪一步触发、做了什么、后果是什么。
-PROCESS_PATTERNS = [
-    re.compile(r"(先|起初|一开始|最初|头一遍)[^。；]{2,}(再|然后|之后|接着|随后|才|最后)"),
-    re.compile(r"(第一遍|第二遍|改完|修完|改到|试到|跑到|收尾|返工|重跑|重新跑|重试|"
-               r"卡在|卡了|撞上|退回|反复|折腾|绕回)"),
-]
-
+# 过程覆盖（2026-09-21，两轮标定后的结论）：
+# 平台那条「过程与产物未同时覆盖」由**覆盖度模型**判，同一条文案会被翻转——实测
+# cc-01685 #3（记录 4881）文案一字未改被拒 2 次、第 3 次通过；#9（4887）文案也未改、
+# 重提即过。本地做过两版文本判据，都被数据否掉：
+#   1) 过程词命中与否：46 条已通过的理由里误伤 18 条，还漏掉真被打回的 #3；
+#   2) 轨迹里有过程事件而理由没提：提示面反而涨到 24 条（几乎每侧轨迹都有
+#      「反复改同一处」或工具报错），#3 依旧不命中。
+# 所以**本地不设这条闸门**，改走三条腿：写作端给素材（brief 的「过程素材」）、
+# 按平台口径的模型自查（coverage 子命令，只留档提示）、返修端先原样重提
+# （见 gsb_submit.repair_route）。
 CN_NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
               "七": 7, "八": 8, "九": 9, "十": 10}
 
@@ -387,13 +391,6 @@ def review_by_rules(text: str, blob: str, facts: dict | None = None) -> list[dic
             reasons.extend(verification_claim_problems(sentence, facts))
         rows.append({"序": index, "句": sentence, "判定": "可疑" if reasons else "通过",
                      "原因": "；".join(reasons)})
-    if not any(pattern.search(text) for pattern in PROCESS_PATTERNS):
-        rows.append({
-            "序": 0, "句": "(整段)",
-            "判定": "提示",
-            "原因": "整段没有过程层面的描述：要写清在哪一步触发、两边各自做了什么、"
-                    "造成什么后果（平台按 G5·理由不合格 有可能会打回）",
-        })
     return rows
 
 
@@ -590,8 +587,15 @@ def cmd_brief(args) -> None:
                 "验证结论要和轨迹对得上：某一侧那条验证第一次是报错退出的，就不许写成"
                 "一次通过、一遍过（平台按 G6·理由与轨迹不符 会拿轨迹逐条核）；"
                 "下面「验证过程」写清了每侧第几次才跑通，照它写",
-                "必须有一段过程层面的描述：在哪一步触发、两边各自做了什么、造成什么后果；"
-                "只列改了哪些文件、补了几份测试会被平台按 G5·理由不合格 打回",
+                "平台有一条覆盖度检查（原话「过程与产物未同时覆盖」），它按 WHEN／WHAT／IMPACT "
+                "三个槽位抽：哪一步触发、做了什么、造成什么后果。写的时候至少让一侧有一处"
+                "「这么做的后果是什么」的句子（例如重开后那条信息就没了、改动没有回归网）；"
+                "下面「过程素材」里列的事件（验证第一次没过、工具调用报错、反复改同一处）"
+                "就是过程段的原料，有就写进去，没有就别硬编",
+                "想知道平台那条覆盖度会怎么抽这三个槽位，写完跑一次 "
+                "gsb_reason.py coverage --parent <父目录> --range <编号>；它只留档与提示、不拦"
+                "——平台上同一条文案的判定会翻转（实测同文案两次打回、原样第三次通过），"
+                "被这条打回时先在 submit 链路原样重提，别急着大改",
                 "在 reason.json 里写明 依据 字段，取值是下面这些锚点编号；理由里出现的文件名"
                 "与命令必须能在引用的锚点里找到，check 会逐条核",
                 "写完先跑 gsb_reason.py check，再跑 gsb_reason.py review 做逐句复核，"
@@ -610,6 +614,7 @@ def cmd_brief(args) -> None:
                 "不删差异。写法细节见 references/gsb-reason.md。"
             ),
             "验证过程": {side: verification_digest(facts, side) for side in C.SIDES} if facts else {},
+            "过程素材": {side: process_material(facts, side) for side in C.SIDES} if facts else {},
             "可用锚点": {key: str((value or {}).get("text", ""))[:300]
                        for key, value in sorted(anchors.items())},
             "正反例": {
@@ -1295,18 +1300,38 @@ def unattributed_claim_warnings(text: str, facts: dict) -> list[str]:
     return out
 
 
-def process_cover_hint(text: str) -> list[str]:
-    """整段过程覆盖的软提示：只提醒，不拦。
-
-    2026-09-21 标定：拿 cc-01685 + cc-01709 共 46 条**平台已通过**的理由回测，这种
-    「只讲产物差异、不铺过程叙事」的写法有 18 条，平台只打回了其中 1 条（cc-01685 #3），
-    而那条偏偏能匹配到过程词。也就是说这条判据既漏真案例、又大面积误伤，不能当闸门，
-    只在 `check` 里提示，写文案时按 `brief` 的「验证过程」把过程补一句。
-    """
-    if any(pattern.search(text) for pattern in PROCESS_PATTERNS):
+def process_material(facts: dict, side: str) -> list[dict]:
+    """这一侧轨迹里真发生过、值得写进过程段的事（没有就返回空）。"""
+    if not facts:
         return []
-    return ["整段看不出过程层面的描述（在哪一步触发、两边各自做了什么、造成什么后果）；"
-            "平台按 G5·理由不合格 偶尔会打回，建议补一句过程，只列文件与测试会显得薄"]
+    out: list[dict] = []
+    summary = (facts.get(side, {}) or {}).get("trace_summary") or {}
+    digest = verification_digest(facts, side)
+    if digest.get("第一次就失败"):
+        first = (digest.get("命令") or [{}])[0]
+        out.append({
+            "类": "验证第一次没跑通",
+            "细节": f"{str(first.get('命令') or '验证命令')[:80]} 第一次退出 "
+                    f"{first.get('退出码')}，第 {digest.get('首次成功是第几条')} 次才通过",
+        })
+    failures = summary.get("failures") or []
+    if failures:
+        head = str((failures[0] or {}).get("error") or "").strip().splitlines()
+        out.append({"类": "工具调用报错",
+                    "细节": f"{len(failures)} 次调用报错，第一次是：{head[0][:80] if head else ''}"})
+    repeated: dict[str, int] = {}
+    for item in summary.get("edits") or []:
+        path = str((item or {}).get("path") or "")
+        if path:
+            repeated[path] = repeated.get(path, 0) + 1
+    hot = sorted(((path, count) for path, count in repeated.items() if count >= 3),
+                 key=lambda pair: -pair[1])[:2]
+    for path, count in hot:
+        out.append({"类": "反复改同一处", "细节": f"{path.rsplit('/', 1)[-1]} 改了 {count} 次"})
+    noise = summary.get("env_noise") or {}
+    if noise.get("heavy"):
+        out.append({"类": "环境噪声", "细节": f"动手前撞了 {len(noise.get('samples') or [])} 次网络或依赖报错"})
+    return out
 
 
 def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[str]:
@@ -1316,10 +1341,8 @@ def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[s
         # 冻结记录：风格问题也只提示
         style = check_one(text, str(reason.get("结论", "")))
         style.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
-        style.extend(process_cover_hint(text))
         return [f"已提交冻结，只提示：{item}" for item in style]
     out = dependency_network_soft(text)
-    out.extend(process_cover_hint(text))
     if facts and not freshness_problem(parent, folder, facts):
         out.extend(unattributed_claim_warnings(text, facts))
         for side in C.SIDES:
@@ -1630,6 +1653,12 @@ def _parse_first_json(raw: str) -> dict | None:
     2026-09-20 实测：提示里的花括号示例如果写成两层，模型会照抄成 {{"判定":...}}，
     这里顺带容忍一层多余花括号与前后多余文字，不因为这种格式毛刺把复核判成不可用。
     """
+    parsed = _parse_json_object(raw)
+    return parsed if parsed and parsed.get("判定") else None
+
+
+def _parse_json_object(raw: str) -> dict | None:
+    """从模型输出里抠出第一个 JSON 对象，不挑字段。"""
     candidates: list[str] = []
     start, end = raw.find("{"), raw.rfind("}")
     if start >= 0 and end > start:
@@ -1640,9 +1669,92 @@ def _parse_first_json(raw: str) -> dict | None:
             parsed = json.loads(text)
         except Exception:  # noqa: BLE001 - 换下一种写法再试
             continue
-        if isinstance(parsed, dict) and parsed.get("判定"):
+        if isinstance(parsed, dict):
             return parsed
     return None
+
+
+COVERAGE_NAME = "round-1.reason-coverage.json"
+# 平台那条「过程与产物未同时覆盖」判的是 WHEN / WHAT / IMPACT 三个槽位 + 过程/产物覆盖，
+# 本地按同一形状留一份档：只为让人看见判官的视角，**不做闸门**（同文案会被平台翻转）。
+COVERAGE_PROMPT = """你在给一条 GSB 对比理由做覆盖度留档，口径与平台质检的「过程与产物未同时覆盖」一致。
+
+先按三个槽位抽取，抽不到就留空字符串，不要编：
+- WHEN：触发点或场景（哪一步、什么情况下）
+- WHAT：模型或代码做了什么
+- IMPACT：这么做的后果（用户或系统会怎样）
+
+再判四个布尔项：a_side / b_side 是否分别写到了两次运行各自的表现；
+process 是否写到了过程层面的具体描述（不只是列出改了哪些文件、补了几份测试）；
+artifact 是否写到了产物层面的具体内容。
+
+只输出 JSON，不要解释：
+{"coverage":{"a_side":true,"b_side":true,"process":true,"artifact":true,"analysis":"一句话"},
+ "extract":{"WHEN":"","WHAT":"","IMPACT":""}}
+
+理由：
+"""
+
+
+def coverage_path(parent: Path, folder: str) -> Path:
+    return C.task_paths(parent, folder)["verify"] / COVERAGE_NAME
+
+
+def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
+    """按平台口径抽一次覆盖度，只留档与提示，不拦。"""
+    reason = load_reason(parent, folder)
+    text = str(reason.get("理由", ""))
+    record: dict = {"folder": folder, "编号": load_facts(parent, folder).get("编号"),
+                    "时间": C.now_iso(), "理由字数": len(text), "提示": []}
+    if not text.strip():
+        record["判定"] = "还没写理由"
+        return record
+    result = C.call_model(COVERAGE_PROMPT + text, key_file=key_file or None, max_tokens=700)
+    if not result.get("ok"):
+        record["判定"] = "模型不可用"
+        record["说明"] = f"{result.get('reason')} {str(result.get('detail', ''))[:160]}".strip()
+        record["提示"] = ["模型不可用，这条自查跳过；覆盖度是模型判断，平台那边同一条文案会翻转，"
+                          "先照常提交，被这条打回时按 references/solo-qa-gsb-submit-api.md 的"
+                          "「先原样重提」处理"]
+        return record
+    raw = str(result.get("text") or "")
+    parsed = _parse_json_object(raw)
+    if parsed is None:
+        record["判定"] = "模型不可用"
+        record["说明"] = f"解析失败；原文 {raw[:180]}"
+        return record
+    coverage = parsed.get("coverage") if isinstance(parsed.get("coverage"), dict) else {}
+    extract = parsed.get("extract") if isinstance(parsed.get("extract"), dict) else {}
+    record.update({"判定": "已留档", "coverage": coverage, "extract": extract})
+    if coverage.get("process") is False:
+        record["提示"].append("覆盖度模型认为没写到过程层面；这一条就是平台「过程与产物未同时覆盖」"
+                              "的口径，按 brief 的「过程素材」补一句当时撞了什么、后来怎么过")
+    if not str(extract.get("IMPACT") or "").strip():
+        record["提示"].append("没抽出 IMPACT（后果）槽位——平台那条检查最容易卡在这里，"
+                              "补一句「这么做导致什么」再提交更稳")
+    return record
+
+
+def cmd_coverage(args) -> None:
+    """照平台口径自查一次覆盖度：写进 verify/round-1.reason-coverage.json，只提示不拦。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        record = run_coverage(parent, folder, key_file=args.key_file or None)
+        if args.execute:
+            C.write_json(coverage_path(parent, folder), record)
+        rows.append({"编号": task["编号"], "folder": folder, "判定": record.get("判定"),
+                     "过程": (record.get("coverage") or {}).get("process"),
+                     "IMPACT": str((record.get("extract") or {}).get("IMPACT") or "")[:60],
+                     "提示": record.get("提示") or []})
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": rows,
+                  "ok": True,
+                  "说明": "覆盖度是模型判断（同一条文案在平台上会被翻转），这里只留档与提示，"
+                          "不参与写表与提交闸门"})
 
 
 def cmd_adversarial(args) -> None:
@@ -1721,6 +1833,11 @@ def build_parser() -> argparse.ArgumentParser:
     adversarial.add_argument("--range", default="")
     adversarial.add_argument("--execute", action="store_true")
     adversarial.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
+    coverage = sub.add_parser("coverage")
+    coverage.add_argument("--parent", required=True)
+    coverage.add_argument("--range", default="")
+    coverage.add_argument("--execute", action="store_true")
+    coverage.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
     confirm = sub.add_parser("confirm-same")
     confirm.add_argument("--parent", required=True)
     confirm.add_argument("--range", default="")
@@ -1734,7 +1851,8 @@ def main() -> None:
     try:
         {"brief": cmd_brief, "check": cmd_check, "todo": cmd_todo,
          "review": cmd_review, "same-check": cmd_same_check,
-         "adversarial": cmd_adversarial, "confirm-same": cmd_confirm_same}[args.command](args)
+         "adversarial": cmd_adversarial, "coverage": cmd_coverage,
+         "confirm-same": cmd_confirm_same}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

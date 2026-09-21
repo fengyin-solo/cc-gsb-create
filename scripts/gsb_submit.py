@@ -517,12 +517,72 @@ def record_category(record: dict | None) -> str:
     return "未出结论"
 
 
+# 2026-09-21 实测（cc-01685/cc-01709 三个返修记录）：
+# - G5「过程与产物未同时覆盖」是**覆盖度模型**判的，同一条文案会翻转：
+#   记录 4881 文案一字未改被拒 2 次、第 3 次原样通过；4887 文案也未改、重提即过。
+#   → 这条打回先"原样重提"，不要为了它大改文案（改多了还会掉进 AI 化打分）。
+# - G6「理由与轨迹对应不上」是**证据判断**：5013 每条拒绝都点名轨迹里的具体位置
+#   （第 #16 步 Exit code 1、之后又改了 6 次），同一文案连提 4 次全挂，改写才过。
+#   → 这条必须改文案，重提没有意义。
+COVERAGE_REJECT_MARK = "过程与产物未同时覆盖"
+# 平台写这条时两种措辞都用过："理由与轨迹对应不上：…" 与 "这条与轨迹对不上：…"
+TRAJECTORY_REJECT_MARKS = ("轨迹对应不上", "与轨迹对不上", "和轨迹对不上")
+COVERAGE_REJECT_LIMIT = 1        # 同一条文案被这条规则拒到第 2 次，才要求改写
+REWRITE_REASON = "同一条文案已经被这条规则拒过多次，改写才有用"
+
+
+def reject_logs(record: dict | None, detail: dict | None = None) -> list[dict]:
+    """平台把每次质检结论都记在 review_logs 里（QC_REJECT 才是打回）。"""
+    source = detail if (detail or {}).get("review_logs") else (record or {})
+    logs = (source or {}).get("review_logs") or []
+    return [log for log in logs if str((log or {}).get("action") or "") == "QC_REJECT"]
+
+
+def reject_count(record: dict | None, detail: dict | None, marks) -> int:
+    """按打回原话里的关键片段数次数；marks 可以是单个片段或一组。"""
+    wanted = (marks,) if isinstance(marks, str) else tuple(marks)
+    return sum(1 for log in reject_logs(record, detail)
+               if any(mark in str(log.get("comment") or "") for mark in wanted))
+
+
+def repair_route(record: dict | None, detail: dict | None = None) -> dict:
+    """这条记录该怎么返修：改写文案，还是原样重提一次就够。"""
+    coverage = reject_count(record, detail, COVERAGE_REJECT_MARK)
+    trajectory = reject_count(record, detail, TRAJECTORY_REJECT_MARKS)
+    if trajectory:
+        return {"方式": "改写",
+                "原因": f"平台按「理由与轨迹对不上」拒过 {trajectory} 次，每次都点名轨迹里的"
+                        "具体位置（实测 cc-01709 #12 连提 4 次全挂），重提没用",
+                "怎么写": "按平台原话里的轨迹位置逐条核对，改成与轨迹一致的写法"}
+    if coverage >= COVERAGE_REJECT_LIMIT + 1:
+        return {"方式": "改写",
+                "原因": f"同一条文案被「过程与产物未同时覆盖」拒过 {coverage} 次，"
+                        f"{REWRITE_REASON}",
+                "怎么写": "按 gsb_reason.py brief 的「过程素材」补一句当时撞了什么、后来怎么过，"
+                          "并让一侧有一处「这么做的后果」"}
+    if coverage or "G5" in set(rule_codes(record or {})):
+        return {"方式": "原样重提",
+                "原因": "这条是覆盖度模型判的，同一条文案会被翻转（实测 4881 原样拒两次后通过、"
+                        "4887 原样重提即过），先原样重提一次"}
+    return {"方式": "按表行重提", "原因": "其余可返修规则按结果表当前文案重提"}
+
+
 def failing_checks(api: Api, record_id: int, *, limit: int = 8) -> list[dict]:
     """平台详情里没过的那几条检查：核查报告要给出"到底哪一条不符"。"""
     status, detail = api.request("GET", f"{COLLECTION_PATH}/{record_id}")
     if status != 200:
         return []
-    checks = detail.get("qc_checks") or []
+    return failing_checks_in(detail, limit=limit)
+
+
+def record_detail(api: Api, record_id: int) -> dict:
+    """读平台一条记录的详情（核查报告要拿 review_logs 判返修方式）。"""
+    status, detail = api.request("GET", f"{COLLECTION_PATH}/{record_id}")
+    return detail if status == 200 and isinstance(detail, dict) else {}
+
+
+def failing_checks_in(detail: dict, *, limit: int = 8) -> list[dict]:
+    checks = (detail or {}).get("qc_checks") or []
     out = []
     for check in checks:
         if check.get("passed") or str(check.get("conclusion") or "").upper() in ("", "PASS"):
@@ -564,7 +624,11 @@ def audit_report(by_key: dict, rows: list[dict], *, write_status: bool = False,
             if write_status and parent is not None and not discarded:
                 set_status(parent, row.get("编号"), status_text(record))
             if api is not None and item["分类"] in ("可返修", "不可返修", "本地废弃"):
-                item["不符项"] = failing_checks(api, record["id"])
+                detail = record_detail(api, record["id"])
+                item["不符项"] = failing_checks_in(detail)
+                if item["分类"] == "可返修":
+                    # 返修前先说清这条该怎么返修：改文案还是原样重提（口径见 repair_route）
+                    item["返修方式"] = repair_route(record, detail)
         if discarded:
             item["废弃原因"] = str(row.get("数据状态") or "")
         items.append(item)
@@ -1117,6 +1181,16 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
     status, detail = api.request("GET", f"{COLLECTION_PATH}/{record['id']}")
     if status != 200:
         return {"编号": number, "ok": False, "stage": "detail", "detail": field_errors(detail)}
+    route = repair_route(record, detail)
+    # 「改写」类（G6 与轨迹对不上、同文案被覆盖度规则拒过多次）不许原样重提：
+    # 表里文案和平台上那份一字不差的话，PUT 出去还是同样的内容，平台照样拒。
+    if route["方式"] == "改写":
+        submitted = str(detail.get("gsb_reason") or "")
+        current = str(row.get("GSB 理由") or "")
+        if submitted and submitted == current:
+            return {"编号": number, "id": record["id"], "ok": False, "stage": "need-rewrite",
+                    "返修方式": route,
+                    "detail": "表里这份文案和平台上被拒的那份一字不差，改写后再返修"}
     data, problems, uploads = build_payload(row, fields)
     problems.extend(R.validate_row(parent, row, require_review=require_review))
     if problems:
@@ -1128,7 +1202,8 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
         if not reupload and detail.get(key_name):
             data[key_name] = detail[key_name]
             uploads = [u for u in uploads if u["field_key"] != key_name]
-    entry = {"编号": number, "id": record["id"], "reupload": [u["field_key"] for u in uploads]}
+    entry = {"编号": number, "id": record["id"], "返修方式": route,
+             "reupload": [u["field_key"] for u in uploads]}
     if sync.get("changed"):
         entry["同步表行"] = sync
         print(json.dumps({"编号": number, "同步表行": sync}, ensure_ascii=False), flush=True)

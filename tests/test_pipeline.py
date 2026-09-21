@@ -1527,6 +1527,27 @@ def test_record_category_splits_fixable_and_not() -> None:
     assert SUB.rule_codes(rec(qc_hit_rule="T2", qc_risk_flag="MEMORY_CHEAT")) == ["T2"]
 
 
+def test_repair_route_splits_coverage_from_trajectory() -> None:
+    """G5 先原样重提（同文案会被平台翻转），G6 必须改写（同文案连提 4 次全挂）。"""
+    cover = {"status": "PENDING_FIX", "qc_hit_rule": "G5",
+             "qc_hit_rule_label": "GSB 规则 G5 · 理由不合格",
+             "review_logs": [{"action": "QC_REJECT",
+                              "comment": "过程与产物未同时覆盖：缺少对过程层面的具体描述"}]}
+    route = SUB.repair_route(cover)
+    assert route["方式"] == "原样重提" and "翻转" in route["原因"]
+    # 同一条文案被这条规则连拒两次（实测记录 4881），才改判改写
+    route = SUB.repair_route({**cover, "review_logs": cover["review_logs"] * 2})
+    assert route["方式"] == "改写" and "过程素材" in route["怎么写"]
+    # G6：平台每次都点名轨迹位置，重提没有意义（实测记录 5013）
+    trajectory = {"status": "PENDING_FIX", "qc_hit_rule": "G6", "review_logs": [
+        {"action": "QC_REJECT", "comment": "理由与轨迹对应不上：轨迹里 B 的 #16 第一次执行就报错"},
+        {"action": "QC_REJECT", "comment": "这条与轨迹对不上：B 的 /tmp/test-mock.js 第一次执行是报错的"},
+        {"action": "QC_PASS", "comment": "通过的不算打回"},
+    ]}
+    route = SUB.repair_route(trajectory)
+    assert route["方式"] == "改写" and "轨迹" in route["原因"]
+
+
 class _CheckApi:
     """只用于核查的替身：详情里带上没过的那几条检查。"""
 
@@ -2619,21 +2640,51 @@ def test_verification_claim_gate_flags_first_try_wording(tmp_path: Path) -> None
         "两边都写了脚本核对：B 的 test-mock.js 第一遍停在断言上，改完重跑才全过。", facts) == []
 
 
-def test_process_cover_is_hint_not_gate(tmp_path: Path) -> None:
-    """G5 过程覆盖只提示不拦：46 条平台已通过的理由里 18 条是这种写法，只打回了 1 条。"""
+def test_process_coverage_is_not_a_local_gate(tmp_path: Path) -> None:
+    """G5 过程覆盖不设本地闸门：同一条文案在平台上会被翻转（4881 拒两次后原样通过）。"""
     text = ("收藏总览这一块两边按同一思路做：卡片数据从消息列表派生，不另存一份，"
             "计数与列表不会对不上；三项统计都能点，点了会滚到对应位置，没有消息时给空态说明。"
             "差别在停顿信息放在哪。B 把停止原因与所处阶段写在消息上，页面重新进入以后"
             "仍然能看出上次停在哪一步；A 用一张只活在内存里的中断表，重新进入后表就空了，"
             "只能看到这条回复失败。整体上 B 更好。")
-    # 没有过程层面描述：不产生拦下的问题，只给提示
-    assert not any("过程层面" in item for item in R.check_one(text, "B 更好"))
-    assert R.process_cover_hint(text)
-    rows = R.review_by_rules(text, "", None)
-    hint = [row for row in rows if row["判定"] == "提示"]
-    assert hint and not [row for row in rows if row["判定"] not in ("通过", "提示")]
-    # 有过程描述就不提示
-    assert R.process_cover_hint("A 第一遍没跑通，改完重跑才全过。") == []
+    # 既不拦、也不再产出"整段没有过程描述"这类提示：两版文本判据在 46 条已通过数据上
+    # 分别误伤 18 条与 24 条，且都漏掉真被打回的那条。
+    assert not any("过程" in item for item in R.check_one(text, "B 更好"))
+    assert not [row for row in R.review_by_rules(text, "", None) if row["判定"] == "提示"]
+
+
+def test_process_material_feeds_the_brief(tmp_path: Path) -> None:
+    """过程素材是写作原料：轨迹里的验证首次失败、工具报错、反复改同一处要能被列出来。"""
+    parent = _build_fake_parent(tmp_path)
+    facts = R.load_facts(parent, "99000031-codegen-1")
+    summary = facts["B"].setdefault("trace_summary", {})
+    summary["commands"] = [{"command": "node /tmp/test-mock.js", "exit_code": 1, "is_error": True}]
+    summary["failures"] = [{"tool_use_id": "x", "error": "String to replace not found in file."}]
+    summary["edits"] = [{"tool": "Edit", "path": "/workspace/src/a.ts"}] * 4
+    kinds = {item["类"] for item in R.process_material(facts, "B")}
+    assert {"验证第一次没跑通", "工具调用报错", "反复改同一处"} <= kinds
+    assert R.process_material(facts, "A") == []
+
+
+def test_coverage_records_platform_shaped_evidence(tmp_path: Path, monkeypatch) -> None:
+    """覆盖度自查按平台口径留档：抽 WHEN/WHAT/IMPACT + process/artifact，只提示不拦。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    C.write_json(parent / folder / "verify/round-1.reason.json",
+                 {"结论": "A 更好", "理由": "两边都补了测试，A 的改动更小。", "依据": ["A.diff"]})
+    monkeypatch.setattr(R.C, "call_model", lambda *a, **k: {
+        "ok": True,
+        "text": '{"coverage":{"a_side":true,"b_side":true,"process":false,"artifact":true,'
+                '"analysis":"只写了产物"},"extract":{"WHEN":"","WHAT":"","IMPACT":""}}'})
+    record = R.run_coverage(parent, folder)
+    assert record["判定"] == "已留档" and record["coverage"]["process"] is False
+    assert any("过程" in item for item in record["提示"])
+    assert any("IMPACT" in item for item in record["提示"])
+    # 网关不可用时明确报"跳过"，绝不拦
+    monkeypatch.setattr(R.C, "call_model",
+                        lambda *a, **k: {"ok": False, "reason": "网关不可达", "detail": ""})
+    record = R.run_coverage(parent, folder)
+    assert record["判定"] == "模型不可用" and record["提示"]
 
 
 def test_validate_row_requires_review(tmp_path: Path) -> None:

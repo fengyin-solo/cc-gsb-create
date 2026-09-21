@@ -81,8 +81,11 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 # {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
 # 理由开头直接从两边产物的差异写起（不要用这条、这道题指代题目），收尾写比较结果
 # （整体上 A 更好这类说法，不写所以给 A）；初始环境问题一条都不写
-# brief 会额外给出每侧的「验证过程」（验证命令首次退出与第几次才跑通），照它写：
-# 某侧第一次是报错退出的，就不许写「一次通过」，要写成先失败后修正
+# brief 会额外给出每侧的「验证过程」（验证命令首次退出与第几次才跑通）与「过程素材」
+# （轨迹里的工具报错、反复改同一处）：某侧第一次是报错退出的就不许写「一次通过」，
+# 要写成先失败后修正；过程段用这些素材写 WHEN／WHAT／IMPACT
+# 想照平台口径自查覆盖度：gsb_reason.py coverage --parent "$PARENT" --range 1-21
+# （只留档与提示，不参与闸门；被这条打回时由 submit 链路先原样重提）
 # Same 只做兜底：先按需求覆盖 / 可运行性 / 改动质量 / 过程四个角度逐条找可证差异，
 # 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
@@ -311,7 +314,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 证据指纹 | `gsb_reason.py check`、`gsb_result.py validate` | 轨迹、产物 commit、启动结果、录屏分段变过就先重跑 `gsb_facts.py --execute` |
 | 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
-| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁；**验证结论要和轨迹对得上**（写某侧「一次通过」，那侧第一次就得真是跑通的，见 `brief` 的「验证过程」），这条硬拦；整段看不出过程描述（平台 G5·理由不合格 的口径）只给**提示**不拦——实测 46 条已通过的理由里 18 条这种写法、平台只打回 1 条 |
+| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁；**验证结论要和轨迹对得上**（写某侧「一次通过」，那侧第一次就得真是跑通的，见 `brief` 的「验证过程」），这条硬拦。平台那条「过程与产物未同时覆盖」**本地不设闸门**：同一条文案在平台上会被翻转（实测 4881 文案一字未改拒两次后原样通过），两版文本判据回测 46 条分别误伤 18 与 24 条、还漏掉真被打回的那条；想按平台口径自查跑 `gsb_reason.py coverage`（只留档提示），写作端按 `brief` 的「过程素材」补 WHEN／WHAT／IMPACT |
+| 覆盖度打回先重提 | `gsb_submit.py audit/fix` | 返修按规则分两路：**G5「过程与产物未同时覆盖」先原样重提**（覆盖度模型判断，同文案会翻转，实测 4887 原样重提即过），同一条文案被这条连拒两次才改判「改写」；**G6「理由与轨迹对不上」直接改写**（平台每次都点名轨迹里的具体位置，实测 5013 同文案连提 4 次全挂）。「改写」类如果表里文案与平台上被拒的那份一字不差，`fix` 直接停下报 `need-rewrite`，不发这个 PUT |
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
