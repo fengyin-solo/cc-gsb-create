@@ -1522,7 +1522,15 @@ class GatewayPressure:
                 stored = {**stored, "migrated_from": str(self.path)}
         self.cli_base = max(1, int(parallel or 1))
         if machine_parallel:
+            C.write_machine_parallel(int(machine_parallel), note="由 --machine-parallel 写入")
+        policy = C.read_machine_parallel()
+        self.policy_parallel = policy
+        if machine_parallel:
             self.base = max(1, int(machine_parallel))
+        elif policy:
+            # 整机政策优先于快照里的 base_parallel：政策是"这台机器许跑几路"，
+            # 快照里的那份可能是还在跑的旧进程写回来的
+            self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
         else:
             self.base = max(1, int(stored.get("base_parallel") or self.cli_base))
         self.level = int(stored.get("level") or 0)
@@ -1554,12 +1562,18 @@ class GatewayPressure:
             "cli_parallel": self.cli_base, "capacity": self.capacity,
             "last_source": self.last_source, "hits_by_source": dict(self.hits_by_source),
             "shared_path": str(self.shared_path),
+            "policy_parallel": self.policy_parallel,
         }
         if self.migrated_from:
             payload["migrated_from"] = self.migrated_from
         return payload
 
     def save(self) -> None:
+        policy = C.read_machine_parallel()
+        self.policy_parallel = policy
+        if policy:
+            # 每次都按整机政策对齐，免得一个持有旧内存值的进程把整机口径写回去
+            self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
         payload = self.snapshot()
         # 整机共享的是权威档位：换个项目、换个进程读到的都是同一份
         try:
@@ -2116,7 +2130,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="整批墙钟预算，到点不再开新轮")
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
         p.add_argument("--machine-parallel", type=int, default=0,
-                       help="整机共享的网关并发额度（写进整机档位文件，0=沿用已存的；"
+                       help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份，不再由各项目自己定 5/6）")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")

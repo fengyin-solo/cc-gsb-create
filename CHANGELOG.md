@@ -30,7 +30,15 @@
 
 - 新增开关：`--machine-parallel`（整机额度）、`--no-machine-lease`（只排查用）；
   `gsb_supervise.py` / `gsb_batch.py` 会透传。
-- 自测：`tests/test_pipeline.py` 补 8 条（5xx 判 pressure、档位跨项目共享、
+- 整机额度还单独存一份政策 `machine-parallel.json`，优先于档位快照里的 `base_parallel`：
+  快照每个进程都会重写，曾出现"把整机基准从 5 调到 4 之后，持有旧内存值的在跑进程
+  下一次降档又写回 5"。现在 `save()` 每次都按政策对齐，调小不会被静默撤销。
+- **实测容量**（阶梯压测，流式真实生成，测试期间另有 1 个 claude 在跑）：
+  1 路 1/1、2 路 2/2、3 路 2/3→3/3、4 路 1/4→4/4、5 路 4/5→5/5→2/5、6 路 3/6→3/6。
+  失败形态是 5.0 秒 SSL 连接被掐断或长时间无响应（不是 429 报文），且容量在
+  12 分钟内会漂移。据此把整机基准定在 4（`machine-parallel.json`）。
+  附带发现：非流式长生成必在 5 秒被切断——这也解释了为什么 1 token 探针能过而真实请求 504。
+- 自测：`tests/test_pipeline.py` 补 9 条（5xx 判 pressure、档位跨项目共享、
   整机基准压过项目 CLI、整机槽位跨进程封顶、僵尸槽位回收、`resume_action` 的
   连续通过与软恢复、探活用真实生成、infra 也降档），并给测试加了
   `tests/conftest.py` 隔离 `CC_GSB_RUNTIME_HOME`，免得自测改到真实在跑批次的档位。

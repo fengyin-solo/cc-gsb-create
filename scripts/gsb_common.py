@@ -1082,6 +1082,35 @@ def shared_slots_dir(image: str | None = None, key_file: str | Path | None = Non
     return runtime_home() / f"slots-{gateway_identity(image, key_file)}"
 
 
+def machine_parallel_path() -> Path:
+    """整机并发额度的政策文件。
+
+    和档位快照分开存：档位快照（level / throttle_hits）是"现在压到几档"的瞬时状态，
+    每个进程都会重写；政策是"这台机器一共许跑几路"的整机口径，不能被某个持有旧内存值
+    的进程在降档时顺手写回去（2026-09-21 实测踩到：把整机基准改成 4 之后，
+    还在跑的进程下一次降档又把它写成 5）。
+    """
+    return runtime_home() / "machine-parallel.json"
+
+
+def read_machine_parallel() -> int | None:
+    """读整机并发政策；没设过返回 None。"""
+    data = read_json(machine_parallel_path(), {}) or {}
+    try:
+        value = int(data.get("parallel") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def write_machine_parallel(parallel: int, *, note: str = "") -> Path:
+    """写整机并发政策（`--machine-parallel` 落到这里，跨批次、跨项目生效）。"""
+    path = machine_parallel_path()
+    write_json(path, {"parallel": max(1, int(parallel)), "note": note,
+                      "updated_at": now_iso()})
+    return path
+
+
 def check_gateway(key_file: Path, image: str, *, timeout: int = 40,
                   max_tokens: int = 1, prompt: str = "ping") -> dict:
     """开跑前探活一次，把 key 失效 / 网关不可达挡在起容器之前。

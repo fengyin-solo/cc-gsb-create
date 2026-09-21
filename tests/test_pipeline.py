@@ -984,6 +984,31 @@ def test_gateway_pressure_machine_base_wins_over_cli(tmp_path: Path) -> None:
     assert second.parallel == 5
     assert second.capacity == 3                  # 但自己只许开 3 路
     assert first.capacity == 5
+    # --machine-parallel 落到整机政策文件，别的进程也按它算
+    assert C.read_machine_parallel() == 5
+    assert C.machine_parallel_path().exists()
+
+
+def test_machine_parallel_policy_survives_stale_writer(tmp_path: Path, monkeypatch) -> None:
+    """整机额度调小之后，持有旧内存值的进程不能再把它写回去。
+
+    2026-09-21 实测踩到：改完整机基准，还在跑的进程下一次降档又把 base 写成 5，
+    于是"调小了"这件事在下一次降档时被静默撤销。
+    """
+    parent = tmp_path / "cc-01709"
+    old = RUN.GatewayPressure(parent, 5)
+    assert old.base == 5
+    C.write_machine_parallel(4, note="测试")
+    fresh = RUN.GatewayPressure(parent, 5)
+    assert fresh.base == 4 and fresh.parallel == 4 and fresh.capacity == 4
+    monkeypatch.setattr(RUN, "THROTTLE_COOLDOWN_SECONDS", 0)
+    old.throttle()                                  # 老进程降档并写档位
+    stored = C.read_json(C.shared_pressure_path(), {}) or {}
+    assert stored["base_parallel"] == 4             # 整机口径没被写回 5
+    assert old.base == 4                            # 老进程自己也对齐到政策
+    # 政策清掉之后回落到快照里的 base（这里是老进程写的 4）
+    C.machine_parallel_path().unlink()
+    assert RUN.GatewayPressure(parent, 5).base == 4
 
 
 def test_machine_lease_caps_concurrency_across_processes(tmp_path: Path) -> None:

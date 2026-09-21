@@ -297,7 +297,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发降一档（6→4→3→2）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
-| 整机额度共享 | `gsb_runner.py run` | `base_parallel` 由整机定（`--machine-parallel`，批次用 `--parallel` 下发）；所有进程在同一份档位文件与共享槽位目录里抢整机额度——同一把 key 的并发不由各项目自己传 5 或 6 决定 |
+| 整机额度共享 | `gsb_runner.py run` | `base_parallel` 由整机定：`--machine-parallel`（批次用 `--parallel` 下发）写进整机政策 `~/.codex/cc-gsb-create/runtime/machine-parallel.json`，优先于档位快照里的值，持有旧内存值的进程也覆盖不回去；所有进程在同一份档位文件与共享槽位目录里抢整机额度——同一把 key 的并发不由各项目自己传 5 或 6 决定 |
 | 单实例 | `gsb_recorder.py run`、`gsb_supervise.py` | 录屏与守护各有 `runs/recorder.lock` / `runs/supervise.lock`，第二个进程直接退出（确要并行加 `--allow-concurrent`） |
 | 录屏体检 | `gsb_recorder.py doctor` | 默认 headless PTY 只查 ffmpeg / playwright / PTY；显式 `--terminal-capture window` 时才查 Terminal 开窗、屏幕录制权限与屏幕状态，`run --execute` 前自动跑 |
 | 录屏两段齐全 | `gsb_recorder.py check` | 服务起得来必须有页面段；启动段要录到就绪那一刻且不少于 8 秒；超 90 秒压段不丢段；setup 没过（装依赖/构建没跑通）算无效录屏、自动补录最多 3 次，产物起不来则照实录进理由 |
