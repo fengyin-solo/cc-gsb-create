@@ -1605,6 +1605,32 @@ def test_audit_command_is_dry_run_by_default() -> None:
     assert SUB.build_parser().parse_args(["submit", "--parent", "x", "--repair"]).repair is True
 
 
+def test_platform_write_stops_preview_service(tmp_path: Path, monkeypatch) -> None:
+    """往平台写之前先停掉这一批的预览服务：页面上是旧快照，留着既占端口又误导。"""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    calls: list[tuple] = []
+
+    class _FakePreview:
+        @staticmethod
+        def stop(target):
+            calls.append(("stop", str(target)))
+            return {"stopped": True, "pid": 4321, "port": 8899}
+
+    monkeypatch.setitem(sys.modules, "gsb_preview", _FakePreview)
+    info = SUB.stop_preview_before_submit(parent)
+    assert info == {"stopped": True, "pid": 4321, "port": 8899}
+    assert calls == [("stop", str(parent))]
+    # --keep-preview 时一个信号都不发
+    assert SUB.stop_preview_before_submit(parent, keep=True)["stopped"] is False
+    assert calls == [("stop", str(parent))]
+    # 三个往平台写的命令都带这个开关
+    for command in ("submit", "fix", "audit"):
+        args = SUB.build_parser().parse_args([command, "--parent", "x", "--keep-preview"])
+        assert args.keep_preview is True
+    assert SUB.build_parser().parse_args(["audit", "--parent", "x"]).keep_preview is False
+
+
 def test_submit_status_column_is_appended_and_updated(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     parent.mkdir()

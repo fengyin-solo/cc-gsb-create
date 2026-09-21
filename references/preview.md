@@ -42,4 +42,7 @@ python3 scripts/gsb_preview.py stop   --parent "$PARENT"                        
 
 - 结果表加了行，重跑 `run`（或 `render`）就刷新页面，不用手工改 HTML；
 - 预览服务是常驻进程，不用了就 `stop`，别让它一直占着端口；
+- **往平台写会自动停**：`gsb_submit.py submit / fix / audit` 加 `--execute` 时先停掉这一批
+  的预览服务（页面是渲染时的快照，提交时留着会误导），停在输出的 `预览服务` 字段；
+  想保留就加 `--keep-preview`，停完要再看重新 `run` 一份；
 - 页面只读本地 Excel 与任务目录，不写结果表、不碰产物、不动录屏。

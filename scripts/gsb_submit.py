@@ -1020,12 +1020,16 @@ def cmd_submit(args) -> None:
     schema = form_schema(api)
     fields = schema.get("fields", [])
     fingerprint = schema.get("fingerprint")
+    # 要往平台写就先停掉这一批的预览服务（页面上是旧快照，留着既占端口又误导）
+    preview_stop = stop_preview_before_submit(parent, keep=getattr(args, "keep_preview", False)) \
+        if args.execute else {"stopped": False, "note": "dry-run 不停预览服务"}
     rows = select_rows(parent, args)
     batch_same, batch_same_warnings = same_batch_gate(parent, rows)
     if batch_same:
         # 整批 Same 偏多时先别提：回去按四个角度复核，有可证差异就改判再提交
         C.print_json({"parent": str(parent), "execute": bool(args.execute),
-                      "ok": False, "批级问题": batch_same, "批级提示": batch_same_warnings,
+                      "ok": False, "预览服务": preview_stop,
+                      "批级问题": batch_same, "批级提示": batch_same_warnings,
                       "提示": "Same 只做兜底，先把上面这些记录按四个角度复核（或 confirm-same 人工放行）再提交",
                       "will_submit": [], "skipped": [], "failed": []})
         return
@@ -1069,6 +1073,7 @@ def cmd_submit(args) -> None:
     probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
+                  "预览服务": preview_stop,
                   "will_submit": [r.get("编号") for r in results if r.get("ok") and not r.get("skipped") and not r.get("dry_run")],
                   "dry_run_rows": [r.get("编号") for r in results if r.get("dry_run")],
                   "skipped": [r for r in results if r.get("skipped")],
@@ -1117,6 +1122,25 @@ def cmd_sync_status(args) -> None:
                   "未出结论": [item["编号"] for item in report["分类"]["未出结论"]]})
 
 
+def stop_preview_before_submit(parent: Path, *, keep: bool = False) -> dict:
+    """往平台写之前先把这一批的预览服务停掉。
+
+    预览服务是常驻进程，页面上那份数据是渲染当时的快照：一边提交一边留着它，
+    既占着端口、又容易让人对着旧页面核对。停掉后要再看，用 `gsb_preview.py run`
+    重新起一份就行。`--keep-preview` 是留给"我就想开着看"的例外。
+    """
+    if keep:
+        return {"stopped": False, "note": "按 --keep-preview 保留预览服务"}
+    import gsb_preview as PREVIEW
+
+    info = PREVIEW.stop(parent)
+    if info.get("stopped"):
+        result = {"stopped": True, "pid": info.get("pid"), "port": info.get("port")}
+        print(json.dumps({"预览服务": result}, ensure_ascii=False), flush=True)
+        return result
+    return {"stopped": False, "note": info.get("note") or "没有记录在跑的预览服务"}
+
+
 def cmd_audit(args) -> None:
     """统一核查并处理这一批需要返修的数据。
 
@@ -1127,6 +1151,9 @@ def cmd_audit(args) -> None:
     """
     parent = Path(args.parent).expanduser().resolve()
     api, _ = connect()
+    # 要往平台写就先停掉这一批的预览服务（页面上是旧快照，留着既占端口又误导）
+    preview_stop = stop_preview_before_submit(parent, keep=getattr(args, "keep_preview", False)) \
+        if args.execute else {"stopped": False, "note": "dry-run 不停预览服务"}
     rows = select_rows(parent, args)
     if not rows:
         C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": 0,
@@ -1148,6 +1175,7 @@ def cmd_audit(args) -> None:
             report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
     repair_numbers = [item["编号"] for item in report["分类"]["可返修"]]
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "预览服务": preview_stop,
                   "核查": {"合计": report["合计"], "分类计数": report["分类计数"],
                            "明细": report["明细"]},
                   "返修结果": outcomes, "返修轮次": history,
@@ -1261,6 +1289,9 @@ def sync_row_from_reason(parent: Path, row: dict) -> dict:
 def cmd_fix(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     api, _ = connect()
+    # 返修也是往平台写：先把预览服务停掉
+    preview_stop = stop_preview_before_submit(parent, keep=getattr(args, "keep_preview", False)) \
+        if args.execute else {"stopped": False, "note": "dry-run 不停预览服务"}
     schema = form_schema(api)
     fields = schema.get("fields", [])
     fingerprint = schema.get("fingerprint")
@@ -1280,7 +1311,8 @@ def cmd_fix(args) -> None:
         # 返修也是写操作，同样按节拍走，别并发猛提
         if args.execute and interval and index + 1 < len(rows):
             time.sleep(interval)
-    C.print_json({"parent": str(parent), "execute": bool(args.execute), "results": results})
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "预览服务": preview_stop, "results": results})
 
 
 # ---------------------------------------------------------------- CLI
@@ -1311,6 +1343,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name in ("submit", "audit"):
             p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
                            help="整批提完后等质检结论的上限秒数，默认 900")
+        if name in ("submit", "fix", "audit"):
+            p.add_argument("--keep-preview", action="store_true",
+                           help="往平台写之前不停掉数据预览服务（默认会停：页面上是旧快照）")
             p.add_argument("--settle-interval", type=float, default=SETTLE_INTERVAL,
                            help="等质检结论的轮询间隔秒数，默认 20")
             p.add_argument("--no-repair", action="store_true",
