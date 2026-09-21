@@ -18,7 +18,7 @@ solo-gsb-result.xlsx        结果表（第一次 append 时按字段契约自�
 
 | 路径 | 内容 |
 |---|---|
-| `runs/<侧>/state.json` | 这一侧当前状态：`seeded` / `running` / `collected` / `pushed` / `no_changes` / `deferred` / `failed` |
+| `runs/<侧>/state.json` | 这一侧当前状态：`seeded` / `running` / `collected` / `ready`（本地已提交、等对侧一起推）/ `pushed` / `no_changes` / `deferred` / `failed` |
 | `runs/<侧>/attempts.jsonl` | 每轮一行的历史：轮次、run 还是 push、verdict、耗时、错误指纹、归档目录 |
 | `runs/<侧>/attempts/try-N/` | 被作废那一轮的流式输出与退出码 |
 | `records/<侧>/recording.json` | 录屏参数、时长尺寸、失败原因（`failed_reason`） |

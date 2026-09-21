@@ -64,12 +64,17 @@ def selected_tasks(parent: Path, numbers: list[int] | None) -> list[dict]:
 
 
 def pending_sides(parent: Path, tasks: list[dict]) -> list[str]:
+    """还没跑完的侧。
+
+    `ready`（本地已提交、等对侧一起推）算跑完了：它的模型不再需要跑，
+    真正推送由 runner 收尾的 flush 负责。
+    """
     pending = []
     for task in tasks:
         folder = task["子文件夹名称"]
         for side in C.SIDES:
             state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
-            if state.get("status") != "pushed":
+            if state.get("status") not in ("pushed", "ready"):
                 pending.append(f"{folder}-{side}")
     return sorted(pending)
 
@@ -109,6 +114,24 @@ def stuck_recordings(parent: Path, tasks: list[dict]) -> list[dict]:
     return stuck
 
 
+def waiting_push(parent: Path, tasks: list[dict]) -> list[dict]:
+    """一侧已落地（ready）、另一侧迟迟没跑完的条目。
+
+    延迟推送之下这种条目既不算"待交付"、又不满足"两侧都推送"，如果不在报告里点名，
+    它会凭空消失：既不录屏、也不进结果表，用户还以为整批跑完了。
+    """
+    waiting = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        states = {}
+        for side in C.SIDES:
+            state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+            states[side] = state.get("status", "未跑")
+        if "ready" in states.values() and not all(v == "pushed" for v in states.values()):
+            waiting.append({"编号": task["编号"], "folder": folder, "states": states})
+    return waiting
+
+
 def recording_state(parent: Path, folder: str, side: str) -> dict:
     """录屏状态：这里才 import gsb_recorder（它带着 playwright / Quartz 这些重依赖）。"""
     global REC
@@ -144,6 +167,13 @@ def supervise(args) -> dict:
         rounds += 1
         pending = pending_sides(parent, tasks)
         if not pending:
+            waiting = waiting_push(parent, tasks)
+            if waiting:
+                log(parent, "这些条目卡在「一侧已落地、等对侧一起推」，不处理的话不会录屏也不会进结果表："
+                            + "；".join(f"{item['folder']}{item['states']}" for item in waiting)
+                            + "。对侧已经废掉不会再产出时，用 "
+                              "gsb_runner.py push --parent <父目录> --range <编号> "
+                              "--execute --confirm PUSH 显式放行")
             break
         if last_pending is not None and len(pending) >= last_pending:
             no_progress += 1
@@ -202,10 +232,12 @@ def supervise(args) -> dict:
     pending = pending_sides(parent, tasks)
     missing = missing_recordings(parent, tasks)
     stuck = stuck_recordings(parent, tasks)
+    waiting = waiting_push(parent, tasks)
     summary = {"parent": str(parent), "rounds": rounds, "pending_sides": pending,
-               "missing_recordings": missing, "stuck_recordings": stuck, "history": history}
+               "missing_recordings": missing, "stuck_recordings": stuck,
+               "waiting_push": waiting, "history": history}
     log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条，"
-                f"人工待处理录屏 {len(stuck)} 条")
+                f"人工待处理录屏 {len(stuck)} 条，等对侧一起推 {len(waiting)} 条")
     C.print_json(summary)
     return summary
 

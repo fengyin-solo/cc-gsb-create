@@ -14,6 +14,16 @@
 - 同名容器如果是**别的镜像**起的（换镜像、机器上留着上一批的容器），先删掉重建：
   复用旧容器等于拿上一版 harness 跑新轮，指纹却记着新 tag。本机实测换镜像后，
   旧镜像的容器被识别成 stale 并换成了新镜像。
+- 容器是**按侧复用**的（同名容器只在换镜像时重建），所以上一轮的现场会留在容器里：
+  `/home/node/.claude/projects/-workspace/` 下是上一轮的会话 jsonl 与 tool-results，
+  `/tmp` 下是模型自己写的临时脚本。下一轮虽然是全新会话（`claude -p`，没有
+  `--resume` / `--continue`，并且用 `--settings` 关了 autoMemory），但模型手里有
+  `Bash` 与 `Read`，`ls /home/node/.claude/projects/-workspace` 就能翻到上一轮的思路，
+  这是实打实的"先验知识"通道。所以**每轮起跑前**由 `gsb_runner.py` 调
+  `C.clear_container_run_artifacts()` 清掉这几个目录的内容；只清运行期产物，
+  不动 `/home/node/.claude.json` 与 `.claude` 目录本身（harness 的 onboarding 状态与
+  `/workspace` 信任标记在那里）。2026-09-20 实测：跑过两轮的侧，容器里会留下上一轮的
+  会话文件（收轨迹时被整目录 `docker cp` 一起拷出来），清理后 `projects` 与 `/tmp` 归零。
 - 启动方式与旧项目一致：`docker run -d --init --cap-drop ALL --security-opt no-new-privileges
   --env-file <key> --mount type=bind,src=<workspace>,dst=/workspace --entrypoint bash <image> -lc <keepalive>`。
 - 跑题用 `docker exec -i -w /workspace -e HOME=/home/node <容器> claude <flags> -p < prompt`
@@ -87,6 +97,8 @@
 1. `docker exec <容器> pgrep -x claude` 看残留；
 2. 有就 `pkill -TERM -x claude`，10 秒不退再 `pkill -KILL -x claude`；
 3. 等旧进程把退出码落盘之后再归档、再铺工作区、再开新的一轮。
+4. 起跑前还要清掉容器里的运行现场（`/home/node/.claude/projects` 下的会话轨迹、
+   `shell-snapshots`、`todos` 与 `/tmp`），见上一节的 `clear_container_run_artifacts`。
 
 `wait_side` 另外用启动时间戳挡一层：比本轮启动时间旧的 `round-1.exitcode` 一律不认。
 
@@ -265,17 +277,23 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
    两侧的指纹必须同版：`gsb_result.py validate` 拿两边 `runs/<侧>/state.json` 的
    `harness` 字段比对，镜像、摘要或 claude 版本任一对不上就拦下这条记录；
    两边 SessionID 必须不同（同样在 validate 里核）；
-5. 跑完就接着走提交推送（见 artifact-and-push）。
+5. 跑完就接着收轨迹、提交到本地（状态 `ready`）；推送要等对侧也落地，两侧一起推
+   （见 artifact-and-push 的顺序一节）。
 
 对不上就停，不要按文件名猜，也不要把上一轮的轨迹当成这一轮的证据。
 
 ## 断点续跑
 
 每个阶段把状态写进 `runs/<侧>/state.json`：`seeded`（已铺工作区）、`running`（容器在跑）、
-`collected`（轨迹已收）、`pushed`（已推送）、`no_changes`（零改动，待重跑）、
+`collected`（轨迹已收）、`ready`（本地已提交，等对侧一起推）、`pushed`（已推送）、
+`no_changes`（零改动，待重跑）、
 `deferred`（预算用尽或熔断，待补）、`failed`（超限失败）。
 
-`run` / `pipeline` 会跳过状态是 `pushed` 的两侧；要重来就显式加 `--rerun`，
+`ready` 只表示"这一侧的活干完了、提交落在本地"，不代表已经推到远端：真正的推送要等
+对侧也落地（原因见 [artifact-and-push.md](artifact-and-push.md) 的顺序一节）。所以
+`run` / `resume` 都不会把它当待补的侧重跑，守护脚本算待交付数时也把它当已完成。
+
+`run` / `pipeline` 会跳过状态是 `pushed` 或 `ready` 的两侧；要重来就显式加 `--rerun`，
 它先把旧证据归档到 `attempts/`，再重新铺工作区。
 
 `state.json` 只存当前真相，历史全在 `runs/<侧>/attempts.jsonl`：每轮一行，

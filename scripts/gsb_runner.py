@@ -5,9 +5,10 @@
   status   看现状（跑过没有、跳过没有、缺什么）；--watch 实时刷新
   seed     铺工作区并校验基线
   run      滚动窗口跑题：一轮一提交，失败侧排队尾，全局同时跑的容器不超过 --parallel
-  collect  收轨迹、校验、提交推送
-  pipeline 跑题 + 收轨迹 + 推送 + 录屏 + 事实卡，谁先跑完先走完自己那一条
+  collect  收轨迹、校验、提交到本地（推送等对侧一起落地）
+  pipeline 跑题 + 收轨迹 + 提交 + 两侧都落地后一起推 + 录屏 + 事实卡
   resume   把 deferred / failed / no_changes 的侧重新排一遍
+  push     显式放行：对侧已经废掉时，把 ready 的那一侧单独推上去
   cleanup  收掉容器
 """
 
@@ -144,6 +145,7 @@ def side_paths(parent: Path, folder: str, side: str) -> dict:
     runs = C.side_dir(parent, folder, side, "runs")
     return {
         "runs": runs,
+        "state": state_path(parent, folder, side),
         "prompt": runs / "round-1.prompt",
         "stream": runs / "round-1.stream.jsonl",
         "stderr": runs / "round-1.stderr.log",
@@ -368,6 +370,13 @@ def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Pa
             stale.unlink()
 
     C.ensure_container(container, workspace, key_file, image)
+    # 容器是按侧复用的：起跑前先把上一轮留在容器里的会话现场清掉，
+    # 免得这一轮的模型用 Bash/Read 翻到上一轮的思路（那是条"先验知识"通道）。
+    cleared = C.clear_container_run_artifacts(container)
+    if not cleared.get("cleared"):
+        print(f"[{folder}-{side}] 容器运行现场没能清理：{cleared.get('detail', '')[:160]}", flush=True)
+    if cleared.get("leftover"):
+        print(f"[{folder}-{side}] 容器运行现场没清干净：{'；'.join(cleared['leftover'])}", flush=True)
     # 这一版 harness 的身份：镜像 tag / ID / 摘要 + 容器里 claude 的版本。
     # 两侧必须同版，写进 state.json 供 collect 与结果表校验比对（键在的时候才比）。
     harness = C.harness_fingerprint(container, image)
@@ -392,7 +401,7 @@ echo $? > {_q(str(paths['exitcode']))}
     save_side_state(parent, folder, side, {
         "folder": folder, "side": side, "number": task["编号"], "container": container,
         "status": "running", "started_at": C.now_iso(), "image": image,
-        "harness": harness,
+        "harness": harness, "container_clean": cleared,
     })
     return {"folder": folder, "side": side, "container": container, "started": True,
             "harness": harness, "launched_at": time.time()}
@@ -812,7 +821,13 @@ def collect_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
 
 # ---------------------------------------------------------------- 提交推送
 
-def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
+def commit_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
+    """把这一侧的产物提交到本地，状态落 `ready`（等对侧跑完再一起推）。
+
+    为什么要拆开：远端分支是同一仓库里的公开分支（A/B），容器又能匿名访问 GitHub，
+    所以"谁先跑完谁先推"会让还在跑的对面那一侧能 `git ls-remote` 读到先完成那侧的答案。
+    两侧都落地以后再推，这条通道就关上了。真正推送在 `push_side` / `flush_task_push`。
+    """
     folder = task["子文件夹名称"]
     manifest = C.load_manifest(parent)
     repo_entry = next((t for t in manifest.get("tasks", []) if t.get("folder") == folder), {})
@@ -874,7 +889,33 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
     if base_commit and parent_sha != base_commit:
         out["error"] = f"产物快照的父提交 {parent_sha} 不等于基准提交 {base_commit}"
         return out
+    out["ok"] = True
+    out["repo_url"] = repo_entry.get("repo_url", "").rstrip("/")
+    save_side_state(parent, folder, side, {
+        "status": "ready", "commit": sha, "branch": branch,
+        "ready_at": C.now_iso(),
+    })
+    return out
 
+
+def push_side(parent: Path, task: dict, side: str, *, execute: bool,
+              commit: str = "", note: str = "") -> dict:
+    """把已经落在本地的这一侧产物推到远端分支，并回读校验。"""
+    folder = task["子文件夹名称"]
+    manifest = C.load_manifest(parent)
+    repo_entry = next((t for t in manifest.get("tasks", []) if t.get("folder") == folder), {})
+    branch = manifest.get(f"branch_{side.lower()}") or side
+    base_commit = manifest.get("base_commit", "")
+    workspace = C.task_paths(parent, folder)[f"workspace{side}"]
+    sha = commit or load_side_state(parent, folder, side).get("commit", "") or C.git_head(workspace)
+    out: dict = {"folder": folder, "side": side, "branch": branch, "commit": sha, "ok": False}
+    if not sha:
+        out["error"] = "本地没有可推的提交，先跑这一侧"
+        return out
+    if not execute:
+        out["dry_run"] = True
+        out["plan"] = f"push origin {sha[:10]}:{branch} → 回读校验"
+        return out
     pushed = push_head(workspace, branch, sha, base_commit=base_commit)
     if not pushed.get("ok"):
         out["error"] = pushed["error"]
@@ -893,6 +934,59 @@ def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> di
         "status": "pushed", "commit": sha, "branch": branch,
         "permalink": out["permalink"], "pushed_at": C.now_iso(),
     })
+    if note:
+        out["note"] = note
+    return out
+
+
+def commit_and_push(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
+    """提交并立刻推送（单侧语义，保留给显式推送与老调用点）。"""
+    out = commit_side(parent, task, side, execute=execute)
+    if not out.get("ok"):
+        return out
+    pushed = push_side(parent, task, side, execute=execute, commit=out.get("commit", ""))
+    merged = {**out, **pushed}
+    merged["files"] = out.get("files", [])
+    return merged
+
+
+def flush_task_push(parent: Path, task: dict, *, execute: bool = True,
+                    force: bool = False, note: str = "") -> list[dict]:
+    """两侧都落地以后一起推；`force=True` 时不等对侧（显式人工放行）。
+
+    每侧先由 `commit_side` 落本地提交（状态 ready），这里是唯一的推送入口：
+    对侧状态是 ready 或 pushed 才推；对侧还没跑完就原地等，等它落地的那一刻
+    由它那一边的收尾再调一次本函数，两侧同时推上去。
+    """
+    folder = task["子文件夹名称"]
+    lock_path = C.task_paths(parent, folder)["runs"] / "push.lock"
+    lock = C.acquire_lock(lock_path, label=f"{folder} push")
+    if not lock.get("ok"):
+        return [{"folder": folder, "ok": False, "stage": "lock",
+                 "error": f"另一个进程正在推这一条（pid {lock.get('pid')}）"}]
+    try:
+        states = {side: (load_side_state(parent, folder, side).get("status", "")
+                         or "未跑") for side in C.SIDES}
+        if not any(state == "ready" for state in states.values()):
+            return []
+        if not force:
+            for side, state in states.items():
+                if state == "ready":
+                    peer = "B" if side == "A" else "A"
+                    if states[peer] not in ("ready", "pushed"):
+                        # 对侧还没落地：原地等，这是这套流程要的效果
+                        return []
+        results: list[dict] = []
+        for side in C.SIDES:
+            state = load_side_state(parent, folder, side).get("status", "")
+            if state != "ready":
+                continue
+            result = push_side(parent, task, side, execute=execute, note=note)
+            result["flushed"] = True
+            results.append(result)
+        return results
+    finally:
+        C.release_lock(lock_path)
     return out
 
 
@@ -1198,14 +1292,28 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     folder = task["子文件夹名称"]
     started = time.time()
     if mode == "push":
-        pushed = push_only(parent, task, side, execute=True)
-        record = {"attempt": attempt, "mode": "push", "push": pushed,
-                  "seconds": round(time.time() - started, 1), "ok": bool(pushed.get("ok")),
-                  "verdict": "pushed" if pushed.get("ok") else "push_failed"}
+        # 重推也走"两侧都落地才推"这条口子：直接在单侧 push HEAD 会让先完成的一侧
+        # 抢先出现在远端，正是这次要堵的通道。
+        flushed = flush_task_push(parent, task, execute=True)
+        record = {"attempt": attempt, "mode": "push", "flush": flushed,
+                  "seconds": round(time.time() - started, 1),
+                  "pushed_sides": [item["side"] for item in flushed if item.get("ok")]}
+        mine = next((item for item in flushed if item.get("side") == side), None)
+        state = load_side_state(parent, folder, side)
+        record["push"] = mine or {"folder": folder, "side": side, "ok": False,
+                                  "error": f"本地没有待推的提交（状态 {state.get('status', '未跑')}）"}
+        if mine and mine.get("ok"):
+            record.update({"ok": True, "verdict": "pushed",
+                           "commit": mine.get("commit"), "permalink": mine.get("permalink")})
+        elif state.get("status") == "ready":
+            # 这一侧已落地，只是对侧还没跑完：等着，不算失败
+            record.update({"ok": True, "verdict": "ready"})
+        else:
+            record.update({"ok": False, "verdict": "push_failed"})
         if not record["ok"]:
             kind, fingerprint = classify_failure(record, {}, "")
             record.update({"kind": kind, "fingerprint": fingerprint,
-                           "error": pushed.get("error", "")})
+                           "error": (record.get("push") or {}).get("error", "")})
         return record
 
     key_file = C.require_key_file(args.key_file)
@@ -1278,18 +1386,35 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         if not collected.get("ok"):
             record["verdict"] = "collect_failed"
         else:
-            pushed = commit_and_push(parent, task, side, execute=True)
-            record["push"] = pushed
-            if pushed.get("ok"):
-                record.update({"verdict": "pushed", "ok": True,
-                               "commit": pushed.get("commit"),
-                               "permalink": pushed.get("permalink")})
-            elif pushed.get("invalid_round") == "no_changes":
-                record["verdict"] = "no_changes"
-                save_side_state(parent, folder, side,
-                                {"status": "no_changes", "attempt": attempt})
+            committed = commit_side(parent, task, side, execute=True)
+            record["commit_local"] = committed
+            if not committed.get("ok"):
+                record["push"] = committed
+                if committed.get("invalid_round") == "no_changes":
+                    record["verdict"] = "no_changes"
+                    save_side_state(parent, folder, side,
+                                    {"status": "no_changes", "attempt": attempt})
+                else:
+                    # 提交本身就失败（产物过大、父提交不对、git 报错）：重推没有意义，
+                    # 归到 model 类重跑这一侧，别去走 push 重试。
+                    record["verdict"] = "commit_failed"
             else:
-                record["verdict"] = "push_failed"
+                # 两侧都落地以后才推：先跑完的一侧不再抢先出现在远端分支上
+                flushed = flush_task_push(parent, task, execute=True)
+                record["flush"] = flushed
+                record["pushed_sides"] = [item["side"] for item in flushed if item.get("ok")]
+                mine = next((item for item in flushed if item.get("side") == side), None)
+                record["push"] = mine if mine is not None else committed
+                if mine is None:
+                    # 对侧还在跑：这一侧已经落到本地（状态 ready），等它一起推
+                    record.update({"verdict": "ready", "ok": True,
+                                   "commit": committed.get("commit")})
+                elif mine.get("ok"):
+                    record.update({"verdict": "pushed", "ok": True,
+                                   "commit": mine.get("commit"),
+                                   "permalink": mine.get("permalink")})
+                else:
+                    record["verdict"] = "push_failed"
 
     if not record.get("ok"):
         # stream 在侧目录下，不在 task_paths 里；直接用 task_paths 取会 KeyError，
@@ -1376,9 +1501,22 @@ class DownstreamRunner:
         self._thread.join(timeout=timeout)
 
     def note_pushed(self, folder: str, side: str) -> None:
+        """记下"这一侧已经推到远端"，两侧都到齐就把这一条排进下游队列。
+
+        判定不只看本进程见过谁：延迟推送之下，对侧可能是**另一条命令**推上去的
+        （例如上一轮只跑到一侧 ready、这次 resume 把另一侧补完），所以还要读一眼
+        state.json，否则这一条会永远排不进录屏/事实卡。
+        """
         with self._lock:
             self._pushed.setdefault(folder, set()).add(side)
-            if self._pushed[folder] >= set(C.SIDES) and folder not in self._queued:
+            have = set(self._pushed[folder])
+            for other in C.SIDES:
+                if other in have:
+                    continue
+                state = C.read_json(side_paths(self.parent, folder, other)["state"], {}) or {}
+                if state.get("status") == "pushed":
+                    have.add(other)
+            if have >= set(C.SIDES) and folder not in self._queued:
                 self._queued.add(folder)
                 self._queue.append(folder)
         self._wake.set()
@@ -1817,7 +1955,10 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 if record.get("ok"):
                     results[key] = record
                     if downstream_runner:
-                        downstream_runner.note_pushed(task["子文件夹名称"], side)
+                        # 延迟推送后，一次收尾可能把两侧都推上去（自己 + 刚落地的对侧），
+                        # 下游按真正推送成功的侧排队，别按"这一轮跑的是谁"记
+                        for pushed_side in (record.get("pushed_sides") or [side]):
+                            downstream_runner.note_pushed(task["子文件夹名称"], pushed_side)
                     continue
 
                 kind = record.get("kind", "model")
@@ -1890,6 +2031,18 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 requeue(task, side, info["attempt"] + 1, "run")
     finally:
         pool.shutdown(wait=True)
+        # 收尾再刷一次推送：对侧可能是在另一个进程/另一条命令里落地的，
+        # 或者上一次推送撞上网络失败；这里把"两侧都 ready"的条目补推掉，
+        # 不让它们一直挂在本地等。
+        try:
+            for task in tasks:
+                for item in flush_task_push(parent, task, execute=True):
+                    print(f"[{task['子文件夹名称']}-{item.get('side')}] 收尾补推 "
+                          f"{'成功' if item.get('ok') else '失败'}", flush=True)
+                    if item.get("ok") and downstream_runner:
+                        downstream_runner.note_pushed(task["子文件夹名称"], item["side"])
+        except Exception as exc:  # noqa: BLE001 - 补推失败不能拖垮整批
+            print(f"[push] 收尾补推出错：{str(exc)[:200]}", flush=True)
         if downstream_runner:
             downstream_runner.stop()
         heartbeat.stop({"phase": "finished", "done": sorted(results), "deferred": sorted(deferred)})
@@ -1923,7 +2076,8 @@ def cmd_run(args) -> None:
     units, already = [], []
     for task, side in _side_units(tasks, C.SIDES):
         state = load_side_state(parent, task["子文件夹名称"], side)
-        if state.get("status") == "pushed" and not args.rerun:
+        # ready = 本地已提交、等对侧一起推，属于"这一侧已经干完"，不能重跑
+        if state.get("status") in ("pushed", "ready") and not args.rerun:
             already.append(unit_key(task, side))
             continue
         units.append((task, side))
@@ -1991,7 +2145,8 @@ def cmd_resume(args) -> None:
     pending = []
     for task, side in _side_units(tasks, C.SIDES):
         state = load_side_state(parent, task["子文件夹名称"], side)
-        if state.get("status") != "pushed":
+        # ready 的侧已经跑完并落本地提交，只是在对侧，别把它当待补的再跑一遍
+        if state.get("status") not in ("pushed", "ready"):
             pending.append({"unit": unit_key(task, side),
                             "status": state.get("status", "未跑"),
                             "reason": state.get("reason", "")})
@@ -2081,9 +2236,40 @@ def cmd_collect(args) -> None:
         for side in C.SIDES:
             entry = collect_side(parent, task, side, execute=args.execute)
             if entry.get("ok") and args.execute and not args.skip_push:
-                entry["push"] = commit_and_push(parent, task, side, execute=True)
+                entry["commit"] = commit_side(parent, task, side, execute=True)
+                entry["push"] = flush_task_push(parent, task, execute=True)
             results.append(entry)
     C.print_json({"parent": str(parent), "execute": args.execute, "results": results})
+
+
+def cmd_push(args) -> None:
+    """显式推送：不等对侧，把已经落地的侧单独推上去。
+
+    正常流程用不到（`pipeline` / `run` 会在两侧都落地时自动推）。只在
+    对侧已经废掉、不会再产出时人工放行用；推完远端就又能被后来的跑题读到，
+    所以这里会明确打一行告警。
+    """
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    results = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        states = {side: load_side_state(parent, folder, side).get("status", "未跑")
+                  for side in C.SIDES}
+        if "ready" not in states.values():
+            results.append({"folder": folder, "skipped": f"没有待推的侧（{states}）"})
+            continue
+        if not args.execute:
+            results.append({"folder": folder, "dry_run": True,
+                            "plan": f"推送 ready 的侧：{[s for s, v in states.items() if v == 'ready']}",
+                            "states": states})
+            continue
+        print(f"[{folder}] 显式推送：{states}；不等对侧，推完远端即可被后续跑题读到",
+              flush=True)
+        results.extend(flush_task_push(parent, task, execute=True, force=True, note="显式推送"))
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "results": results})
 
 
 def cmd_cleanup(args) -> None:
@@ -2139,7 +2325,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--confirm", default="")
         p.add_argument("--detach", action="store_true")
 
-    for name in ("status", "seed", "run", "collect", "cleanup", "pipeline", "resume"):
+    for name in ("status", "seed", "run", "collect", "cleanup", "pipeline", "resume", "push"):
         p = sub.add_parser(name)
         common(p)
         if name in ("run", "pipeline", "resume"):
@@ -2161,14 +2347,15 @@ def main() -> None:
     if getattr(args, "execute", False):
         # 跑的是哪一版脚本留个痕：改了脚本之后在跑的批次不会互相误判
         print(f"[skill] 脚本指纹 {C.skill_fingerprint()}（scripts/*.py）", flush=True)
-    if command in ("run", "collect", "pipeline", "cleanup", "resume") and args.execute:
+    if command in ("run", "collect", "pipeline", "cleanup", "resume", "push") and args.execute:
         expected = {"run": "RUN", "pipeline": "PIPELINE", "collect": "COLLECT",
-                    "cleanup": "CLEANUP", "resume": "RUN"}[command]
+                    "cleanup": "CLEANUP", "resume": "RUN", "push": "PUSH"}[command]
         if args.confirm != expected:
             C.die(f"{command} --execute 需要 --confirm {expected}")
     handler = {
         "status": cmd_status, "seed": cmd_seed, "run": cmd_run, "collect": cmd_collect,
         "cleanup": cmd_cleanup, "pipeline": cmd_pipeline, "resume": cmd_resume,
+        "push": cmd_push,
     }[command]
     try:
         handler(args)

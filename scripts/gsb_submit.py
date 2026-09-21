@@ -103,6 +103,18 @@ MAX_ATTEMPTS = 5
 # 提交过程中不等质检结论，整批提完再统一等结论、统一处理返修。
 SUBMIT_INTERVAL = 5.0            # 两条建单之间的最小间隔（秒），用 --interval 调
 PROBE_FAILURES = 3               # 首条之后连续失败到这个数就停下报用户
+
+# 2026-09-21 实测：对象存储上传大约每几条就抖一次 599（SSL UNEXPECTED_EOF），
+# 一次失败就整批停的话，46 条要人工重试四轮。上传是幂等的（重传只会多一个对象），
+# 所以这里做有界重试，把传输抖动挡在统计之外。
+UPLOAD_TRIES = 4
+UPLOAD_BACKOFF = (5, 15, 30)
+# 探路那条也一样：599 是传输层抖动，不是平台拒绝，先重试几次再决定要不要停批
+PROBE_TRANSPORT_TRIES = 3
+PROBE_TRANSPORT_BACKOFF = (10, 30, 60)
+# 收口阶段「还没出结论」的记录再等几轮，别全丢给人工 sync-status
+SETTLE_RETRY_ROUNDS = 3
+SETTLE_RETRY_INTERVAL = 60.0
 SETTLE_TIMEOUT = 900.0           # 整批提完后等质检结论的上限（秒）
 SETTLE_INTERVAL = 20.0           # 等结论时的轮询间隔（秒）
 RATE_LIMIT_BACKOFF = (15, 30, 45)  # 建单撞 429 时的退避（秒）
@@ -419,10 +431,26 @@ def local_status(row: dict) -> str:
 
 
 def upload_file(api: Api, item: dict) -> tuple[int, dict]:
+    """上传轨迹或录屏，带传输层重试。
+
+    2026-09-21 实测：网关/对象存储会间歇性回 599（SSL EOF），同一条记录重传即可成功；
+    上传是幂等的，重传只会多一个对象，不影响记录指向的那一份。
+    平台明确拒绝（4xx 之类）不重试，直接返回让上层报错。
+    """
     path: Path = item["path"]
-    if item["kind"] == "video":
-        return api.request("POST", UPLOAD_PATH, multipart=((("kind", "video"),), (("file", path),)))
-    return api.request("POST", UPLOAD_PATH, multipart=((), (("file", path),)))
+    last: tuple[int, dict] = (599, {"detail": "network"})
+    for attempt in range(1, max(1, UPLOAD_TRIES) + 1):
+        if item["kind"] == "video":
+            last = api.request("POST", UPLOAD_PATH,
+                               multipart=((("kind", "video"),), (("file", path),)))
+        else:
+            last = api.request("POST", UPLOAD_PATH, multipart=((), (("file", path),)))
+        status = last[0]
+        if status == 200 or (status != 599 and status not in RETRY_STATUSES):
+            return last
+        if attempt < UPLOAD_TRIES:
+            time.sleep(UPLOAD_BACKOFF[min(attempt - 1, len(UPLOAD_BACKOFF) - 1)])
+    return last
 
 
 def apply_upload(data: dict, item: dict, payload: dict) -> None:
@@ -723,7 +751,8 @@ def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
     pending = {item["id"]: item for item in submitted if item.get("id")}
     settled: list[dict] = []
     deadline = time.time() + max(float(timeout or 0), 0)
-    while pending:
+
+    def poll_once() -> None:
         for record_id in list(pending):
             status, payload = api.request("GET", f"{COLLECTION_PATH}/{record_id}")
             if status != 200:
@@ -734,9 +763,21 @@ def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
                 settled.append({"编号": item["编号"], "id": record_id,
                                 "status": payload.get("status"),
                                 "status_label": payload.get("status_label")})
+
+    while pending:
+        poll_once()
         if not pending or time.time() >= deadline:
             break
         time.sleep(interval)
+    # 还没出结论的多等几轮：平台那边 AI 打分偶尔会漏一轮（实测出现过"模型返回的维度结构不完整"），
+    # 隔一分钟再看一次比直接甩给人工 sync-status 省事。
+    for round_index in range(1, max(0, SETTLE_RETRY_ROUNDS) + 1):
+        if not pending:
+            break
+        print(f"[submit] 还有 {len(pending)} 条没出结论，{int(SETTLE_RETRY_INTERVAL)} 秒后"
+              f"再收一轮（{round_index}/{SETTLE_RETRY_ROUNDS}）", flush=True)
+        time.sleep(SETTLE_RETRY_INTERVAL)
+        poll_once()
     settled.extend({"编号": item["编号"], "id": item["id"], "status": "NOT_SETTLED",
                     "status_label": "质检还没出结论"} for item in pending.values())
     return settled
@@ -767,11 +808,27 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     submitted: list[dict] = []
     probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
                        poll=per_row_poll, poll_timeout=poll_timeout, require_review=require_review)
+    # 599 是传输层抖动，不是平台拒绝：重试几次再决定要不要停批
+    transport_retries = 0
+    while (not probe.get("ok") and probe.get("status") == 599
+           and transport_retries < PROBE_TRANSPORT_TRIES):
+        transport_retries += 1
+        wait = PROBE_TRANSPORT_BACKOFF[min(transport_retries - 1, len(PROBE_TRANSPORT_BACKOFF) - 1)]
+        print(f"[submit] 探路撞上传输抖动（status 599），{wait} 秒后重试第 "
+              f"{transport_retries}/{PROBE_TRANSPORT_TRIES} 次", flush=True)
+        time.sleep(wait)
+        probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
+                           poll=per_row_poll, poll_timeout=poll_timeout,
+                           require_review=require_review)
+    if transport_retries:
+        probe["transport_retries"] = transport_retries
     probe["probe"] = True
     results.append(probe)
     print(json.dumps(probe, ensure_ascii=False), flush=True)
     if not probe.get("ok"):
-        return [], f"首条探路失败（stage={probe.get('stage')}），已停下，后面的记录一条都没提"
+        return [], (f"首条探路失败（stage={probe.get('stage')}"
+                    f"{'，传输抖动重试 ' + str(transport_retries) + ' 次仍失败' if transport_retries else ''}），"
+                    "已停下，后面的记录一条都没提")
     submitted.append(probe)
     last_create = time.monotonic()
     failures = 0
@@ -1045,6 +1102,9 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
             require_review: bool = True, record: dict | None = None) -> dict:
     """返修一条：锁字段原样回填，轨迹与录屏默认沿用平台上已有的那份。"""
     number = row.get("编号")
+    # 2026-09-21 踩到：改了 verify/round-1.reason.json 后直接 fix，PUT 出去的是结果表里的旧文案，
+    # 平台按旧文案判、照样打回。这里在返修前先把表行跟文件对齐一遍，并把改了哪几列报出来。
+    sync = sync_row_from_reason(parent, row)
     if record is None:
         by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
         key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
@@ -1069,6 +1129,9 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
             data[key_name] = detail[key_name]
             uploads = [u for u in uploads if u["field_key"] != key_name]
     entry = {"编号": number, "id": record["id"], "reupload": [u["field_key"] for u in uploads]}
+    if sync.get("changed"):
+        entry["同步表行"] = sync
+        print(json.dumps({"编号": number, "同步表行": sync}, ensure_ascii=False), flush=True)
     if not execute:
         return {**entry, "ok": True, "dry_run": True, "payload": data}
     for item in uploads:
@@ -1087,6 +1150,37 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
     append_journal(parent, {**entry, "stage": "fix", "id": record["id"], "status": updated.get("status")})
     return {**entry, "ok": True, "status": updated.get("status"),
             "status_label": updated.get("status_label")}
+
+
+def sync_row_from_reason(parent: Path, row: dict) -> dict:
+    """把结果表里这一行按 verify/round-1.reason.json 覆盖，返回改了哪几列。
+
+    返修时平台读的是结果表那一行（提交脚本从表里组装 payload），
+    所以改完 reason.json 必须先覆盖表行，否则 PUT 出去还是旧文案。
+    """
+    folder = str(row.get("子文件夹名称") or "")
+    if not folder:
+        return {"changed": False, "说明": "表行没有子文件夹名称，跳过同步"}
+    reason_path = C.task_paths(parent, folder)["verify"] / "round-1.reason.json"
+    reason = C.read_json(reason_path, {}) or {}
+    if not reason:
+        return {"changed": False, "说明": "没有 reason.json，按表里的值走"}
+    pairs = (("GSB 结论", "结论"), ("GSB 理由", "理由"), ("备注", "备注"))
+    changed = [column for column, key in pairs
+               if str(row.get(column, "") or "") != str(reason.get(key, "") or "")]
+    if not changed:
+        return {"changed": False}
+    number = row.get("编号")
+    outcome = R.append_ready(parent, [int(number)], execute=True, overwrite=True)
+    if int(number) not in [int(item) for item in outcome.get("appended", [])]:
+        return {"changed": False, "覆盖失败": outcome.get("skipped", []),
+                "说明": "reason.json 没能过写表闸门，先修好再返修"}
+    fresh = next((item for item in R.load_rows(parent)
+                  if str(item.get("编号")) == str(number)), None)
+    if fresh:
+        row.update(fresh)
+    return {"changed": True, "覆盖的列": changed,
+            "说明": "表里原来是旧文案，已按 reason.json 覆盖"}
 
 
 def cmd_fix(args) -> None:

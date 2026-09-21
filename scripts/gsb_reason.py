@@ -148,6 +148,30 @@ FILE_EVIDENCE_RE = re.compile(
 FILE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:文件|源文件)")
 CASE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:场景|用例|测试用例)")
 
+# 验证结论对账（2026-09-21 平台实测 G6）：写"一次通过"这种话，就得真是第一次跑通。
+# 那批数据里 B 的脚本第一遍是 Exit code 1，理由却写成"一次通过"，
+# 平台拿轨迹逐条核出来打回；下面这组常量把这个核对提前到本地。
+FIRST_TRY_CLAIMS = re.compile(
+    r"一次通过|一次就过|一次过|一遍过|一遍通过|首跑即通|首次就通过|一次跑通|直接跑通|"
+    r"第一次就(?:通过|跑通)|没有返工|一气呵成")
+# 哪些命令算"验证命令"：测试、类型检查、构建，以及项目里自写的校验脚本。
+# 2026-09-21 实测：模型常把脚本写成 heredoc 再跑（`cat > test-xxx.js <<'EOF' … EOF`），
+# 命令原文按 200 字截断后看不到尾部的 node 调用，所以文件名形态也要认。
+VERIFY_COMMAND_RE = re.compile(
+    r"\b(pytest|vitest|jest|tsc|eslint|ruff|mypy|pyright|go\s+test|cargo\s+test|"
+    r"npm\s+(run\s+)?test|npm\s+run\s+build|vite\s+build|next\s+build|go\s+build|"
+    r"cargo\s+build|make|node|bash|python3?|npx|curl)\b"
+    r"|\b(?:test|check|verify|spec|mock)[\w.-]*\.(?:js|mjs|cjs|ts|tsx|py|sh|rb|go|java)\b",
+    re.IGNORECASE)
+
+# 过程段（2026-09-21 平台实测 G5：过程与产物未同时覆盖）：
+# 只写"改了哪些文件、补了几份测试"不算过程，要能看出在哪一步触发、做了什么、后果是什么。
+PROCESS_PATTERNS = [
+    re.compile(r"(先|起初|一开始|最初|头一遍)[^。；]{2,}(再|然后|之后|接着|随后|才|最后)"),
+    re.compile(r"(第一遍|第二遍|改完|修完|改到|试到|跑到|收尾|返工|重跑|重新跑|重试|"
+               r"卡在|卡了|撞上|退回|反复|折腾|绕回)"),
+]
+
 CN_NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
               "七": 7, "八": 8, "九": 9, "十": 10}
 
@@ -332,8 +356,13 @@ def split_sentences(text: str) -> list[str]:
     return [part.strip() for part in re.split(r"[。；\n]", str(text)) if part.strip()]
 
 
-def review_by_rules(text: str, blob: str) -> list[dict]:
-    """规则模式：第一人称、核对与走查动作、验收口径、素材外的具体对象。"""
+def review_by_rules(text: str, blob: str, facts: dict | None = None) -> list[dict]:
+    """规则模式：第一人称、核对与走查动作、验收口径、素材外的具体对象。
+
+    2026-09-21 补两条：验证结论与轨迹对不对得上（平台 G6，硬拦）、整段有没有过程描述
+    （平台 G5，**只记「提示」不拦**——46 条已通过平台的记录里有 18 条是这种写法，
+    平台只打回了其中 1 条，拿它拦会大面积误伤）。
+    """
     rows = []
     sentences = split_sentences(text)
     for index, sentence in enumerate(sentences, start=1):
@@ -354,8 +383,17 @@ def review_by_rules(text: str, blob: str) -> list[dict]:
                           if not token_in_anchors(token, blob)})
         if missing:
             reasons.append("素材里找不到出处: " + "、".join(missing[:3]))
+        if facts:
+            reasons.extend(verification_claim_problems(sentence, facts))
         rows.append({"序": index, "句": sentence, "判定": "可疑" if reasons else "通过",
                      "原因": "；".join(reasons)})
+    if not any(pattern.search(text) for pattern in PROCESS_PATTERNS):
+        rows.append({
+            "序": 0, "句": "(整段)",
+            "判定": "提示",
+            "原因": "整段没有过程层面的描述：要写清在哪一步触发、两边各自做了什么、"
+                    "造成什么后果（平台按 G5·理由不合格 有可能会打回）",
+        })
     return rows
 
 
@@ -372,6 +410,9 @@ REVIEW_PROMPT = """你在复核一条 GSB pair-wise 对比理由有没有越界�
 - 容器、镜像、挂载、网关这类跑题环境词；
 - 工具调用次数、失败次数、事件条数、token、session id 这类机械统计；
 - 素材里找不到出处的具体文件名、命令或报错。
+- 验证结论和轨迹对不上：写某一侧"一次通过、一遍过"，但那一侧的验证命令第一次是报错退出的；
+- 整段**完全没有**过程或验证层面的描述（通篇只有静态的产物差异、连一句"哪一步触发、
+  跑通了什么、卡在哪"都没有）；
 - 讲初始环境问题：项目原本就有的缺陷、自带的坏路径、装不上的依赖、原有功能就不支持
   （本来、原有、原先、初始版本、之前就、老问题这类词配上缺失、报错、卡住、打不开这类字眼）；
 - 开头用这条、这一条、这道题、该题、此题、本题、这个问题指代题目；
@@ -458,8 +499,9 @@ def review_record(parent: Path, folder: str, *, use_llm: bool = False, key_file=
         if rows:
             mode = "llm"
     if not rows:
-        rows = review_by_rules(text, blob)
-    suspicious = [row for row in rows if row["判定"] != "通过"]
+        rows = review_by_rules(text, blob, load_facts(parent, folder))
+    # 「提示」不计入可疑句数：整段过程覆盖这条只提醒，不拦住写入与提交。
+    suspicious = [row for row in rows if row["判定"] not in ("通过", "提示")]
     return {
         "编号": load_facts(parent, folder).get("编号"),
         "folder": folder,
@@ -545,6 +587,11 @@ def cmd_brief(args) -> None:
                 "报错原文、代码标识与结论枚举 Same 保留原样",
                 "每个数字与结论都要能在事实卡或产物里找到出处；"
                 "说某一侧跑过某条验证命令，那一侧的轨迹里必须真有这条命令且跑通了",
+                "验证结论要和轨迹对得上：某一侧那条验证第一次是报错退出的，就不许写成"
+                "一次通过、一遍过（平台按 G6·理由与轨迹不符 会拿轨迹逐条核）；"
+                "下面「验证过程」写清了每侧第几次才跑通，照它写",
+                "必须有一段过程层面的描述：在哪一步触发、两边各自做了什么、造成什么后果；"
+                "只列改了哪些文件、补了几份测试会被平台按 G5·理由不合格 打回",
                 "在 reason.json 里写明 依据 字段，取值是下面这些锚点编号；理由里出现的文件名"
                 "与命令必须能在引用的锚点里找到，check 会逐条核",
                 "写完先跑 gsb_reason.py check，再跑 gsb_reason.py review 做逐句复核，"
@@ -562,6 +609,7 @@ def cmd_brief(args) -> None:
                 "先把用户看到的变化说清楚，过程只留一到两句；500 字装不下时删过程，"
                 "不删差异。写法细节见 references/gsb-reason.md。"
             ),
+            "验证过程": {side: verification_digest(facts, side) for side in C.SIDES} if facts else {},
             "可用锚点": {key: str((value or {}).get("text", ""))[:300]
                        for key, value in sorted(anchors.items())},
             "正反例": {
@@ -882,7 +930,77 @@ def consistency_problems(text: str, facts: dict) -> list[str]:
         if not any(token.lower() in json.dumps(facts.get(side, {}), ensure_ascii=False).lower()
                    for side in C.SIDES):
             problems.append(f"引用了报错 {token}，但两侧的证据里都找不到，先核对原文")
+
+    # 5) "一次通过"这类结论要和轨迹第一次执行对得上（平台 G6 就是这么核的）
+    problems.extend(verification_claim_problems(text, facts))
     return problems
+
+
+def _verification_commands(facts: dict, side: str, names: set[str]) -> list[dict]:
+    """这一侧轨迹里的验证命令；句子里点了脚本名就按脚本名挑，否则按验证命令挑。"""
+    commands = _side_commands(facts, side)
+    if names:
+        matched = [cmd for cmd in commands
+                   if any(name in str(cmd.get("command") or "") for name in names)]
+        if matched:
+            return matched
+    return [cmd for cmd in commands
+            if VERIFY_COMMAND_RE.search(str(cmd.get("command") or ""))]
+
+
+def verification_claim_problems(text: str, facts: dict) -> list[str]:
+    """说某侧"一次通过"时，那一侧轨迹里第一次跑这条验证必须是成功的。
+
+    2026-09-21 实测：理由写"B 的 test-mock.js 一次通过"，可轨迹里第一次是
+    Exit code 1，改了几轮才跑通，平台按 G6 打回。这里提前拦下来。
+    """
+    problems: list[str] = []
+    if not facts:
+        return problems
+    for clause, sides in _attributed_clauses(text):
+        if not FIRST_TRY_CLAIMS.search(clause) or not sides:
+            continue
+        names = {Path(path).name for path in FILE_EVIDENCE_RE.findall(clause)}
+        for side in sorted(sides):
+            matched = _verification_commands(facts, side, names)
+            if not matched:
+                problems.append(
+                    f"说 {side} 一次通过，但 {side} 的轨迹里找不到对应的验证命令，"
+                    "先把这句话改回能核对的写法"
+                )
+                continue
+            first = matched[0]
+            failed = bool(first.get("is_error")) or first.get("exit_code") not in (0, None)
+            if not failed:
+                continue
+            first_ok = next((index for index, cmd in enumerate(matched, start=1)
+                             if not cmd.get("is_error") and cmd.get("exit_code") in (0, None)), None)
+            detail = f"第 {first_ok} 次才跑通" if first_ok else "后面也没见跑通"
+            problems.append(
+                f"说 {side} 一次通过，但 {side} 轨迹里第一次跑这条验证就报错退出"
+                f"（{detail}），按轨迹改成先失败后修正的写法"
+            )
+    return problems
+
+
+def verification_digest(facts: dict, side: str) -> dict:
+    """brief 用：这一侧验证命令的首次结果与返工次数，写理由时照抄事实。"""
+    commands = _verification_commands(facts, side, set())
+    rows = [{"命令": str(cmd.get("command") or "")[:120],
+             "退出码": cmd.get("exit_code"),
+             "报错退出": bool(cmd.get("is_error"))}
+            for cmd in commands]
+    first_ok = next((index for index, cmd in enumerate(commands, start=1)
+                     if not cmd.get("is_error") and cmd.get("exit_code") in (0, None)), None)
+    failed_first = bool(commands) and (bool(commands[0].get("is_error"))
+                                       or commands[0].get("exit_code") not in (0, None))
+    return {
+        "命令": rows[:8],
+        "首次成功是第几条": first_ok,
+        "第一次就失败": failed_first,
+        "写法": ("第一次就报错退出过，不许写一次通过；按轨迹写成先失败后修正"
+                 if failed_first else "第一次就是成功的"),
+    }
 
 
 def _as_int(text: str) -> int | None:
@@ -1177,6 +1295,20 @@ def unattributed_claim_warnings(text: str, facts: dict) -> list[str]:
     return out
 
 
+def process_cover_hint(text: str) -> list[str]:
+    """整段过程覆盖的软提示：只提醒，不拦。
+
+    2026-09-21 标定：拿 cc-01685 + cc-01709 共 46 条**平台已通过**的理由回测，这种
+    「只讲产物差异、不铺过程叙事」的写法有 18 条，平台只打回了其中 1 条（cc-01685 #3），
+    而那条偏偏能匹配到过程词。也就是说这条判据既漏真案例、又大面积误伤，不能当闸门，
+    只在 `check` 里提示，写文案时按 `brief` 的「验证过程」把过程补一句。
+    """
+    if any(pattern.search(text) for pattern in PROCESS_PATTERNS):
+        return []
+    return ["整段看不出过程层面的描述（在哪一步触发、两边各自做了什么、造成什么后果）；"
+            "平台按 G5·理由不合格 偶尔会打回，建议补一句过程，只列文件与测试会显得薄"]
+
+
 def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[str]:
     """提示级问题：不拦，但打印出来让人核。"""
     text = str(reason.get("理由", ""))
@@ -1184,10 +1316,17 @@ def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[s
         # 冻结记录：风格问题也只提示
         style = check_one(text, str(reason.get("结论", "")))
         style.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
+        style.extend(process_cover_hint(text))
         return [f"已提交冻结，只提示：{item}" for item in style]
     out = dependency_network_soft(text)
+    out.extend(process_cover_hint(text))
     if facts and not freshness_problem(parent, folder, facts):
         out.extend(unattributed_claim_warnings(text, facts))
+        for side in C.SIDES:
+            digest = verification_digest(facts, side)
+            if digest.get("第一次就失败"):
+                out.append(f"{side} 的验证命令第一次没跑通（{digest.get('写法')}），"
+                           "核对一下理由里这句是不是写成了通过")
     return out
 
 
@@ -1387,6 +1526,8 @@ def cmd_review(args) -> None:
             "可疑句数": record["可疑句数"],
             "可疑句": [f"{row['序']}. {row['句'][:50]} -> {row['原因'][:90]}"
                      for row in record["句子"] if row["判定"] != "通过"][:8],
+            "提示": [f"{row['句'][:50]} -> {row['原因'][:90]}"
+                    for row in record["句子"] if row["判定"] == "提示"][:4],
             "模型复核备注": record["模型复核备注"],
         })
     clean = [row["编号"] for row in results if not row["可疑句数"]]

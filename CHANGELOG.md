@@ -1,5 +1,44 @@
 # 变更记录
 
+## 2026-09-21 理由闸门补 G5/G6 子判据、提交链路抗传输抖动
+
+cc-01685 + cc-01709 共 46 条提交平台后被打回 3 次，逐个查了平台的原话与轨迹：
+两次是**理由本身**的毛病（不是数据错），一次是**平台侧打分漏了一轮**。把前两类提前到
+本地拦，后一类用收口重试兜住；提交过程的 599 用重传挡掉。
+
+- **G6·验证结论与轨迹不符**：理由写「B 的 test-mock.js 一次通过」，平台读轨迹发现那句
+  命令第一次是 `Exit code 1`、改了几轮才跑通，直接打回。`gsb_reason.py` 新增
+  `FIRST_TRY_CLAIMS`（一次通过 / 一遍过 / 没有返工 …）与 `verification_claim_problems()`：
+  句子里说某侧一次通过时，按句子里点到的脚本名或验证命令（`VERIFY_COMMAND_RE`：
+  pytest / tsc / npm test / go test / node / bash …）去那一侧轨迹里找首次结果，
+  第一次是报错退出就拦下，并报出「第 N 次才跑通」。接进 `check`、`review` 逐句复核与
+  `consistency_problems()`。
+- **G5·过程与产物未同时覆盖**：只写「改了哪些文件、补了几份测试」会被判不合格。
+  新增 `PROCESS_PATTERNS` 过程段判据（先/起初/第一遍/卡在/返工/重跑 …），但**只做提示、
+  不做闸门**：拿这 46 条**平台已通过**的理由回测，这种写法有 18 条（39%），平台只打回了
+  其中 1 条，而那条偏偏能匹配到过程词——判据既漏真案例又大面积误伤，拿去拦会把 39% 的
+  合格理由拦下来。现在的分工是：`check` 出提示、`review` 记一条「提示」（不计入可疑句数、
+  不挡写入与提交），预防靠 `brief` 新增的「验证过程」字段（每侧验证命令的首次结果、第几次
+  跑通、该侧该怎么写）与写前必读的两条口径。
+- **平台 AI 打分偶尔漏一轮**：打回理由原话是「理由 AI 化打分未完成……模型返回的维度结构不完整」，
+  同一条内容重跑即通过，属于波动。`settle_submissions()` 拆出 `poll_once()`，超时后再隔
+  60 秒收 3 轮（`SETTLE_RETRY_ROUNDS` / `SETTLE_RETRY_INTERVAL`），不直接甩给人工。
+- **提交链路抗传输抖动**：这一批上传轨迹/录屏共撞 23 次 `status 599 / SSL UNEXPECTED_EOF`，
+  一次失败就整批停，46 条要靠人工分块补提四轮。`upload_file()` 改成有界重传
+  （`UPLOAD_TRIES=4`，退避 5/15/30 秒，平台明确拒绝的 4xx 不重试）；探路那条撞 599
+  先退避重试 3 次（10/30/60 秒）再决定要不要停批。
+- **返修前先把结果表行跟 reason.json 对齐**：改了 `verify/round-1.reason.json` 直接 `fix`，
+  PUT 出去还是表里的旧文案，平台按旧文案判、照样打回。新增
+  `sync_row_from_reason()`，`fix_one()` 开头按 reason.json 覆盖那一行并把改了哪几列写进输出。
+- 文档：`references/solo-qa-gsb-submit-api.md` 的 G5/G6 子判据表补全，新增
+  「2026-09-21 三条实测口径」；`references/gsb-reason.md` 的 facts 对账清单补两条；
+  `SKILL.md` 硬规则表理由口径一行与「一条数据的节拍」第 5 步同步。
+- 回测（拿本批 46 条已通过平台的理由跑新判据）：G6 命中 0 条（不误伤），
+  G5 过程提示 18 条（只提示）；两个项目 `gsb_reason.py check` 都还是 `ok: true`。
+- 自测：`python3 -m pytest tests -q` 198 passed；新增
+  `test_verification_claim_gate_flags_first_try_wording`、
+  `test_process_cover_is_hint_not_gate`。
+
 ## 2026-09-21 默认并发从 6 改成 2（按实测稳定档）
 
 阶梯压测（流式真实生成、一次约 200 字输出，一次带载一次空载）两次都指向同一个结论：
@@ -490,6 +529,23 @@ cc-02051，只能在项目里手写 bash supervisor 轮着起 `pipeline`——20
 - `gsb_submit.py preview/submit` 走同一套本地闸门，没过的记录不建单。
 - `gsb_reason.py todo --execute` 把待办分三类：缺理由 / 事实卡过期 / 被闸门拦下。
 - runner 每次 `--execute` 在日志开头打脚本指纹，`heartbeat.json` 与批次结果里也带一份。
+
+## 2026-09-21 容器现场清理与延迟推送
+
+- **每轮起跑前清容器现场**：容器按侧复用，上一轮的会话轨迹与 `/tmp` 会留下，模型有
+  `Bash` 与 `Read`，翻 `/home/node/.claude/projects/-workspace` 就能读到上一轮思路。
+  `gsb_runner.launch_side()` 现在先调 `C.clear_container_run_artifacts()`，清掉
+  `projects` / `shell-snapshots` / `todos` / `/tmp` 里的内容，只留
+  `/home/node/.claude.json` 等 harness 配置；清不干净会打日志（不拦这一轮）。
+- **两侧都落地才推远端**：A、B 是同一仓库里的公开分支、容器能匿名访问 GitHub，
+  "谁先跑完谁先推"会让还在跑的对侧 `git ls-remote` 读到先完成那侧的答案。
+  现在 `commit_side()` 只落本地提交（状态 `ready`），`flush_task_push()` 在对侧也是
+  `ready`/`pushed` 时把两侧一起推；`run` / `resume` 都不再把 `ready` 当待补，
+  守护脚本把它算作已完成，并在报告里单列"等对侧一起推"的条目。
+  对侧已废掉时用 `gsb_runner.py push --execute --confirm PUSH` 显式放行。
+- 提交阶段失败改判 `commit_failed`（归 model 类重跑），不再走没有意义的推送重试。
+- 顺带：`side_paths()` 提供 `state` 路径；`DownstreamRunner.note_pushed()` 会读对侧
+  `state.json`，保证对侧是在别的进程里推的条目也能排进录屏与事实卡。
 
 ## 2026-09-18 证据锚点与逐句复核
 

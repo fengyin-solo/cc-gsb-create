@@ -58,6 +58,10 @@ def test_docs_match_code_constants() -> None:
     assert f"{REC.STARTUP_WAIT_SECONDS} 秒" in recording_doc
     assert f"{REC.TOTAL_MAX} 秒" in recording_doc
     assert "脚本指纹" in (SKILL / "references" / "run-and-retry.md").read_text(encoding="utf-8")
+    # 理由闸门的两条新子判据（G6 验证结论对账、G5 过程覆盖）文档与脚本要对得上
+    assert "验证过程" in skill
+    assert "一次通过" in reason_doc and "过程与产物未同时覆盖" in reason_doc
+    assert "过程与产物未同时覆盖" in submit_doc
 
 
 def test_docs_pin_current_image_and_gateway() -> None:
@@ -502,6 +506,52 @@ def test_ensure_container_replaces_container_from_another_image(
     monkeypatch.setattr(C, "container_image_id", lambda name: "sha256:new")
     assert C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")["action"] == "already_running"
     assert calls["removed"] == []
+
+
+def test_clear_container_run_artifacts_wipes_previous_round(monkeypatch) -> None:
+    """容器按侧复用，起跑前必须清掉上一轮的会话现场与 /tmp。
+
+    2026-09-20 实测：跑过两轮的侧，容器里留着上一轮的
+    `/home/node/.claude/projects/-workspace/<旧 session>.jsonl`，收轨迹时被整目录拷出来。
+    模型下一轮有 Bash 与 Read，主动翻就能读到上一轮的思路，所以要清干净；
+    但 harness 自己的配置（/home/node/.claude.json 与 .claude 目录本身）不能动。
+    """
+    commands: list[list[str]] = []
+    monkeypatch.setattr(C, "container_exists", lambda name: True)
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(cmd)
+        if cmd[:2] == ["docker", "exec"]:
+            stdout = "\n".join(f"LEFTOVER:{path}:0" for path in C.CONTAINER_RUN_ARTIFACT_DIRS)
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(C, "run_command", fake_run)
+    out = C.clear_container_run_artifacts("x-A")
+
+    assert out["cleared"] is True
+    assert out["leftover"] == []
+    script = commands[-1][-1]
+    assert "/home/node/.claude/projects" in script
+    assert "/home/node/.claude/shell-snapshots" in script
+    assert "/tmp" in script
+    # 配置不能被清：删了会退回未初始化状态
+    assert ".claude.json" not in script
+    assert "/home/node/.claude/*" not in script
+
+
+def test_clear_container_run_artifacts_reports_leftover(monkeypatch) -> None:
+    """清不掉的内容要报出来，但不拦这一轮。"""
+    monkeypatch.setattr(C, "container_exists", lambda name: True)
+
+    def fake_run(cmd, **_kwargs):
+        stdout = "LEFTOVER:/tmp:2\nLEFTOVER:/home/node/.claude/projects:0\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    monkeypatch.setattr(C, "run_command", fake_run)
+    out = C.clear_container_run_artifacts("x-A")
+
+    assert out["leftover"] == ["/tmp（剩 2 项）"]
 
 
 def test_row_validation_blocks_recording_reason_and_note(tmp_path: Path) -> None:
@@ -2552,6 +2602,40 @@ def test_review_rules_and_gate(tmp_path: Path) -> None:
     assert R.review_problems(parent, folder) == []
 
 
+def test_verification_claim_gate_flags_first_try_wording(tmp_path: Path) -> None:
+    """G6 实测口径（cc-01709 #12）：写"一次通过"，那一侧轨迹里第一次就得真是跑通的。"""
+    parent = _build_fake_parent(tmp_path)
+    facts = R.load_facts(parent, "99000031-codegen-1")
+    facts["B"].setdefault("trace_summary", {})["commands"] = [
+        {"command": "node /tmp/test-mock.js", "exit_code": 1, "is_error": True},
+        {"command": "node /tmp/test-mock.js", "exit_code": 0, "is_error": False},
+    ]
+    assert R.verification_digest(facts, "B")["第一次就失败"] is True
+    problems = R.verification_claim_problems(
+        "两边都写了脚本核对：B 的 test-mock.js 一次通过，二十项断言全过。", facts)
+    assert any("第一次跑这条验证就报错退出" in item for item in problems)
+    # 照轨迹写成"先失败后修正"就不拦
+    assert R.verification_claim_problems(
+        "两边都写了脚本核对：B 的 test-mock.js 第一遍停在断言上，改完重跑才全过。", facts) == []
+
+
+def test_process_cover_is_hint_not_gate(tmp_path: Path) -> None:
+    """G5 过程覆盖只提示不拦：46 条平台已通过的理由里 18 条是这种写法，只打回了 1 条。"""
+    text = ("收藏总览这一块两边按同一思路做：卡片数据从消息列表派生，不另存一份，"
+            "计数与列表不会对不上；三项统计都能点，点了会滚到对应位置，没有消息时给空态说明。"
+            "差别在停顿信息放在哪。B 把停止原因与所处阶段写在消息上，页面重新进入以后"
+            "仍然能看出上次停在哪一步；A 用一张只活在内存里的中断表，重新进入后表就空了，"
+            "只能看到这条回复失败。整体上 B 更好。")
+    # 没有过程层面描述：不产生拦下的问题，只给提示
+    assert not any("过程层面" in item for item in R.check_one(text, "B 更好"))
+    assert R.process_cover_hint(text)
+    rows = R.review_by_rules(text, "", None)
+    hint = [row for row in rows if row["判定"] == "提示"]
+    assert hint and not [row for row in rows if row["判定"] not in ("通过", "提示")]
+    # 有过程描述就不提示
+    assert R.process_cover_hint("A 第一遍没跑通，改完重跑才全过。") == []
+
+
 def test_validate_row_requires_review(tmp_path: Path) -> None:
     parent = _build_fake_parent(tmp_path)
     task = C.select_tasks(parent, [1])[0]
@@ -2774,6 +2858,142 @@ def test_parallel_above_gateway_ceiling_is_refused(tmp_path: Path, monkeypatch) 
         RUN.cmd_run(args)
 
 
+def test_commit_side_marks_ready_without_pushing(tmp_path: Path, monkeypatch) -> None:
+    """单侧跑完只落本地提交（状态 ready），不抢先推到远端。
+
+    远端分支是同一仓库里的公开分支，容器又能匿名访问 GitHub：谁先跑完谁先推，
+    还在跑的对面那侧就能 `git ls-remote` 读到先完成那侧的答案。所以提交与推送要拆开。
+    """
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    saved: list[dict] = []
+    pushes: list[str] = []
+
+    monkeypatch.setattr(RUN.C, "load_manifest",
+                        lambda p: {"base_commit": "b" * 40,
+                                   "tasks": [{"folder": "t1", "repo_url": "https://x/t1"}]})
+    monkeypatch.setattr(RUN.C, "git_status", lambda ws: "M frontend-admin/src/App.tsx")
+    monkeypatch.setattr(RUN.C, "is_artifact_path", lambda line: False)
+    monkeypatch.setattr(RUN.C, "git",
+                        lambda ws, *a, **kw: ("frontend-admin/src/App.tsx"
+                                              if "diff" in a else ""))
+    monkeypatch.setattr(RUN.C, "git_head", lambda ws: "c" * 40)
+    monkeypatch.setattr(RUN.C, "git_parent", lambda sha, ws: "b" * 40)
+    monkeypatch.setattr(RUN.C, "artifact_limits", lambda: (200, 50 * 1048576))
+    monkeypatch.setattr(RUN, "save_side_state",
+                        lambda p, f, s, patch: (saved.append(patch), patch)[1])
+    monkeypatch.setattr(RUN, "push_head",
+                        lambda *a, **kw: (pushes.append("push"),
+                                          {"ok": True, "remote_sha": "c" * 40})[1])
+
+    out = RUN.commit_side(parent, tasks[0], "A", execute=True)
+
+    assert out["ok"] is True
+    assert saved and saved[-1]["status"] == "ready"
+    assert "pushed_at" not in saved[-1]
+    assert pushes == []
+
+
+def _stub_flush_deps(monkeypatch, states: dict) -> list[str]:
+    monkeypatch.setattr(RUN, "load_side_state",
+                        lambda parent, folder, side: {"status": states.get(side, "未跑")})
+    pushes: list[str] = []
+    monkeypatch.setattr(RUN, "push_side",
+                        lambda parent, task, side, **kw: (
+                            pushes.append(side),
+                            {"folder": task["子文件夹名称"], "side": side, "ok": True,
+                             "commit": "c" * 40, "permalink": "u"})[1])
+    return pushes
+
+
+def test_flush_task_push_waits_until_both_sides_landed(tmp_path: Path,
+                                                       monkeypatch) -> None:
+    """对侧还没落地就不推：这一侧挂 ready 等它。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    pushes = _stub_flush_deps(monkeypatch, {"A": "ready", "B": "running"})
+
+    assert RUN.flush_task_push(parent, tasks[0], execute=True) == []
+    assert pushes == []
+
+
+def test_flush_task_push_pushes_both_when_second_side_lands(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    """两侧都落地：一次把两侧都推上去。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    pushes = _stub_flush_deps(monkeypatch, {"A": "ready", "B": "ready"})
+
+    out = RUN.flush_task_push(parent, tasks[0], execute=True)
+
+    assert [item["side"] for item in out] == ["A", "B"]
+    assert pushes == ["A", "B"]
+
+
+def test_flush_task_push_force_allows_single_side(tmp_path: Path, monkeypatch) -> None:
+    """对侧已经废掉时，人工显式放行可以只推这一侧。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    pushes = _stub_flush_deps(monkeypatch, {"A": "ready", "B": "deferred"})
+
+    out = RUN.flush_task_push(parent, tasks[0], execute=True, force=True)
+
+    assert [item["side"] for item in out] == ["A"]
+    assert pushes == ["A"]
+
+
+def test_run_attempt_marks_side_ready_when_peer_still_running(tmp_path: Path,
+                                                              monkeypatch) -> None:
+    """先跑完的一侧判 ready（ok=True 不重跑），推留给对侧落地那一刻。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    monkeypatch.setattr(RUN.C, "require_key_file", lambda text: Path("/dev/null"))
+    monkeypatch.setattr(RUN.C, "load_manifest", lambda p: {"base_commit": "0" * 40, "tasks": []})
+    monkeypatch.setattr(RUN.C, "seed_workspace", lambda *a, **kw: {"head": "0" * 40})
+    monkeypatch.setattr(RUN, "launch_side",
+                        lambda *a, **kw: {"started": True, "launched_at": time.time()})
+    monkeypatch.setattr(RUN, "wait_side", lambda *a, **kw: {"exit_code": 0, "progress": {}})
+    monkeypatch.setattr(RUN, "collect_side", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(RUN, "commit_side",
+                        lambda *a, **kw: {"ok": True, "commit": "c" * 40})
+    monkeypatch.setattr(RUN, "flush_task_push", lambda *a, **kw: [])
+
+    record = RUN.run_attempt(parent, tasks[0], "A", _fake_args(), 1,
+                             post=True, timeout=60)
+
+    assert record["ok"] is True
+    assert record["verdict"] == "ready"
+    assert record["commit"] == "c" * 40
+    assert record.get("pushed_sides") == []
+
+
+def test_push_mode_respects_deferred_push(tmp_path: Path, monkeypatch) -> None:
+    """重推这条路也走"两侧都落地才推"：对侧还在跑时判 ready，不单侧推。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    monkeypatch.setattr(RUN, "flush_task_push", lambda *a, **kw: [])
+    monkeypatch.setattr(RUN, "load_side_state", lambda p, f, s: {"status": "ready"})
+
+    record = RUN.run_attempt(parent, tasks[0], "A", _fake_args(), 1,
+                             post=True, timeout=60, mode="push")
+
+    assert record["ok"] is True
+    assert record["verdict"] == "ready"
+    assert record["pushed_sides"] == []
+
+
+def test_commit_failure_reruns_model_instead_of_retrying_push() -> None:
+    """提交失败（产物过大、父提交不对）重推没意义，要归到 model 类重跑。"""
+    kind, _fingerprint = RUN.classify_failure({"verdict": "commit_failed"}, {}, "")
+
+    assert kind == "model"
+
+
+def test_note_pushed_counts_peer_already_pushed_on_disk(tmp_path: Path) -> None:
+    """对侧是早先（别的进程）推上去的，也要能凑齐两侧排进下游队列。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    C.write_json(parent / "t1" / "runs" / "B" / "state.json", {"status": "pushed"})
+    runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args())
+
+    runner.note_pushed("t1", "A")
+
+    assert "t1" in runner._queued
+
+
 def test_run_attempt_returns_slot_before_push(tmp_path: Path, monkeypatch) -> None:
     """模型跑完就还槽位：收轨迹与推送不再占 claude 的并发。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
@@ -2795,11 +3015,17 @@ def test_run_attempt_returns_slot_before_push(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setattr(RUN, "collect_side", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(RUN, "save_side_state", lambda *a, **kw: {})
 
-    def fake_push(*a, **kw):
-        seen["during_push"] = slots.in_use
-        return {"ok": True, "commit": "c" * 40, "permalink": "u"}
+    # 现在收尾是"提交到本地 + 两侧都落地才一起推"，所以桩要打在 commit_side 与
+    # flush_task_push 上，看的是"推送阶段槽位已经还掉了"。
+    monkeypatch.setattr(RUN, "commit_side",
+                        lambda *a, **kw: {"ok": True, "commit": "c" * 40})
 
-    monkeypatch.setattr(RUN, "commit_and_push", fake_push)
+    def fake_flush(*a, **kw):
+        seen["during_push"] = slots.in_use
+        return [{"folder": "t1", "side": "A", "ok": True,
+                 "commit": "c" * 40, "permalink": "u"}]
+
+    monkeypatch.setattr(RUN, "flush_task_push", fake_flush)
 
     record = RUN.run_attempt(parent, tasks[0], "A", _fake_args(), 1,
                              post=True, timeout=60, slots=slots)

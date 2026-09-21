@@ -1,13 +1,14 @@
 ---
 name: cc-gsb-create
-description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，跑完把 A/B 产物分别提交推送到固定分支、校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
+description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前清掉容器里上一轮的会话现场，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
 ---
 
 # CC GSB Pair-wise 数据生产
 
 一条数据 = 一道题跑两次。A、B 用同一个提示词、同一个 Harness 与版本、同一台机器，
-两个会话都只跑首轮，不做任何追加交互，也不存在修复轮。跑完把两次产物分别提交推送到
-A、B 两条固定分支，各录一段 720p 90 秒以内的运行录屏，再从过程与产物两方面判断哪一次更好，
+两个会话都只跑首轮，不做任何追加交互，也不存在修复轮。两侧都跑完以后，把两次产物一起
+提交推送到 A、B 两条固定分支（单侧先落地只算 `ready`，见下），各录一段 720p 90 秒以内的运行录屏，
+再从过程与产物两方面判断哪一次更好，
 写成 GSB 结论与理由，最后落进父目录的本地结果表。
 
 出题、建仓库、建 A/B 分支、生成提示词由 `$gsb-prompt-create` 完成，本 skill 从跑开始。
@@ -62,7 +63,7 @@ python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
 # 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
 python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
-# 3) 收轨迹 + 校验 + 提交推送，谁先跑完先收谁
+# 3) 收轨迹 + 校验 + 提交到本地（状态 ready）；两侧都落地后才一起推
 python3 scripts/gsb_runner.py collect --parent "$PARENT" --range 1-21 --execute
 
 # 4) 录屏：先体检，再录无窗口 PTY 启动段 + 页面功能段，720p、90 秒以内
@@ -80,6 +81,8 @@ python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
 # {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
 # 理由开头直接从两边产物的差异写起（不要用这条、这道题指代题目），收尾写比较结果
 # （整体上 A 更好这类说法，不写所以给 A）；初始环境问题一条都不写
+# brief 会额外给出每侧的「验证过程」（验证命令首次退出与第几次才跑通），照它写：
+# 某侧第一次是报错退出的，就不许写「一次通过」，要写成先失败后修正
 # Same 只做兜底：先按需求覆盖 / 可运行性 / 改动质量 / 过程四个角度逐条找可证差异，
 # 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
@@ -104,8 +107,8 @@ python3 scripts/gsb_result.py validate --parent "$PARENT"
 python3 scripts/gsb_preview.py run --parent "$PARENT" --port 8899 --detach
 ```
 
-批量用一条流水线，它把跑题、收轨迹、推送、录屏、事实卡串起来，谁先跑完谁先走完自己那一条，
-跑完的条目立刻进下游队列录屏取证，不等最后一条：
+批量用一条流水线，它把跑题、收轨迹、推送、录屏、事实卡串起来，谁先跑完谁先收轨迹、先落
+本地提交（状态 `ready`）；两侧都落地后一起推送，紧接着进下游队列录屏取证，不等最后一条：
 
 ```bash
 python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
@@ -290,7 +293,9 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
 | 同提示词 / 同 Harness | `gsb_runner.py` run、`gsb_result.py` validate | 提示词逐字取自工作簿同一行；跑题镜像 `adminfather/benzhi-claude-code2:20260919`（多架构，Intel 与 Apple 同一镜像名）与宿主机安装无关，网关 `https://llm2.jzxhnh.com`、模型与 Git 都在镜像里；起跑时记下镜像 tag／ID／摘要与容器里 `claude --version`，两侧任一对不上就拦，SessionID 必须不同 |
+| 容器现场干净 | `gsb_runner.py` launch | 容器按侧复用，上一轮的会话轨迹与临时文件会留下；每轮起跑前清掉 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp` 里的内容，只留 `/home/node/.claude.json` 等 harness 配置，免得这一轮的模型用 Bash 与 Read 翻到上一轮的思路 |
 | 提交先于录屏 | `gsb_runner.py collect` | 先推产物快照再做装依赖与录屏，构建产物不许进 commit |
+| 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
 | 并发与预算 | `gsb_runner.py run` | claude 容器默认 2、允许上限 6（实测 1-2 路稳、3 路起抖、4 路以上掉一半，见 [references/run-and-retry.md](references/run-and-retry.md)）；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告 |
@@ -306,7 +311,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 证据指纹 | `gsb_reason.py check`、`gsb_result.py validate` | 轨迹、产物 commit、启动结果、录屏分段变过就先重跑 `gsb_facts.py --execute` |
 | 证据锚点 | `gsb_reason.py check` | `facts.json` 的 `anchors`（`A.diff` / `A.trace` / `A.startup`）是唯一素材清单，`reason.json` 必须写 `依据`；理由里的文件名与命令在引用的锚点里找不到就拦 |
 | 不许编造 | `gsb_reason.py check` | 说某侧跑过某条验证命令要有这条命令且不是报错退出；文件、报错原文、文件数与用例数要对得上；某侧起不来必须写到 |
-| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁 |
+| 理由口径 | `gsb_reason.py check` | 200 到 500 汉字；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁；**验证结论要和轨迹对得上**（写某侧「一次通过」，那侧第一次就得真是跑通的，见 `brief` 的「验证过程」），这条硬拦；整段看不出过程描述（平台 G5·理由不合格 的口径）只给**提示**不拦——实测 46 条已通过的理由里 18 条这种写法、平台只打回 1 条 |
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |

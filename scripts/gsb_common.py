@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -864,6 +865,58 @@ def container_image_id(container: str) -> str:
     """容器实际是用哪个镜像 ID 起的（不是 tag）。"""
     result = run_command([docker_binary(), "inspect", container, "--format", "{{.Image}}"], timeout=60)
     return result.stdout.strip() if result.returncode == 0 else ""
+
+
+# 容器是按侧复用的（同名容器只在换镜像时重建），所以上一轮的运行现场会留在容器里：
+# /home/node/.claude/projects/-workspace/ 下是上一轮的会话轨迹与 tool-results，
+# /tmp 下是模型自己写的临时脚本。下一轮虽然是全新会话（claude -p，没有
+# --resume/--continue，并且用 --settings 关了 autoMemory），但模型手里有 Bash 与 Read，
+# 主动翻这些文件就能读到上一轮的思路与做法，属于必须堵掉的"先验知识"通道。
+#
+# 只清这几个运行期目录里的内容；不删目录本身，也不碰 /home/node/.claude.json
+# 与 .claude 下的配置——harness 的 onboarding 状态与 /workspace 信任标记在那里，
+# 删了会让每次起跑都退回未初始化状态。
+CONTAINER_RUN_ARTIFACT_DIRS = (
+    "/home/node/.claude/projects",
+    "/home/node/.claude/shell-snapshots",
+    "/home/node/.claude/todos",
+    "/tmp",
+)
+
+
+def clear_container_run_artifacts(container: str) -> dict:
+    """起跑前清掉容器里上一轮的运行现场，返回清了哪些、还剩什么。
+
+    残留不为空时（例如 /tmp 下有别的用户拥有、当前用户删不掉的目录）只告警不拦这一轮：
+    起跑前拦下等于把整批钉住，而残留本身只是风险面，不是必然被读到。
+    """
+    if not container_exists(container):
+        return {"container": container, "cleared": False, "detail": "容器不存在"}
+    removes = " ; ".join(
+        f"{{ rm -rf {shlex.quote(path)}/* ; }} 2>/dev/null || true"
+        for path in CONTAINER_RUN_ARTIFACT_DIRS
+    )
+    probe = " ; ".join(
+        f"echo LEFTOVER:{path}:$(ls -A {shlex.quote(path)} 2>/dev/null | wc -l | tr -d ' ')"
+        for path in CONTAINER_RUN_ARTIFACT_DIRS
+    )
+    result = run_command(
+        [docker_binary(), "exec", container, "bash", "-lc", f"{removes} ; {probe}"],
+        timeout=120,
+    )
+    leftover: list[str] = []
+    for line in (result.stdout or "").splitlines():
+        if not line.startswith("LEFTOVER:"):
+            continue
+        _, path, count = line.split(":", 2)
+        if count.strip() not in ("", "0"):
+            leftover.append(f"{path}（剩 {count.strip()} 项）")
+    return {
+        "container": container,
+        "cleared": result.returncode == 0,
+        "leftover": leftover,
+        "detail": (result.stderr or result.stdout or "").strip()[:200],
+    }
 
 
 def stale_container_image(name: str, image: str) -> bool:
