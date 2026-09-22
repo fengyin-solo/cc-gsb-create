@@ -1,5 +1,30 @@
 # 变更记录
 
+## 2026-09-22 理由两条硬约束：不许与轨迹相悖、不写场外环境
+
+用户口径：GSB 理由里**一定不能出现与轨迹文件相悖的描述**，所有与轨迹相关的描述必须来自
+轨迹文件，不许推测或虚构；理由里也不许出现**场外环境描述**（录屏、验收人自己在本地做的
+代码测试与验证、没提交进 git 的脚本等）。这两条落到四层：
+
+- 写作端（`SKILL.md` 的「边界」与节拍注释、`brief` 的「写前必读」）：把「轨迹原文是唯一
+  出处，逐句能回查；轨迹里没有的不补写，失败的不写成通过，某一侧做的事不许安到另一侧」
+  和「录屏、本地自测、临时校验脚本、没提交进 git 的脚本一律不写」写成硬口令。
+- 细节口径（[references/gsb-reason.md](references/gsb-reason.md)）：素材一节补「轨迹相关
+  每一句话以那一侧轨迹原文为准」，禁写清单补「验收人自己在本地做的验证」，
+  「不许编造」一节补「复述不能与轨迹相悖」。
+- 本地闸门（`gsb_reason.py`）：新增 `OFFSITE_PATTERNS` 与 `offsite_problems()`，
+  接进 `check_one`（`check_reason` 经 `forbidden_style_problems(for_reason=True)`）与
+  `review_by_rules` 的逐句复核；词表按「本地 + 动作」「临时 + 脚本/自测动作」这类组合写，
+  不误伤「本地数据」「本地存储」这些产品行为。备注是本地留档，不受这条限制。
+- 复核与返修（`gsb_reason.py` 的 `REVIEW_PROMPT` 与 `brief` 的反例、
+  [references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md) 的 G6 小节）：
+  逐句复核把「本地自测」「与轨迹相悖的复述」列进可疑情形；G6 说明补上「场外环境的验证
+  结果轨迹里没有，写进理由同样对不上」。
+
+自测：`python3 -m pytest tests -q` 全绿；新增
+`test_reason_blocks_offsite_local_verification`，`test_docs_match_code_constants` 加了
+文档与代码常量对齐断言。
+
 ## 2026-09-21 默认并发从 2 调回 6（用户指定）
 
 用户指定把 claude 跑题的默认并发从 2 调成 6，两处一起改（只改常量不生效）：

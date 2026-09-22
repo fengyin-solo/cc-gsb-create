@@ -62,6 +62,11 @@ def test_docs_match_code_constants() -> None:
     assert "验证过程" in skill
     assert "一次通过" in reason_doc and "过程与产物未同时覆盖" in reason_doc
     assert "过程与产物未同时覆盖" in submit_doc
+    # 2026-09-22 新增：轨迹相关描述以轨迹原文为准，场外环境（录屏、本地自测、临时脚本）不写
+    assert "与轨迹相悖" in skill and "与轨迹相悖" in reason_doc
+    assert "场外环境" in skill and "场外环境" in reason_doc
+    assert "本地自测" in reason_doc and "临时" in reason_doc
+    assert "场外环境" in submit_doc
 
 
 def test_docs_pin_current_image_and_gateway() -> None:
@@ -2647,6 +2652,30 @@ def test_reason_blocks_self_narration() -> None:
     for text in cases:
         problems = R.check_one(GOOD_REASON + text, "A 更好")
         assert any("第一人称" in p or "核对、复核动作" in p for p in problems), text
+
+
+def test_reason_blocks_offsite_local_verification() -> None:
+    """场外环境：验收人自己在本地跑测试、写临时脚本、没提交进 git 的验证都不许写。
+
+    2026-09-22 用户口径：理由只写 A、B 两次模型运行的轨迹与产物差异；本地自测与临时
+    脚本不在轨迹里，写进去既对不上轨迹，也不是两次运行的差异。
+    """
+    cases = [
+        "本地跑了一遍 A 的接口，返回正常。",
+        "我在本地写了个 test-api.js 跑了一遍，A 的接口返回正常，B 的返回 500。",
+        "临时写了个 check.py 核对两边的返回结构，结果一致。",
+        "本地起服务实测了一遍，两边的页面都能打开。",
+    ]
+    for text in cases:
+        problems = R.check_one(GOOD_REASON + text, "A 更好")
+        assert any("场外环境" in p for p in problems), text
+        rows = R.review_by_rules(GOOD_REASON + text, "", None)
+        assert any("场外环境" in row["原因"] for row in rows), text
+
+    # 产品自身的本地数据、本地存储不是场外验证，不许误伤
+    clean = ("另一侧用本地数据真能发出提醒，订阅后历史条目还在；"
+             "这一侧的提醒依赖一个不存在的接口，订阅后永远是空的。")
+    assert not any("场外环境" in p for p in R.check_one(GOOD_REASON + clean, "A 更好"))
 
 
 def test_reason_blocks_version_control_wording() -> None:
