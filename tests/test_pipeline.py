@@ -67,6 +67,11 @@ def test_docs_match_code_constants() -> None:
     assert "场外环境" in skill and "场外环境" in reason_doc
     assert "本地自测" in reason_doc and "临时" in reason_doc
     assert "场外环境" in submit_doc
+    # 2026-09-22 新增：schema v2 的过程依据必须绑定原始轨迹事件
+    assert "bind-process" in skill and "bind-process" in reason_doc
+    assert "schema_version" in reason_doc and "过程依据" in reason_doc
+    assert "过程描述不许写成轨迹分析报告" in skill
+    assert "过程描述的证据与写法" in reason_doc
 
 
 def test_docs_pin_current_image_and_gateway() -> None:
@@ -2788,6 +2793,52 @@ def test_process_coverage_is_not_a_local_gate(tmp_path: Path) -> None:
     # 分别误伤 18 条与 24 条，且都漏掉真被打回的那条。
     assert not any("过程" in item for item in R.check_one(text, "B 更好"))
     assert not [row for row in R.review_by_rules(text, "", None) if row["判定"] == "提示"]
+
+
+def _write_raw_process_trace(parent: Path, folder: str, side: str, rows: list[dict]) -> None:
+    path = parent / folder / "traces" / side / "round-1.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+                    encoding="utf-8")
+
+
+def _tool_use(tool_id: str, name: str, tool_input: dict) -> dict:
+    return {"type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": tool_id,
+                                     "name": name, "input": tool_input}]}}
+
+
+def _tool_result(tool_id: str, result: str, *, error: bool = False) -> dict:
+    return {"type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": tool_id,
+                                     "content": result, "is_error": error}]}}
+
+
+def test_process_evidence_v2_requires_trace_binding(tmp_path: Path) -> None:
+    parent = tmp_path
+    folder = "99000031-codegen-1"
+    _write_raw_process_trace(parent, folder, "A", [])
+    reason = {"schema_version": 2, "过程依据": []}
+    problems = R._process_event_problems(
+        parent, folder, "A 改完 Sidebar.tsx 后跑了 npm run build 并通过。", reason)
+    assert any("过程依据" in item or "原始轨迹" in item for item in problems)
+
+
+def test_process_evidence_rejects_event_from_other_side(tmp_path: Path) -> None:
+    parent = tmp_path
+    folder = "99000031-codegen-1"
+    _write_raw_process_trace(parent, folder, "A", [
+        _tool_use("call_edit_a", "Edit", {"file_path": "/workspace/Sidebar.tsx"}),
+        _tool_result("call_edit_a", "updated"),
+    ])
+    _write_raw_process_trace(parent, folder, "B", [])
+    reason = {
+        "schema_version": 2,
+        "过程依据": [{"句": 1, "侧": ["B"], "事件ID": ["call_edit_a"],
+                   "断言": "B 改完 Sidebar.tsx"}],
+    }
+    problems = R._process_event_problems(parent, folder, "B 改完 Sidebar.tsx。", reason)
+    assert any("原始轨迹属于 A" in item for item in problems)
 
 
 def test_process_material_feeds_the_brief(tmp_path: Path) -> None:

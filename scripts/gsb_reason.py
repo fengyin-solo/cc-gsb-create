@@ -186,6 +186,22 @@ VERIFY_COMMAND_RE = re.compile(
     r"|\b(?:test|check|verify|spec|mock)[\w.-]*\.(?:js|mjs|cjs|ts|tsx|py|sh|rb|go|java)\b",
     re.IGNORECASE)
 
+# 过程句：只在这些明确描述“运行过什么、改过什么、结果如何”的句子上做原文对账。
+# 产品行为里出现“支持导入”“检查库存”这类词不算过程句。
+PROCESS_CLAIM_RE = re.compile(
+    r"(?:改完|改了|修改过|反复(?:改|调整)|重跑|跑了|跑过|执行过|运行过|构建|编译|"
+    r"验证命令|测试(?:先|后|通过|失败|没通过)|脚本(?:先|后|通过|失败|没通过)|"
+    r"命令(?:先|后|通过|失败|没通过)|报错|失败后|通过后|收尾(?:前|时)|"
+    r"第一次|连续(?:几次|两次|三次)|最终.*(?:通过|跑通)|启动(?:后|过|失败)|"
+    r"导入(?:后|过|失败)|检查(?:后|过|失败|通过))")
+PROCESS_EDIT_RE = re.compile(r"(?:改完|改了|修改过|反复(?:改|调整)|调整过|编辑过)")
+PROCESS_NEGATIVE_RE = re.compile(
+    r"(?:没(?:有)?(?:跑通|通过|完成|收敛)|报错|失败|卡住|连续几次没|第一次.*(?:失败|报错))")
+PROCESS_POSITIVE_RE = re.compile(r"(?:通过|跑通|成功|完成|收敛)")
+PROCESS_ABSENCE_RE = re.compile(
+    r"(?:全程只(?:读|看)|没有(?:跑|做|执行|运行|进行)|未(?:跑|做|执行|运行|进行)|"
+    r"只读(?:了)?文件|没有留下(?:对应)?(?:验证|测试|脚本|命令))")
+
 # 过程段（2026-09-21 平台实测 G5：过程与产物未同时覆盖）：
 # 只写"改了哪些文件、补了几份测试"不算过程，要能看出在哪一步触发、做了什么、后果是什么。
 # 过程覆盖（2026-09-21，两轮标定后的结论）：
@@ -910,6 +926,254 @@ def _path_in_side(path: str, side: str, facts: dict) -> bool:
                for cmd in _side_commands(facts, side))
 
 
+def _raw_trace_events(parent: Path, folder: str, side: str) -> list[dict]:
+    """读取原始 round-1.jsonl，返回按事件顺序排列的 tool_use 索引。"""
+    path = C.side_dir(parent, folder, side, "traces") / "round-1.jsonl"
+    if not path.exists():
+        return []
+    events: list[dict] = []
+    pending: dict[str, dict] = {}
+    for index, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        message = row.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use":
+                tool_input = item.get("input") or {}
+                event = {
+                    "id": str(item.get("id") or ""),
+                    "side": side,
+                    "index": index,
+                    "timestamp": str(row.get("timestamp") or ""),
+                    "tool": str(item.get("name") or ""),
+                    "path": str(tool_input.get("file_path") or tool_input.get("path") or ""),
+                    "command": str(tool_input.get("command") or ""),
+                    "error": False,
+                    "result": "",
+                }
+                if event["id"]:
+                    events.append(event)
+                    pending[event["id"]] = event
+            elif item.get("type") == "tool_result":
+                event = pending.get(str(item.get("tool_use_id") or ""))
+                if event:
+                    event["error"] = bool(item.get("is_error"))
+                    result = item.get("content")
+                    event["result"] = result if isinstance(result, str) else json.dumps(
+                        result, ensure_ascii=False)
+    return events
+
+
+def _process_claim_sentences(text: str) -> list[tuple[int, str]]:
+    rows = []
+    for index, sentence in enumerate(split_sentences(text), start=1):
+        if PROCESS_CLAIM_RE.search(sentence):
+            rows.append((index, sentence))
+    return rows
+
+
+def _claim_sides(sentence: str) -> set[str]:
+    if SIDE_BOTH_RE.search(sentence):
+        return set(C.SIDES)
+    return {token.group(0) for token in SIDE_TOKEN_RE.finditer(sentence)}
+
+
+def _event_has_path(event: dict, path: str) -> bool:
+    base = Path(path).name
+    return bool(base and (base in str(event.get("path") or "")
+                          or base in str(event.get("command") or "")))
+
+
+def _event_matches_claim(event: dict, sentence: str) -> bool:
+    command = str(event.get("command") or "")
+    for pattern, _label, command_pattern in ACTION_CLAIMS:
+        if pattern.search(sentence) and command_pattern.search(command):
+            return True
+    if PROCESS_EDIT_RE.search(sentence) and event.get("tool") in ("Edit", "Write"):
+        return True
+    if re.search(r"语法检查|node --check|py_compile|编译", sentence) and re.search(
+            r"node\s+--check|py_compile|compileall", command):
+        return True
+    if re.search(r"测试|验证|检查|脚本|命令", sentence) and VERIFY_COMMAND_RE.search(command):
+        return True
+    return False
+
+
+def _event_failed(event: dict) -> bool:
+    if event.get("error"):
+        return True
+    result = str(event.get("result") or "")
+    return bool(re.search(
+        r"(?:^|\s)(?:FAILED|failed|AssertionError|KeyError|Traceback|Error:)(?:\s|$)|"
+        r"Command failed|Exit code [1-9]",
+        result, re.IGNORECASE))
+
+
+def _event_succeeded(event: dict) -> bool:
+    return not _event_failed(event)
+
+
+def _claim_candidates(events: list[dict], sentence: str) -> list[dict]:
+    """给一个过程句挑能直接对应上的原始事件；结果按轨迹顺序去重。"""
+    selected: list[dict] = []
+    for path in sorted(set(FILE_EVIDENCE_RE.findall(sentence))):
+        selected.extend(event for event in events if _event_has_path(event, path))
+    selected.extend(event for event in events if _event_matches_claim(event, sentence))
+    if not selected and PROCESS_EDIT_RE.search(sentence):
+        selected = [event for event in events if event.get("tool") in ("Edit", "Write")]
+    if not selected:
+        selected = events[:1]
+    seen: set[str] = set()
+    out = []
+    for event in selected:
+        event_id = str(event.get("id") or "")
+        if event_id and event_id not in seen:
+            seen.add(event_id)
+            out.append(event)
+    return out
+
+
+def _process_event_problems(parent: Path, folder: str, text: str,
+                            reason: dict) -> list[str]:
+    """逐句把过程描述对到原始轨迹事件，禁用只有 facts 摘要支撑的过程句。"""
+    claims = _process_claim_sentences(text)
+    if not claims:
+        return []
+    events = {side: _raw_trace_events(parent, folder, side) for side in C.SIDES}
+    if not any(events.values()):
+        return ["理由里写了模型运行过程，但两侧都没有可读的 round-1.jsonl 原始轨迹"]
+
+    by_id = {str(event["id"]): event for rows in events.values() for event in rows}
+    declared = reason.get("过程依据")
+    strict_binding = int(reason.get("schema_version") or 1) >= 2
+    if strict_binding and declared is None:
+        return ["schema_version=2 的理由必须写 过程依据，把每个过程句绑定到原始轨迹事件ID"]
+    declared_rows: list[dict] = []
+    if declared is not None:
+        if not isinstance(declared, list):
+            return ["过程依据必须是数组，每项写 句、侧、事件ID"]
+        for item in declared:
+            if not isinstance(item, dict):
+                return ["过程依据里的每一项都必须是对象，写 句、侧、事件ID"]
+            sentence_no = item.get("句")
+            raw_side = item.get("侧")
+            side_list = ([raw_side] if isinstance(raw_side, str)
+                         else raw_side if isinstance(raw_side, list) else [])
+            side_list = [str(side) for side in side_list if str(side) in C.SIDES]
+            ids = item.get("事件ID")
+            if (not isinstance(sentence_no, int) or not side_list
+                    or not isinstance(ids, list)):
+                return ["过程依据缺少合法的 句/侧/事件ID："
+                        + json.dumps(item, ensure_ascii=False)[:160]]
+            for event_id in ids:
+                event = by_id.get(str(event_id))
+                if not event:
+                    return [f"过程依据引用了不存在的轨迹事件 {event_id}（{'/'.join(side_list)}）"]
+                if event["side"] not in side_list:
+                    return [f"过程依据把 {event_id} 标成了 {'/'.join(side_list)}，"
+                            f"原始轨迹属于 {event['side']}"]
+            declared_rows.append(item)
+
+    problems: list[str] = []
+    declared_by_sentence = {int(item["句"]): item for item in declared_rows}
+    if strict_binding:
+        missing = [sentence_no for sentence_no, _sentence in claims
+                   if sentence_no not in declared_by_sentence]
+        if missing:
+            problems.append("过程依据没有覆盖这些过程句："
+                            + "、".join(str(item) for item in missing))
+    for sentence_no, sentence in claims:
+        sides = _claim_sides(sentence)
+        absence_sides = {
+            side
+            for clause, clause_sides in _attributed_clauses(sentence)
+            if PROCESS_ABSENCE_RE.search(clause)
+            for side in clause_sides
+        }
+        if not sides:
+            problems.append(f"过程句没有写清哪一侧，无法回原始轨迹取证：{sentence[:50]}")
+            continue
+        for side in sorted(sides):
+            side_events = events.get(side) or []
+            if not side_events:
+                problems.append(f"{side} 的过程句找不到原始轨迹：{sentence[:50]}")
+                continue
+            if side in absence_sides:
+                contradicted = [
+                    event for event in side_events
+                    if _event_matches_claim(event, sentence)
+                    or (bool(file_paths := FILE_EVIDENCE_RE.findall(sentence))
+                        and any(_event_has_path(event, path) for path in file_paths))
+                ]
+                if contradicted:
+                    problems.append(
+                        f"{side} 的过程句写了没有执行某类动作，但原始轨迹里存在对应事件："
+                        f"{sentence[:50]}")
+                continue
+            bound_ids = [str(item) for item in (declared_by_sentence.get(sentence_no, {})
+                                                 .get("事件ID") or [])]
+            bound = [by_id[item] for item in bound_ids if item in by_id]
+            candidates = bound or side_events
+            matched: list[dict] = []
+            path_failures = []
+            for path in sorted(set(FILE_EVIDENCE_RE.findall(sentence))):
+                rows = [event for event in candidates if _event_has_path(event, path)]
+                if not rows:
+                    path_failures.append(path)
+                else:
+                    matched.extend(rows)
+            if path_failures:
+                problems.append(
+                    f"{side} 的过程句提到 {path_failures[0]}，但该侧的原始轨迹事件里找不到"
+                    f"这个文件：{sentence[:50]}")
+                continue
+            path_rows = [event for event in candidates
+                         if any(_event_has_path(event, path)
+                                for path in FILE_EVIDENCE_RE.findall(sentence))]
+            action_rows = [event for event in candidates if _event_matches_claim(event, sentence)]
+            if action_rows:
+                matched.extend(action_rows)
+            has_action_claim = bool(PROCESS_EDIT_RE.search(sentence)) or any(
+                pattern.search(sentence) for pattern, _label, _cmd in ACTION_CLAIMS)
+            if has_action_claim and not action_rows and not path_rows:
+                problems.append(
+                    f"{side} 的过程句没有对应的编辑或验证事件：{sentence[:50]}")
+                continue
+            if PROCESS_NEGATIVE_RE.search(sentence):
+                negative = [event for event in (action_rows or candidates) if _event_failed(event)]
+                if not negative:
+                    problems.append(
+                        f"{side} 的过程句写了失败或没通过，但原始轨迹里找不到对应失败事件："
+                        f"{sentence[:50]}")
+                    continue
+                matched.extend(negative)
+            if PROCESS_POSITIVE_RE.search(sentence):
+                positive = [event for event in (action_rows or candidates) if _event_succeeded(event)]
+                if not positive:
+                    problems.append(
+                        f"{side} 的过程句写了通过或完成，但原始轨迹里找不到对应成功事件："
+                        f"{sentence[:50]}")
+                    continue
+                matched.extend(positive)
+            if declared and not bound:
+                problems.append(
+                    f"过程依据没有覆盖第 {sentence_no} 句：{sentence[:50]}")
+                continue
+            if not matched and not action_rows and not FILE_EVIDENCE_RE.findall(sentence):
+                # 没有具体对象的过程句只能确认它至少落在这一侧的真实事件序列里。
+                matched = candidates[:1]
+            if not matched:
+                problems.append(f"过程句没有可核对的原始轨迹事件：{sentence[:50]}")
+    return problems
+
+
 def consistency_problems(text: str, facts: dict) -> list[str]:
     """逐句核对理由里声称的动作、结果、文件与报错能不能在证据里找到。"""
     problems: list[str] = []
@@ -1334,6 +1598,7 @@ def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[
         return problems, evidence
     problems.extend(anchor_problems(parent, folder, text, reason.get("依据")))
     problems.extend(consistency_problems(text, facts))
+    problems.extend(_process_event_problems(parent, folder, text, reason))
     numeric_problems, evidence = numeric_claims(text, facts)
     problems.extend(numeric_problems)
     return problems, evidence
@@ -1854,6 +2119,71 @@ def cmd_confirm_same(args) -> None:
                   "提示": "确认理由会写进 runs/same-approved.json；validate 与提交都会认它"})
 
 
+def cmd_bind_process(args) -> None:
+    """把现有过程句绑定到原始轨迹事件ID，供严格模式校验。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        reason = load_reason(parent, folder)
+        text = str(reason.get("理由") or "")
+        claims = _process_claim_sentences(text)
+        if not claims:
+            rows.append({"编号": task["编号"], "folder": folder, "过程句": 0,
+                         "绑定事件": 0, "未解决": []})
+            continue
+        events = {side: _raw_trace_events(parent, folder, side) for side in C.SIDES}
+        bindings = []
+        unresolved = []
+        for sentence_no, sentence in claims:
+            sides = _claim_sides(sentence)
+            if not sides:
+                unresolved.append({"句": sentence_no, "原因": "没有侧别", "句文": sentence})
+                continue
+            ids = []
+            for side in sorted(sides):
+                all_events = events.get(side) or []
+                base = _claim_candidates(all_events, sentence)
+                chosen: list[dict] = []
+                if PROCESS_NEGATIVE_RE.search(sentence):
+                    negative = [event for event in base if _event_failed(event)]
+                    if not negative:
+                        negative = [event for event in all_events
+                                    if (_event_matches_claim(event, sentence)
+                                        or any(_event_has_path(event, path)
+                                               for path in FILE_EVIDENCE_RE.findall(sentence)))
+                                    and _event_failed(event)]
+                    chosen.extend(negative)
+                if PROCESS_POSITIVE_RE.search(sentence):
+                    positive = [event for event in base if _event_succeeded(event)]
+                    if not positive:
+                        positive = [event for event in all_events
+                                    if (_event_matches_claim(event, sentence)
+                                        or any(_event_has_path(event, path)
+                                               for path in FILE_EVIDENCE_RE.findall(sentence)))
+                                    and _event_succeeded(event)]
+                    chosen.extend(positive)
+                candidates = chosen or base
+                ids.extend(str(event.get("id") or "") for event in candidates if event.get("id"))
+            ids = list(dict.fromkeys(ids))
+            if not ids:
+                unresolved.append({"句": sentence_no, "原因": "没有匹配事件", "句文": sentence})
+                continue
+            bindings.append({"句": sentence_no, "侧": sorted(sides), "事件ID": ids,
+                             "断言": sentence})
+        reason["schema_version"] = 2
+        reason["过程依据"] = bindings
+        if args.execute:
+            C.write_json(Path(parent) / folder / "verify" / "round-1.reason.json", reason)
+        rows.append({"编号": task["编号"], "folder": folder, "过程句": len(claims),
+                     "绑定事件": len(bindings), "未解决": unresolved})
+    C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": rows,
+                  "ok": all(not row["未解决"] for row in rows)})
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CC GSB 理由")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1896,6 +2226,10 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument("--range", default="")
     confirm.add_argument("--note", default="", help="人工确认理由，会写进 same-approved.json")
     confirm.add_argument("--execute", action="store_true")
+    bind = sub.add_parser("bind-process")
+    bind.add_argument("--parent", required=True)
+    bind.add_argument("--range", default="")
+    bind.add_argument("--execute", action="store_true")
     return parser
 
 
@@ -1905,7 +2239,7 @@ def main() -> None:
         {"brief": cmd_brief, "check": cmd_check, "todo": cmd_todo,
          "review": cmd_review, "same-check": cmd_same_check,
          "adversarial": cmd_adversarial, "coverage": cmd_coverage,
-         "confirm-same": cmd_confirm_same}[args.command](args)
+         "confirm-same": cmd_confirm_same, "bind-process": cmd_bind_process}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

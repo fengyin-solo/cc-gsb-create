@@ -88,6 +88,8 @@ python3 scripts/gsb_recorder.py check --parent "$PARENT"
 # 5) 机械取证，再按事实卡写对比文案；重录或重跑过就先重跑 facts，否则 check 会报事实卡过期
 python3 scripts/gsb_facts.py --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py brief --parent "$PARENT" --range 1-21 --execute
+# 已有过程句要绑定原始轨迹事件：自动按文件、命令和成功/失败结果匹配，写 schema_version=2
+python3 scripts/gsb_reason.py bind-process --parent "$PARENT" --range 1-21 --execute
 # 只用 facts.json 的 anchors 当素材（A.diff / A.trace / A.startup），把文案写进
 # <任务目录>/verify/round-1.reason.json，格式
 # {"结论": "A 更好|Same|B 更好", "理由": "...", "备注": "", "依据": ["A.diff", "A.startup", ...]}
