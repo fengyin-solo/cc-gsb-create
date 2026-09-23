@@ -3790,11 +3790,11 @@ def test_supervise_reason_gate_reports_unbound(tmp_path: Path) -> None:
 
 B_INTEGRITY_TEXT = (
     "顶部导航入口这一条需求已经交付：Header.tsx 里加入口并在 router.ts 注册了路由，"
-    "切换页面再回来入口仍然可用。没有发现没做或做偏的功能点。"
+    "切换页面再回来入口仍然可用。两处都在 Header.tsx 与 router.ts 里对得到。"
 )
 GOOD_INTEGRITY_TEXT = (
     "收藏总览需求已经交付：Sidebar.tsx 里接入看板并复用 design.ts 的配色，"
-    "重新加载之后选择还在，空态补了说明文字。没有发现没做或做偏的功能点。"
+    "重新加载之后选择还在，空态补了说明文字。三条都能在 Sidebar.tsx 与 design.ts 里对到。"
 )
 
 
@@ -3897,6 +3897,22 @@ def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
              "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=clean), reason_text="")
     assert problems == [], problems
+
+
+def test_integrity_closing_must_not_be_a_template() -> None:
+    """收尾不许套模板：同一句结论反复用、或一列里多条同一个结尾，都要拦。"""
+    templated = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts，"
+                 "刷新重进之后勾选还在，漏做或做偏的地方没有看到。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=templated), reason_text="")
+    assert any("套模板" in item for item in problems), problems
+
+    shared_tail = "这几件事都能在这一份定义里对到"
+    items = [{"folder": f"t{i}", "A分": 4, "B分": 4,
+              "A": f"第 {i} 条看板与筛选都做完了，改的是 Sidebar.tsx，{shared_tail}。",
+              "B": f"第 {i} 条看板与筛选也做完了，改的是 ArtCanvas.tsx，另一侧写法不同。"}
+             for i in range(1, 5)]
+    problems, _ = INTEG.cross_record_problems(items)
+    assert any("用同一句收尾" in item for item in problems), problems
 
 
 def test_integrity_five_ratio_warns_when_most_sides_are_full_marks() -> None:

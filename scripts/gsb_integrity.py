@@ -83,6 +83,16 @@ PROCESS_DESC_PHRASES = [
     "还没被确认", "没人确认", "没有确认", "不知道刚", "留待确认",
 ]
 
+# 收尾不许套模板（甲方 2026-09-23 第三次打回）：一列里二十来条都用「漏做或做偏的地方没有看到」
+# 这种同一句结论，读起来就是机器写的。收尾要跟着这一条自己的内容走，或者干脆不写结论句。
+CLOSING_TEMPLATE_PHRASES = [
+    "漏做或做偏的地方没有看到", "没发现没做或做偏", "没有发现没做或做偏",
+    "没有漏做或做偏", "没看到没做或做偏", "没发现漏做", "没有发现漏做",
+    "没发现做偏", "没有发现做偏", "做偏的地方没有",
+]
+# 收尾小句短到什么程度就不再比：太短的多半是"改的是 X.js"这种带文件名的
+CLOSING_TAIL_MIN_HAN = 6
+
 # 5 分是留给「挑不出毛病」的：探针反例里出现这些信号就说明还有瑕疵，按档位表往下调。
 FIVE_ANOMALY_MARKERS = ("失败", "报错", "既不是", "无法", "没有变化", "没变",
                         "没有出现", "没有反应", "没有生效")
@@ -205,6 +215,12 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
             f"{tag}完整性描述里出现过程维度的说法（{'、'.join(process)}）："
             "这一段只评交付本身，写清需求做到哪一步、哪里没做对、用户会碰到什么，"
             "模型宣称过什么、我们怎么核对的、还没验到哪一步都写进 GSB 理由，不写在这里")
+    closing = [phrase for phrase in CLOSING_TEMPLATE_PHRASES if phrase in text]
+    if closing:
+        problems.append(
+            f"{tag}完整性描述收尾用了套模板的一句（{'、'.join(closing)}）："
+            "收尾要跟着这一条自己的内容写，点出对象或数量，比如「这四条在 CanvasArea.vue 里都能对到」，"
+            "或者干脆不写结论句")
 
     if isinstance(score, int) and score == SCORE_MAX:
         grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
@@ -340,6 +356,20 @@ def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
         if max(lengths) - min(lengths) < LENGTH_SPREAD_WARN:
             warnings.append(f"{side} 列完整性描述长度差只有 {max(lengths) - min(lengths)} 字，"
                             "读起来会像同一套模板")
+        # 收尾套模板：同一句结论在一列里反复出现（同一批里 ≥2 条就够刺眼）
+        tails: dict[str, list[str]] = {}
+        for folder, text in texts:
+            parts = [part.strip() for part in re.split(r"[。；，\n]", str(text)) if part.strip()]
+            if not parts:
+                continue
+            tail = parts[-1]
+            if han(tail) >= CLOSING_TAIL_MIN_HAN and not re.search(r"\.[a-z]{2,4}\b", tail):
+                tails.setdefault(tail, []).append(folder)
+        for tail, folders in tails.items():
+            if len(folders) > 1:
+                problems.append(
+                    f"{side} 列有 {len(folders)} 条用同一句收尾（{tail}）："
+                    "收尾要跟着这一条自己的内容写，别套模板")
         scores = [item.get(f"{side}分") for item in items if isinstance(item.get(f"{side}分"), int)]
         if len(scores) >= 5:
             top = sum(1 for score in scores if score == SCORE_MAX)
