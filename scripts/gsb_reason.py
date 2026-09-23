@@ -428,7 +428,56 @@ def check_reason(parent: Path, folder: str, text: str, verdict: str, declared=No
     """理由的完整校验：风格与口吻 + 素材锚点。"""
     problems = check_one(text, verdict)
     problems.extend(anchor_problems(parent, folder, text, declared))
+    problems.extend(file_edit_problems(parent, folder, text))
     return problems
+
+
+EDIT_EVENT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "str_replace_editor",
+                    "apply_patch"}
+FILE_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml|"
+    r"mjs|cjs|conf|toml|ini)\b")
+
+
+def side_edit_state(parent: Path, folder: str, side: str) -> tuple[set[str], set[str]]:
+    """这一侧的轨迹里：真落过笔的文件名、以及只出现过的文件名。"""
+    edited: set[str] = set()
+    seen: set[str] = set()
+    for event in _raw_trace_events(parent, folder, side):
+        tool = str(event.get("tool") or "")
+        path = str(event.get("path") or "")
+        command = str(event.get("command") or "")
+        seen |= {item.split("/")[-1] for item in FILE_TOKEN_RE.findall(command)}
+        if path:
+            seen.add(Path(path).name)
+        if tool in EDIT_EVENT_TOOLS and path:
+            edited.add(Path(path).name)
+    return edited, seen
+
+
+def file_edit_problems(parent: Path, folder: str, text: str) -> list[str]:
+    """理由点到的文件必须在**编辑事件**里出现过（平台 G6/G13 的核法）。
+
+    2026-09-23 踩到：模型用 `cat > index.html << EOF` 重写了文件，轨迹里这个文件只出现在
+    Bash 命令里、没有 Edit/Write 事件；理由写成「由 index.html 的首屏脚本恢复」，平台判
+    「理由与轨迹不符」打回。这里按侧核：句子点到哪一侧，就查哪一侧的编辑事件。
+    """
+    problems: list[str] = []
+    sentences = split_sentences(text)
+    for side in C.SIDES:
+        edited, seen = side_edit_state(parent, folder, side)
+        for name in sorted(seen - edited):
+            for sentence in sentences:
+                if name not in sentence:
+                    continue
+                sides = _claim_sides(sentence)
+                if side not in sides:
+                    continue
+                problems.append(
+                    f"{side} 侧理由点到 {name}，但这一侧轨迹里这个文件只有出现过、没有落笔动作，"
+                    "平台按「理由与轨迹不符」会打回：换成这一侧真改过的文件，或者改成行为描述")
+                break
+    return sorted(set(problems))
 
 
 # ---------------------------------------------------------------- 逐句复核
@@ -1775,8 +1824,12 @@ def row_warnings(parent: Path, folder: str, reason: dict, facts: dict) -> list[s
         # 冻结记录：风格问题也只提示
         style = check_one(text, str(reason.get("结论", "")))
         style.extend(f"备注：{p}" for p in check_note(str(reason.get("备注", ""))))
+        style.extend(file_edit_problems(parent, folder, text))
         return [f"已提交冻结，只提示：{item}" for item in style]
     out = dependency_network_soft(text)
+    # 平台 G6/G13 的核法：理由点到的文件得在这一侧的编辑事件里（只在 Bash 命令里出现不算）。
+    # 平台是模型判的，同类写法有的过、有的被打回，所以本地只提示、不拦。
+    out.extend(file_edit_problems(parent, folder, text))
     if facts and not freshness_problem(parent, folder, facts):
         out.extend(unattributed_claim_warnings(text, facts))
         for side in C.SIDES:

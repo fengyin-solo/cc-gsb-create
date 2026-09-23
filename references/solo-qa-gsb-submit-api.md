@@ -68,16 +68,17 @@
 | `b_screencast` | B-运行录屏 | video | R | `B-运行录屏` |
 | `gsb_verdict` | GSB 结论 | select | R | `GSB 结论`（`A 更好` / `Same` / `B 更好`） |
 | `gsb_reason` | GSB 理由 | textarea | R | `GSB 理由` |
-| `a_completeness_score` 等 | A-完整性打分 | score / select | R | `A-完整性打分`（1 到 5） |
-| `a_completeness_comment` 等 | A-完整性描述 | textarea | R | `A-完整性描述`（30 到 300 汉字） |
-| `b_completeness_score` 等 | B-完整性打分 | score / select | R | `B-完整性打分` |
-| `b_completeness_comment` 等 | B-完整性描述 | textarea | R | `B-完整性描述` |
+| `a_score_delivery` | A-完整性打分 | score / select | R | `A-完整性打分`（1 到 5） |
+| `a_desc_delivery` | A-完整性描述 | textarea | R | `A-完整性描述`（30 到 300 汉字） |
+| `b_score_delivery` | B-完整性打分 | score / select | R | `B-完整性打分` |
+| `b_desc_delivery` | B-完整性描述 | textarea | R | `B-完整性描述` |
 | `remark` | 备注 | textarea | - | 不提交，备注只在本地结果表留档 |
 
-**交付完整性四列的字段名以平台为准**：`gsb_submit.py` 在 `INTEGRITY_FIELDS` 里列了候选
-field_key，提交前先从 `GET /api/v1/gsb/form-schema` 取一次 schema，按候选逐个对上第一个真存在的；
-四个字段一个都对不上就直接报错停下，不猜名字硬发。甲方 2026-09-23 新增这两个字段后，
-表单字段数从 20 变 24，`schema_fingerprint` 也会跟着变——每次建单前重新取一次 schema
+**交付完整性四列的字段名以平台为准**（2026-09-23 probe 实测：`dataset=gsb`、23 个字段、
+fingerprint `954e9db2d25afeb4`，四个字段叫 `a_score_delivery` / `a_desc_delivery` /
+`b_score_delivery` / `b_desc_delivery`）：`gsb_submit.py` 在 `INTEGRITY_FIELDS` 里按候选顺序
+取第一个在当前 schema 里存在的名字，四个字段一个都对不上就直接报错停下，不猜名字硬发。
+甲方新增这两个字段后表单字段数从 20 变 23，`schema_fingerprint` 也会跟着变——每次建单前重新取一次 schema
 （`gsb_submit.py` 本来就这么做），别用旧的指纹。
 
 平台没有 `x_iteration`、没有五维分数与描述列——本期 GSB 表单不接收这些。

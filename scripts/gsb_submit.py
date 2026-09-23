@@ -433,14 +433,17 @@ SOURCES = {
 # 交付完整性四列 → 平台上可能出现的 field_key（按顺序取第一个真存在的）。
 # 任何一条都必须在 probe 出来的 form-schema 里对上，找不到就地报错，不硬猜。
 INTEGRITY_FIELDS = {
-    "A-完整性打分": ("a_completeness_score", "a_integrity_score", "a_completion_score",
-                     "a_delivery_score", "a_completeness_rating"),
-    "A-完整性描述": ("a_completeness_comment", "a_completeness_desc", "a_integrity_comment",
-                     "a_completeness_description", "a_delivery_comment"),
-    "B-完整性打分": ("b_completeness_score", "b_integrity_score", "b_completion_score",
-                     "b_delivery_score", "b_completeness_rating"),
-    "B-完整性描述": ("b_completeness_comment", "b_completeness_desc", "b_integrity_comment",
-                     "b_completeness_description", "b_delivery_comment"),
+    # 2026-09-23 平台实测（probe：dataset=gsb、23 字段、fingerprint 954e9db2d25afeb4）用的是
+    # *_score_delivery / *_desc_delivery 这套名字，前面这几个就是真实字段；后面几条是各批
+    # 平台配置可能改名的兜底候选，按候选顺序取第一个在 schema 里存在的。
+    "A-完整性打分": ("a_score_delivery", "a_completeness_score", "a_integrity_score",
+                     "a_completion_score", "a_delivery_score", "a_completeness_rating"),
+    "A-完整性描述": ("a_desc_delivery", "a_completeness_comment", "a_completeness_desc",
+                     "a_integrity_comment", "a_completeness_description", "a_delivery_comment"),
+    "B-完整性打分": ("b_score_delivery", "b_completeness_score", "b_integrity_score",
+                     "b_completion_score", "b_delivery_score", "b_completeness_rating"),
+    "B-完整性描述": ("b_desc_delivery", "b_completeness_comment", "b_completeness_desc",
+                     "b_integrity_comment", "b_completeness_description", "b_delivery_comment"),
 }
 
 
@@ -1246,12 +1249,31 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
     # 「改写」类（G6 与轨迹对不上、同文案被覆盖度规则拒过多次）不许原样重提：
     # 表里文案和平台上那份一字不差的话，PUT 出去还是同样的内容，平台照样拒。
     if route["方式"] == "改写":
-        submitted = str(detail.get("gsb_reason") or "")
-        current = str(row.get("GSB 理由") or "")
-        if submitted and submitted == current:
+        # 2026-09-23：平台也会按 G12 / G13 打回**交付完整性描述**，那种情况只改描述、理由没动，
+        # 原来的"只看理由"守卫会把人挡在门外。这里改成比对我们真会提交的那几段文字：
+        # 只要有一处跟平台上被拒的那版不同，就允许 PUT。
+        pairs = [("理由", "gsb_reason", "GSB 理由"), ("结论", "gsb_verdict", "GSB 结论")]
+        for column in ("A-完整性描述", "B-完整性描述", "A-完整性打分", "B-完整性打分"):
+            for key in INTEGRITY_FIELDS[column]:
+                pairs.append((column, key, column))
+        changed_fields = []
+        comparable = 0
+        for label, key, column in pairs:
+            if key not in detail:
+                continue
+            comparable += 1
+            submitted = str(detail.get(key) or "").strip()
+            current = str(row.get(column) or "").strip()
+            if submitted != current:
+                changed_fields.append(label)
+        if comparable and not changed_fields:
             return {"编号": number, "id": record["id"], "ok": False, "stage": "need-rewrite",
                     "返修方式": route,
-                    "detail": "表里这份文案和平台上被拒的那份一字不差，改写后再返修"}
+                    "detail": "表里这份文案和平台上被拒的那份（理由与两侧完整性描述）一字不差，"
+                              "改写后再返修"}
+        if changed_fields:
+            print(json.dumps({"编号": number, "改动字段": changed_fields}, ensure_ascii=False),
+                  flush=True)
     data, problems, uploads = build_payload(row, fields)
     problems.extend(R.validate_row(parent, row, require_review=require_review))
     if problems:

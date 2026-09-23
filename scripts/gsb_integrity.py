@@ -40,6 +40,7 @@ import signal
 import subprocess
 import sys
 import time
+from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +66,11 @@ MIN_BLOCK_HAN = 6
 # 批级：同一列里句首前 6 字相同的占比上限
 HEAD_RATIO = 0.2
 LENGTH_SPREAD_WARN = 30
+# 跨记录查重：两条描述的公共块到这个长度就拦（平台 G12 就是这么比的）
+CROSS_BLOCK = 16
+CROSS_BLOCK_HAN = 8
+CROSS_BLOCK_HINT = 12
+CROSS_BLOCK_HINT_HAN = 6
 
 # 描述要写成验收人自己的一段话。下面这些是我们内部的核对口径与方法名，
 # 出现在平台字段里读起来就是模板（甲方 2026-09-23 打回的第一类问题）。
@@ -127,6 +133,32 @@ def review_path(parent: Path, folder: str) -> Path:
 
 def probe_path(parent: Path, folder: str) -> Path:
     return C.task_paths(parent, folder)["verify"] / PROBE_NAME
+
+
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "str_replace_editor", "apply_patch"}
+FILE_NAME_RE = re.compile(
+    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml|mjs|cjs|conf|toml|ini)\b")
+
+
+def trace_file_state(parent: Path, folder: str, side: str) -> tuple[set[str], set[str]]:
+    """这一侧的轨迹里：真落过笔的文件名、以及只出现过的文件名。
+
+    平台 G13 判「描述与轨迹对应不上」时看的正是这个——描述点到的文件必须在**编辑事件**里，
+    只在 Bash 命令（例如 heredoc 重写）或读取里出现过的文件不算。
+    """
+    edited: set[str] = set()
+    seen: set[str] = set()
+    for event in R._raw_trace_events(parent, folder, side):
+        tool = str(event.get("tool") or "")
+        path = str(event.get("path") or "")
+        command = str(event.get("command") or "")
+        names = {item.split("/")[-1] for item in FILE_NAME_RE.findall(command)}
+        seen |= names
+        if path:
+            seen.add(Path(path).name)
+        if tool in EDIT_TOOLS and path:
+            edited.add(Path(path).name)
+    return edited, seen
 
 
 def load_integrity(parent: Path, folder: str) -> dict:
@@ -301,6 +333,22 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     pair_hard, pair_warn = pair_problems(data.get("A"), data.get("B"), verdict)
     problems.extend(pair_hard)
     warnings.extend(pair_warn)
+    # 描述点到的文件必须在这一侧的编辑事件里（平台 G13：只在 Bash/读取里出现过的文件不算落笔）
+    for side in SIDES:
+        text = str((data.get(side) or {}).get("描述") or "")
+        if not text:
+            continue
+        edited, seen = trace_file_state(parent, folder, side)
+        named = {item.split("/")[-1] for item in FILE_NAME_RE.findall(text)}
+        for name in sorted(named):
+            if name in edited:
+                continue
+            if name in seen:
+                problems.append(
+                    f"{side} 侧描述点到 {name}，但这一侧轨迹里这个文件只有出现过、没有落笔动作，"
+                    "平台的描述与轨迹核对会打回，换成这一侧真改过的文件")
+            else:
+                warnings.append(f"{side} 侧描述提到的 {name} 在这一侧轨迹里没出现过，核对一下")
     # 5 分留给挑不出毛病的交付：反例探针里已经有异常信号，就不能再按满分记
     probe = C.read_json(probe_path(parent, folder), {}) or {}
     for side in SIDES:
@@ -371,6 +419,18 @@ def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
                 problems.append(
                     f"{side} 列有 {len(folders)} 条用同一句收尾（{tail}）："
                     "收尾要跟着这一条自己的内容写，别套模板")
+        # 跨记录长公共块：平台 G12 会把这种当"套模板/重复"
+        for (folder_a, text_a), (folder_b, text_b) in combinations(texts, 2):
+            length, block = longest_common_block(text_a, text_b)
+            block_han = han(block)
+            if length >= CROSS_BLOCK and block_han >= CROSS_BLOCK_HAN:
+                problems.append(
+                    f"{side} 列这两条的描述有 {length} 字公共块（{block[:18]}）："
+                    f"{folder_a} 与 {folder_b} 要各写各的，平台的查重会按长片段判重复")
+            elif length >= CROSS_BLOCK_HINT and block_han >= CROSS_BLOCK_HINT_HAN:
+                warnings.append(
+                    f"{side} 列 {folder_a} 与 {folder_b} 有 {length} 字公共块，"
+                    "核一下是不是同一套说法")
         scores = [item.get(f"{side}分") for item in items if isinstance(item.get(f"{side}分"), int)]
         if len(scores) >= 5:
             top = sum(1 for score in scores if score == SCORE_MAX)
