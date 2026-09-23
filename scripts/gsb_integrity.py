@@ -66,6 +66,18 @@ MIN_BLOCK_HAN = 6
 HEAD_RATIO = 0.2
 LENGTH_SPREAD_WARN = 30
 
+# 描述要写成验收人自己的一段话。下面这些是我们内部的核对口径与方法名，
+# 出现在平台字段里读起来就是模板（甲方 2026-09-23 打回的第一类问题）。
+MACHINE_PHRASES = [
+    "改动落在", "改动都落在", "落点是", "触发点在", "实际行为是", "后果是",
+    "另做的三类反例", "三类反例", "反例", "逐条核对", "核对依据", "本侧", "该侧",
+]
+
+# 5 分是留给「挑不出毛病」的：探针反例里出现这些信号就说明还有瑕疵，按档位表往下调。
+FIVE_ANOMALY_MARKERS = ("失败", "报错", "既不是", "无法", "没有变化", "没变",
+                        "没有出现", "没有反应", "没有生效")
+FIVE_RATIO_WARN = 0.4
+
 # 非 5 分必须写清触发节点，这些是"过程词"，单用不算定位
 VAGUE_NODES = ("收尾", "中途", "准备环节", "准备阶段", "验证范围", "验证方式", "整体",
                "过程中", "最后", "部分")
@@ -90,6 +102,10 @@ def integrity_path(parent: Path, folder: str) -> Path:
 
 def review_path(parent: Path, folder: str) -> Path:
     return C.task_paths(parent, folder)["verify"] / REVIEW_NAME
+
+
+def probe_path(parent: Path, folder: str) -> Path:
+    return C.task_paths(parent, folder)["verify"] / PROBE_NAME
 
 
 def load_integrity(parent: Path, folder: str) -> dict:
@@ -167,6 +183,12 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
     problems.extend(R.forbidden_style_problems(text, for_reason=True))
     if not any(pattern.search(text) for pattern in EVIDENCE_PATTERNS):
         problems.append(f"{tag}完整性描述没有任何具体文件名、命令或报错原文")
+    hits = [phrase for phrase in MACHINE_PHRASES if phrase in text]
+    if hits:
+        problems.append(
+            f"{tag}完整性描述里出现内部口径的写法（{'、'.join(hits)}）："
+            "这段要写得像验收人自己的一段话，直接说什么文件做了什么、哪里不对，"
+            "不要用改动落在、触发点在、反例这类核对格式的词")
 
     if isinstance(score, int) and score == SCORE_MAX:
         grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
@@ -246,6 +268,21 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     pair_hard, pair_warn = pair_problems(data.get("A"), data.get("B"), verdict)
     problems.extend(pair_hard)
     warnings.extend(pair_warn)
+    # 5 分留给挑不出毛病的交付：反例探针里已经有异常信号，就不能再按满分记
+    probe = C.read_json(probe_path(parent, folder), {}) or {}
+    for side in SIDES:
+        if (data.get(side) or {}).get("打分") != SCORE_MAX:
+            continue
+        entry = probe.get(side) or {}
+        blob = "；".join(str(case.get("观察") or "") for case in (entry.get("反例") or []))
+        hit = [marker for marker in FIVE_ANOMALY_MARKERS if marker in blob]
+        if hit:
+            warnings.append(f"{side} 侧完整性打了 5 分，反例观察里出现 {'、'.join(hit)}："
+                            "回头确认边界与重复操作是不是真的没留下问题，有就按档位表往下调")
+        console = [str(item) for item in (entry.get("控制台报错") or [])]
+        if console:
+            warnings.append(f"{side} 侧完整性打了 5 分，反例期间控制台有 {len(console)} 条报错，"
+                            "核对之后按档位表往下调")
     if require_review:
         review = C.read_json(review_path(parent, folder), {}) or {}
         if not review:
@@ -287,6 +324,13 @@ def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
         if max(lengths) - min(lengths) < LENGTH_SPREAD_WARN:
             warnings.append(f"{side} 列完整性描述长度差只有 {max(lengths) - min(lengths)} 字，"
                             "读起来会像同一套模板")
+        scores = [item.get(f"{side}分") for item in items if isinstance(item.get(f"{side}分"), int)]
+        if len(scores) >= 5:
+            top = sum(1 for score in scores if score == SCORE_MAX)
+            ratio = top / len(scores)
+            if ratio > FIVE_RATIO_WARN:
+                warnings.append(f"{side} 列给了 {top}/{len(scores)} 个 5 分（{ratio:.0%}）："
+                                "5 分只留给挑不出毛病的交付，回头逐条看每一侧是不是真没有可写的小问题")
     return problems, warnings
 
 
@@ -306,6 +350,10 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
         hits = sorted({term for term in R.RECORDING_TERMS if term in sentence})
         if hits:
             reasons.append("出现验收现场口径的词: " + "、".join(hits))
+        machine = [phrase for phrase in MACHINE_PHRASES if phrase in sentence]
+        if machine:
+            reasons.append("出现内部核对口径的写法: " + "、".join(machine)
+                           + "，改成验收人自己的一段话")
         if not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS):
             if re.search(r"文件|组件|面板|接口|命令|报错|需求", sentence):
                 reasons.append("提到对象但没有具体文件名、命令或报错原文")
@@ -390,7 +438,9 @@ def _collect_items(parent: Path, tasks: list[dict]) -> list[dict]:
         data = load_integrity(parent, folder)
         items.append({"编号": task["编号"], "folder": folder,
                       "A": str((data.get("A") or {}).get("描述") or ""),
-                      "B": str((data.get("B") or {}).get("描述") or "")})
+                      "B": str((data.get("B") or {}).get("描述") or ""),
+                      "A分": (data.get("A") or {}).get("打分"),
+                      "B分": (data.get("B") or {}).get("打分")})
     return items
 
 

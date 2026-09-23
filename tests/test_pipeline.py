@@ -3879,6 +3879,30 @@ def test_integrity_cross_record_heads_and_sentences() -> None:
     assert any("整句在两条记录里重复" in item for item in problems), problems
 
 
+def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
+    """内部核对口径（改动落在 / 触发点在 / 三类反例）不许写进描述。"""
+    text = ("看板与筛选都做出来了，改动落在 Sidebar.tsx 与 design.ts 上，"
+            "另做的三类反例里刷新重进仍在，空态补了说明文字。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=text), reason_text="")
+    assert any("内部口径的写法" in item for item in problems), problems
+
+    clean = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
+             "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=clean), reason_text="")
+    assert problems == [], problems
+
+
+def test_integrity_five_ratio_warns_when_most_sides_are_full_marks() -> None:
+    """一列里 5 分占比过半就提示：5 分只留给挑不出毛病的交付。"""
+    items = [{"folder": f"t{i}", "A分": 5, "B分": 4,
+              "A": f"第 {i} 条看板已经做完，Sidebar.tsx 里渲染看板，刷新后选择还在。",
+              "B": f"第 {i} 条看板也做完，ArtCanvas.tsx 里渲染看板，刷新后选择还在。"}
+             for i in range(1, 7)]
+    problems, warnings = INTEG.cross_record_problems(items)
+    assert not any("5 分" in item for item in problems), problems
+    assert any("个 5 分" in item for item in warnings), warnings
+
+
 def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     """结果表要能带上这四列，且缺完整性时 validate 会拦。"""
     parent = _build_fake_parent(tmp_path)
@@ -3904,6 +3928,24 @@ def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
                  {"A": bad, "B": _integrity_side(描述=B_INTEGRITY_TEXT)})
     problems, _ = INTEG.record_problems(parent, folder)
     assert any("与 GSB 理由有" in item for item in problems), problems
+
+
+def test_integrity_five_with_probe_anomaly_gets_a_hint(tmp_path: Path) -> None:
+    """5 分的反例里已经出现异常信号，就不能再按满分记，闸门要提示。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    cases = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "刷新后看板没有变化"},
+             {"场景": "重复操作", "动作": "连做两遍", "观察": "第二轮后仍然是原来那些"},
+             {"场景": "空态", "动作": "清空后看侧栏", "观察": "显示引导文案"}]
+    side = _integrity_side(打分=5, 反例=cases,
+                           核对依据=["逐条核对了看板、刷新保留与空态三条需求",
+                                     "npm run build 通过，页面刷新后勾选结果仍在"])
+    C.write_json(parent / folder / "verify" / INTEG.NAME,
+                 {"A": side, "B": _integrity_side(描述=B_INTEGRITY_TEXT)})
+    C.write_json(parent / folder / "verify" / INTEG.PROBE_NAME,
+                 {"A": {"反例": cases, "控制台报错": []}})
+    _, warnings = INTEG.record_problems(parent, folder, require_review=False)
+    assert any("反例观察里出现" in item for item in warnings), warnings
 
 
 def test_integrity_docs_and_gate_wiring() -> None:
