@@ -4006,6 +4006,25 @@ def test_integrity_five_with_probe_anomaly_gets_a_hint(tmp_path: Path) -> None:
     assert any("反例观察里出现" in item for item in warnings), warnings
 
 
+def test_integrity_five_counter_examples_must_come_from_probe(tmp_path: Path) -> None:
+    """5 分的反例必须来自探针，手写的场景不算先做过反例。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    probed = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "勾选结果仍然保留"},
+              {"场景": "重复操作", "动作": "连点两次新建", "观察": "只多出一条"},
+              {"场景": "空态", "动作": "清空后看侧栏", "观察": "显示引导文案"}]
+    side = _integrity_side(打分=5, 反例=probed + [{"场景": "我自己想的场景", "动作": "随便点点",
+                                                     "观察": "看起来还行"}],
+                           核对依据=["逐条核对了看板、刷新保留与空态三条需求",
+                                     "npm run build 通过，刷新后勾选结果仍在"])
+    C.write_json(parent / folder / "verify" / INTEG.NAME,
+                 {"A": side, "B": _integrity_side(描述=B_INTEGRITY_TEXT)})
+    C.write_json(parent / folder / "verify" / INTEG.PROBE_NAME,
+                 {"A": {"反例": probed, "控制台报错": []}})
+    _, warnings = INTEG.record_problems(parent, folder, require_review=False)
+    assert any("探针里没有的场景" in item for item in warnings), warnings
+
+
 def test_integrity_docs_and_gate_wiring() -> None:
     """文档与脚本口径要对得上，守护也要把完整性算进待办。"""
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")

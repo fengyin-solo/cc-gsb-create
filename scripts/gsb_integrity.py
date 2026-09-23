@@ -412,6 +412,15 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
         if (data.get(side) or {}).get("打分") != SCORE_MAX:
             continue
         entry = probe.get(side) or {}
+        # 反例必须是探针真跑出来的那几条（手写的场景不算"先做过反例"）
+        probed = {str(case.get("场景") or "").strip() for case in (entry.get("反例") or [])
+                  if isinstance(case, dict)}
+        written = {str(case.get("场景") or "").strip() for case in ((data.get(side) or {}).get("反例") or [])
+                   if isinstance(case, dict)}
+        if probed and written and not written <= probed:
+            warnings.append(
+                f"{side} 侧 5 分的反例里有探针里没有的场景（{sorted(written - probed)[:2]}）："
+                "5 分的反例要从 verify/round-1.integrity-probe.json 来，手写的场景不算先做过反例")
         blob = "；".join(str(case.get("观察") or "") for case in (entry.get("反例") or []))
         blob = PROBE_COUNT_RE.sub("", blob)
         hit = [marker for marker in FIVE_ANOMALY_MARKERS if marker in blob]
