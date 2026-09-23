@@ -3893,6 +3893,13 @@ def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=process), reason_text="")
     assert any("过程维度的说法" in item for item in problems), problems
 
+    # 验证动作的动词族（自己写脚本跑过 / 真跑过 / 验证过 / 逐行看代码）也一律拦下
+    for extra in ("它自己写了 verify.mjs 跑几何用例，这一侧的口径是真跑过的。",
+                  "这次交付里没有留下可执行的复核，等价性只停在逐行看代码上。"):
+        problems, _ = INTEG.side_problems(
+            "A", _integrity_side(描述=GOOD_INTEGRITY_TEXT + extra), reason_text="")
+        assert any("过程维度的说法" in item for item in problems), (extra, problems)
+
     clean = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
              "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=clean), reason_text="")

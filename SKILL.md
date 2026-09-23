@@ -391,7 +391,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 30 到 300 汉字、没有具体文件名或报错原文、出现录屏与验收现场口径，都拦 |
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧」这类内部核对格式，直接拦 |
-| 完整性描述只写交付 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「它最后写成 / 宣称 / 自己跑过 / 没有在页面上点过 / 可复核 / 已验证 / 还没被确认」这类过程口径，直接拦；这一段只评交付本身 |
+| 完整性描述只写交付 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「它最后写成 / 宣称 / 自己写了…跑过 / 真跑过 / 跑过一遍 / 验证 / 复核 / 没有在页面上点过 / 可复核 / 还没被确认 / 只停在逐行看代码」这类过程口径，直接拦；这一段只评交付本身 |
 | 完整性描述收尾不许套模板 | `gsb_integrity.py check` | 收尾反复用「漏做或做偏的地方没有看到」这类同一句结论，或者一列里多条用同一句收尾，直接拦；收尾要跟着这一条的内容写，或者不写结论句 |
 | 5 分要克制 | `gsb_integrity.py check` | 一列里 5 分占比超过四成给提示；5 分的反例观察里出现「没有变化 / 报错 / 失败 / 无法」这类信号，或反例期间控制台有报错，提示回头按档位表往下调 |
 | 5 分先做反例 | `gsb_integrity.py check` | 打 5 分必须留至少三类反例（场景 / 动作 / 观察）与至少两条核对依据；反例不足、只写「没问题」都不给过 |
