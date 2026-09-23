@@ -333,22 +333,35 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     pair_hard, pair_warn = pair_problems(data.get("A"), data.get("B"), verdict)
     problems.extend(pair_hard)
     warnings.extend(pair_warn)
-    # 描述点到的文件必须在这一侧的编辑事件里（平台 G13：只在 Bash/读取里出现过的文件不算落笔）
+    # 描述点到的文件必须真是这一侧改的（平台按 G13/G6 判「描述与轨迹对应不上」）：
+    #   1) 点到对侧改的文件 —— 平台必打回，硬拦；
+    #   2) 是自己改的文件、但轨迹里没有编辑事件（模型可能用 heredoc 重写）—— 平台时打回时放过，
+    #      只提示，让人回头核对。
+    facts = R.load_facts(parent, folder) or {}
+
+    def diff_names(which: str) -> set[str]:
+        files = ((facts.get(which) or {}).get("diff") or {}).get("files") or []
+        return {Path(str(item.get("path") or "")).name for item in files if item.get("path")}
+
+    own_diff, other_diff = diff_names("A"), diff_names("B")
     for side in SIDES:
         text = str((data.get(side) or {}).get("描述") or "")
         if not text:
             continue
         edited, seen = trace_file_state(parent, folder, side)
         named = {item.split("/")[-1] for item in FILE_NAME_RE.findall(text)}
+        mine = own_diff if side == "A" else other_diff
+        theirs = other_diff if side == "A" else own_diff
         for name in sorted(named):
-            if name in edited:
-                continue
-            if name in seen:
+            if name not in mine and name in theirs:
                 problems.append(
-                    f"{side} 侧描述点到 {name}，但这一侧轨迹里这个文件只有出现过、没有落笔动作，"
-                    "平台的描述与轨迹核对会打回，换成这一侧真改过的文件")
-            else:
-                warnings.append(f"{side} 侧描述提到的 {name} 在这一侧轨迹里没出现过，核对一下")
+                    f"{side} 侧描述点到 {name}，可这个文件是另一侧改的（这一侧的产物里没有它），"
+                    "平台按「描述与轨迹对应不上」会打回，换成这一侧真改过的文件")
+                continue
+            if name in mine and name not in edited:
+                warnings.append(
+                    f"{side} 侧描述点到 {name}，它在产物里确实改过，但这一侧轨迹里没有对应的编辑事件"
+                    "（可能是用命令重写的），平台偶尔会按「描述与轨迹对应不上」打回，核对一下")
     # 5 分留给挑不出毛病的交付：反例探针里已经有异常信号，就不能再按满分记
     probe = C.read_json(probe_path(parent, folder), {}) or {}
     for side in SIDES:
