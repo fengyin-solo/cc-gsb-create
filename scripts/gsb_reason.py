@@ -202,6 +202,45 @@ PROCESS_ABSENCE_RE = re.compile(
     r"(?:全程只(?:读|看)|没有(?:跑|做|执行|运行|进行)|未(?:跑|做|执行|运行|进行)|"
     r"只读(?:了)?文件|没有留下(?:对应)?(?:验证|测试|脚本|命令))")
 
+# 模板腔（2026-09-23）：批量写理由时最容易出现的"同一句式换文件名"，读起来像机器对账
+# 而不是验收人叙述。命中不直接判不合格（有的题真的就那么几步），但要求写的人回头看那条
+# 轨迹，换成本条真实发生的那一两件事。
+TEMPLATE_PHRASE_PATTERNS = [
+    (re.compile(r"的验证命令第一次没过，改完"), "「X 的验证命令第一次没过，改完 Y 之后才通过」"),
+    (re.compile(r"的验证命令先失败过一回，修完"), "「X 的验证命令先失败过一回，修完 Y 才通过」"),
+    (re.compile(r"把 [^，。；]{1,40} 改完才让那条验证命令通过"), "「把 X 改完才让那条验证命令通过」"),
+    (re.compile(r"把 [^，。；]{1,40} 改完之后，那条验证命令才通过"), "「把 X 改完之后，那条验证命令才通过」"),
+    (re.compile(r"先卡在 [^，。；]{1,40} 上，改完之后"), "「先卡在 X 上，改完之后那条验证命令才通过」"),
+    (re.compile(r"的验证命令一次就过"), "「X 的验证命令一次就过」"),
+    (re.compile(r"的检查一遍就通过"), "「X 的检查一遍就通过」"),
+    (re.compile(r"把 [^，。；]{1,40} 调完，验证命令才通过"), "「把 X 调完，验证命令才通过」"),
+]
+
+
+def template_phrase_problems(text: str) -> list[str]:
+    """抓批量套模板的过程句：同一句式换文件名，不算真正回过轨迹。"""
+    problems = []
+    for pattern, label in TEMPLATE_PHRASE_PATTERNS:
+        found = pattern.search(str(text))
+        if found:
+            problems.append(
+                f"过程句像批量套模板（命中 {label}）：换成本条轨迹里真实发生的那一两件事，别只换文件名")
+    return problems
+
+
+FILE_IN_SENTENCE_RE = re.compile(
+    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml|mjs)")
+
+
+def process_skeleton(sentence: str) -> str:
+    """把过程句里的文件名、命令与数字抹成占位符，用来抓"换汤不换药"的句式。"""
+    text = FILE_IN_SENTENCE_RE.sub("<F>", str(sentence))
+    text = re.sub(r"`[^`]*`", "<C>", text)
+    text = re.sub(r"\b(?:npm|npx|node|python3?|pytest|vite|jest|go|cargo)\b[^，。；]{0,30}",
+                  "<CMD>", text)
+    text = re.sub(r"\d+", "<N>", text)
+    return text.strip()
+
 # 过程段（2026-09-21 平台实测 G5：过程与产物未同时覆盖）：
 # 只写"改了哪些文件、补了几份测试"不算过程，要能看出在哪一步触发、做了什么、后果是什么。
 # 过程覆盖（2026-09-21，两轮标定后的结论）：
@@ -566,6 +605,70 @@ def review_problems(parent: Path, folder: str) -> list[str]:
 
 
 # ---------------------------------------------------------------- brief
+
+def trace_digest(parent: Path, folder: str, side: str, limit: int = 6) -> dict:
+    """写理由前的原料：这一侧轨迹里真实发生过的验证、编辑与报错（带事件 ID）。
+
+    2026-09-23 加：批量写理由最容易犯的错是"凭 facts 摘要编过程"。这里直接把原始
+    事件摊开（每条带 tool_use ID），照它写句子、再跑 bind-process 绑定，就不会出现
+    "轨迹里没有这件事"或"某侧做的事安到另一侧头上"。
+    """
+    events = _raw_trace_events(parent, folder, side)
+    verify, edits, failures = [], [], []
+    for event in events:
+        command = str(event.get("command") or "")
+        if command and VERIFY_COMMAND_RE.search(command):
+            verify.append({
+                "事件ID": str(event.get("id") or ""),
+                "结果": "失败" if _event_failed(event) else ("通过" if _event_succeeded(event) else "未知"),
+                "命令": re.sub(r"\s+", " ", command)[:160],
+            })
+        if event.get("tool") in ("Edit", "Write") and event.get("path"):
+            path = str(event["path"])
+            if "/tmp/" not in path:
+                edits.append({"事件ID": str(event.get("id") or ""),
+                              "工具": event.get("tool"), "文件": path.split("/")[-1]})
+        if _event_failed(event):
+            detail = str(event.get("error") or event.get("result") or "")[:120]
+            failures.append({"事件ID": str(event.get("id") or ""),
+                             "工具": event.get("tool") or "Bash",
+                             "对象": (str(event.get("path") or event.get("command") or ""))[:80],
+                             "报错": re.sub(r"\s+", " ", detail)})
+    edited_files = []
+    for item in edits:
+        if item["文件"] not in edited_files:
+            edited_files.append(item["文件"])
+    return {
+        "事件总数": len(events),
+        "改过的文件": edited_files[:8],
+        "验证命令": [row for row in verify if row["结果"] == "失败"][-limit:] +
+                    [row for row in verify if row["结果"] == "通过"][-limit:],
+        "报错事件": failures[-limit:],
+    }
+
+
+def cmd_digest(args) -> None:
+    """按题打印两侧的原始轨迹原料（只读，不写任何文件）。"""
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        rows.append({
+            "编号": task["编号"],
+            "folder": folder,
+            "A": trace_digest(parent, folder, "A"),
+            "B": trace_digest(parent, folder, "B"),
+        })
+    C.print_json({
+        "parent": str(parent),
+        "提示": "照这些原始事件写过程句（一两件就够），写完跑 bind-process 绑定；"
+                "轨迹里没有的过程一律不写，也不要把某一侧做的事安到另一侧头上",
+        "rows": rows,
+    })
+
 
 def cmd_brief(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
@@ -1051,10 +1154,21 @@ def _process_event_problems(parent: Path, folder: str, text: str,
         return ["理由里写了模型运行过程，但两侧都没有可读的 round-1.jsonl 原始轨迹"]
 
     by_id = {str(event["id"]): event for rows in events.values() for event in rows}
+    # 两侧的 tool_use ID 各自编号，可能撞车（测试夹具与手工轨迹都会），
+    # 所以按「侧 + 事件ID」再存一份，解析绑定时优先用带侧别的那份。
+    by_side_id = {(event["side"], str(event["id"])): event
+                  for rows in events.values() for event in rows}
     declared = reason.get("过程依据")
     strict_binding = int(reason.get("schema_version") or 1) >= 2
     if strict_binding and declared is None:
         return ["schema_version=2 的理由必须写 过程依据，把每个过程句绑定到原始轨迹事件ID"]
+    if not strict_binding and declared is None:
+        # 2026-09-23：旧文案（schema v1）不会自动生成绑定，写的时候容易凭印象编过程。
+        # 只要理由里有过程句，就要求升级成 schema v2：跑一遍
+        # `gsb_reason.py bind-process --execute` 即可，事件对不上会当场报出来。
+        return ["理由里的过程句还没有绑定原始轨迹事件："
+                "跑 `gsb_reason.py bind-process --parent <父目录> --range <编号> --execute` "
+                "生成 schema_version=2 与 过程依据，再逐句核对"]
     declared_rows: list[dict] = []
     if declared is not None:
         if not isinstance(declared, list):
@@ -1119,7 +1233,8 @@ def _process_event_problems(parent: Path, folder: str, text: str,
                 continue
             bound_ids = [str(item) for item in (declared_by_sentence.get(sentence_no, {})
                                                  .get("事件ID") or [])]
-            bound = [by_id[item] for item in bound_ids if item in by_id]
+            bound = [by_side_id[(side, item)] for item in bound_ids
+                     if (side, item) in by_side_id]
             candidates = bound or side_events
             matched: list[dict] = []
             path_failures = []
@@ -1463,6 +1578,7 @@ def check_one(text: str, verdict: str) -> list[str]:
     problems.extend(baseline_issue_problems(text))
     problems.extend(verdict_phrasing_problems(text))
     problems.extend(opening_problems(text))
+    problems.extend(template_phrase_problems(text))
     for pattern, message in NARRATION_PATTERNS:
         found = pattern.search(text)
         if found:
@@ -1746,6 +1862,22 @@ def cross_record_problems(items: list[dict]) -> list[str]:
             if sentence in seen and seen[sentence] != item["folder"]:
                 problems.append(f"整句在两条记录里重复: {sentence[:30]}")
             seen[sentence] = item["folder"]
+    # 2026-09-23：批量写理由最容易滑向"同一句式换文件名"。逐句做骨架归一化
+    # （文件名/命令/数字抹成占位符）后比对，同一骨架在两条以上出现就点出来。
+    skeletons: dict[str, list[str]] = {}
+    for item in items:
+        for sentence in re.split(r"[。；\n]", item["理由"]):
+            sentence = sentence.strip()
+            if not sentence or not _process_claim_sentences(sentence):
+                continue
+            skeleton = process_skeleton(sentence)
+            if len(skeleton) < 12:
+                continue
+            skeletons.setdefault(skeleton, []).append(item["folder"])
+    for skeleton, folders in skeletons.items():
+        if len(folders) > 1:
+            problems.append("过程句骨架雷同（换汤不换药，只是换了文件名）: "
+                            f"{folders} 都用了「{skeleton[:60]}」")
     return problems
 
 
@@ -2226,6 +2358,9 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument("--range", default="")
     confirm.add_argument("--note", default="", help="人工确认理由，会写进 same-approved.json")
     confirm.add_argument("--execute", action="store_true")
+    digest = sub.add_parser("digest")
+    digest.add_argument("--parent", required=True)
+    digest.add_argument("--range", default="")
     bind = sub.add_parser("bind-process")
     bind.add_argument("--parent", required=True)
     bind.add_argument("--range", default="")
@@ -2239,7 +2374,8 @@ def main() -> None:
         {"brief": cmd_brief, "check": cmd_check, "todo": cmd_todo,
          "review": cmd_review, "same-check": cmd_same_check,
          "adversarial": cmd_adversarial, "coverage": cmd_coverage,
-         "confirm-same": cmd_confirm_same, "bind-process": cmd_bind_process}[args.command](args)
+         "confirm-same": cmd_confirm_same, "bind-process": cmd_bind_process,
+         "digest": cmd_digest}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

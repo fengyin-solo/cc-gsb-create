@@ -1,5 +1,50 @@
 # 变更记录
 
+## 2026-09-23 过程句新增三道闸门：必须绑定轨迹、不许套模板、写前先看 digest
+
+起因：cc-01798 与 cc-01957 那批（44 条）理由写完交给用户看，被指出大批过程句是
+「A 把 playbackRangeController.js 改完才让那条验证命令通过。B 的验证命令第一次没过，
+改完 index.html 之后才通过」这种模板腔——批量生成时按同一句式换文件名，既不像验收人叙述，
+也未必对得上每条自己的轨迹。
+
+- `gsb_reason.py check` 现在就拦**没绑定的过程句**：理由里有过程句却没有
+  `过程依据`（schema v1）直接不合格，提示跑 `bind-process --execute`。
+  以前只有 schema v2 才强制绑定，旧文案一路放行，这是这次漏掉的根因。
+- 新增模板腔词表 `TEMPLATE_PHRASE_PATTERNS`（「X 的验证命令第一次没过，改完 Y 之后才通过」
+  「把 X 改完才让那条验证命令通过」「先卡在 X 上，改完之后……」「X 的验证命令一次就过」
+  「X 的检查一遍就通过」等），`check_one` 逐句命中就报。
+- `cross_record_problems` 增加**骨架归一化查重**：把过程句里的文件名、命令、数字抹成占位符
+  （`process_skeleton`）后批级比对，两条以上共用同一骨架就报「过程句骨架雷同（换汤不换药）」。
+  原来只查整句重复与前 6 字雷同，换个文件名就绕过去了。
+- 新增只读子命令 `gsb_reason.py digest --parent <父目录> --range <编号>`：按题列出两侧轨迹里
+  真实的验证命令（通过/失败，带 `tool_use` ID）、改过的文件与报错事件。写理由前先看它，
+  照这一条自己的一两件事写，写完再 `bind-process` 绑定。
+- 绑定解析改成按「侧 + 事件ID」查表（`by_side_id`）：两侧轨迹的 tool_use ID 各自编号、
+  可能撞车（测试夹具就是），原来用全局 ID 表会把绑定解析到对侧事件上。
+- 夹具与文档同步：`tests/test_pipeline.py` 的样例理由补上 schema v2 绑定（照夹具轨迹里的
+  `t1` 构建事件）；`SKILL.md` 的边界与硬规则表新增「过程句不许套模板」「过程句必须绑定轨迹」
+  两行，步骤 5 的节拍补上 `digest` 与这三道闸门的说明；`references/gsb-reason.md` 新增
+  「套模板是第二种翻车方式」，把这次的原文当反例。
+
+自测：`python3 -m pytest tests -q` 全绿（209 条）；对 cc-01798 / cc-01957 现网数据重跑
+`check` 仍然 ok（说明这三道闸门不会误伤按轨迹写好的人话）。
+
+## 2026-09-23 对侧推送失败要重排，别把侧留在 ready
+
+实测（2026-09-23，cc-01959 与 cc-02121 那批）：一次收尾会把两侧一起推（自己 + 刚落地的
+对侧），对侧那条 push 撞上 github TLS 抖动（`SSL_ERROR_SYSCALL`）失败后，record 是别人的、
+`ok` 仍是 True，调度器不给对侧补排队；而 `run` / `pipeline` 见到 `ready` 直接算「这一侧已经
+干完」，于是那一侧永远停在 ready，远端分支一直是基准提交，整批看着跑完实际缺一侧。
+
+- `gsb_runner.py` 调度器：`record["ok"]` 里补一段对账，收尾名单里对侧 `ok=false` 且不是
+  `readback_failed`（推送已发出、只等复核）的，按 `push_retries` 计数重排一次只推不跑，
+  连失败 `MAX_PUSH_RETRIES` 次照旧转 deferred。
+- 已被留在 ready 的侧用手动推回收：`gsb_runner.py push --parent <P> --range <编号>
+  --execute --confirm PUSH`（对侧已经 pushed、不会再有收尾触发时才用）。
+- `gsb_recorder.py` 的步骤多了 `drag` / `dblclick` / `hover` / `scroll` 与 `click` 的
+  `modifiers`：画布类产物（元件库拖到画布、拖动已有元件、Ctrl 多选）与长文档类产物
+  （滚轮翻页）没有这几个动作就没法演示。`drag` 支持 `target_position` 指定落点。
+
 ## 2026-09-22 过程描述改为原始轨迹取证，禁止轨迹分析器口吻
 
 用户口径：GSB 理由里的过程描述不能看起来像 AI 在分析轨迹文件；所有与运行过程有关的内容

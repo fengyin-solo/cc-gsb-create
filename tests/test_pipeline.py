@@ -347,8 +347,14 @@ def _build_fake_parent(tmp_path: Path) -> Path:
         facts[side]["permalink"] = (
             f"https://github.com/fengyin-solo/{folder}/commit/{artifacts[side]}")
     C.write_json(task_dir / "verify/round-1.facts.json", facts)
+    # 2026-09-23：理由里的过程句必须绑定原始轨迹事件（schema v2）。
+    # 夹具照 A 轨迹里的 t1（cd frontend && npm run build）写绑定，句子编号由脚本自己算，
+    # 免得 GOOD_REASON 改动后编号漂移。
     C.write_json(task_dir / "verify/round-1.reason.json",
                  {"结论": "A 更好", "理由": GOOD_REASON,
+                  "schema_version": 2,
+                  "过程依据": [{"句": number, "侧": ["A", "B"], "事件ID": ["t1"]}
+                               for number, _ in R._process_claim_sentences(GOOD_REASON)],
                   "依据": ["A.diff", "A.trace", "A.startup", "B.diff", "B.trace", "B.startup"]})
     C.write_json(task_dir / "verify/round-1.reason-review.json",
                  {"编号": 1, "folder": folder, "模式": "rules", "可疑句数": 0, "句子": []})
