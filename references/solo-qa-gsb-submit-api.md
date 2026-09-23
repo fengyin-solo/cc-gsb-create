@@ -68,7 +68,17 @@
 | `b_screencast` | B-运行录屏 | video | R | `B-运行录屏` |
 | `gsb_verdict` | GSB 结论 | select | R | `GSB 结论`（`A 更好` / `Same` / `B 更好`） |
 | `gsb_reason` | GSB 理由 | textarea | R | `GSB 理由` |
+| `a_completeness_score` 等 | A-完整性打分 | score / select | R | `A-完整性打分`（1 到 5） |
+| `a_completeness_comment` 等 | A-完整性描述 | textarea | R | `A-完整性描述`（30 到 300 汉字） |
+| `b_completeness_score` 等 | B-完整性打分 | score / select | R | `B-完整性打分` |
+| `b_completeness_comment` 等 | B-完整性描述 | textarea | R | `B-完整性描述` |
 | `remark` | 备注 | textarea | - | 不提交，备注只在本地结果表留档 |
+
+**交付完整性四列的字段名以平台为准**：`gsb_submit.py` 在 `INTEGRITY_FIELDS` 里列了候选
+field_key，提交前先从 `GET /api/v1/gsb/form-schema` 取一次 schema，按候选逐个对上第一个真存在的；
+四个字段一个都对不上就直接报错停下，不猜名字硬发。甲方 2026-09-23 新增这两个字段后，
+表单字段数从 20 变 24，`schema_fingerprint` 也会跟着变——每次建单前重新取一次 schema
+（`gsb_submit.py` 本来就这么做），别用旧的指纹。
 
 平台没有 `x_iteration`、没有五维分数与描述列——本期 GSB 表单不接收这些。
 `remark` 虽然是平台的可选字段，本 skill 也不填：备注是写给自己和验收人看的，
@@ -139,6 +149,7 @@
 | G9 | A 与 B 的 SessionID 相同 | 是 |
 | G10 | GSB 理由与已有数据重复 | 是 |
 | G11 | 两次跑的改动量都够不上本期难度 | 是 |
+| G12 | 完整性描述与已有数据、或与对侧那一段重复（甲方 2026-09-23 新增字段带出来的新规则） | 是 |
 | T1 | 轨迹文件不是有效的 CC / Codex 会话记录 | 是 |
 | T2 | 轨迹中检出违规操作（技能、记忆、外部资料不当使用） | 否 |
 | T3 | 轨迹中出现质检标准或评分模板，属标准外泄 | 否 |

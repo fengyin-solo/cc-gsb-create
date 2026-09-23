@@ -89,8 +89,15 @@ def render_card(record: dict, base: Path) -> str:
     remark = html.escape(str(record.get("备注", "")))
     updated = html.escape(str(record.get("更新时间", "")))
     submit = html.escape(str(record.get("提交状态", "")))
+    integrity = {}
+    for side in ("A", "B"):
+        integrity[side] = {
+            "score": str(record.get(f"{side}-完整性打分", "") or "").strip(),
+            "text": html.escape(str(record.get(f"{side}-完整性描述", "") or "")),
+        }
     search_blob = " ".join(str(record.get(key, "")) for key in
-                           ("编号", "子文件夹名称", "User Prompt", "GSB 理由", "备注")).lower()
+                           ("编号", "子文件夹名称", "User Prompt", "GSB 理由", "备注",
+                            "A-完整性描述", "B-完整性描述")).lower()
 
     sides = []
     for side, columns in SIDE_COLUMNS.items():
@@ -124,6 +131,20 @@ def render_card(record: dict, base: Path) -> str:
     profile = "".join(
         f'<span class="chip chip-soft">{html.escape(name)}：{html.escape(str(record.get(name, "")))}</span>'
         for name in PROFILE_COLUMNS if str(record.get(name, "")).strip())
+    integrity_parts = []
+    for side in ("A", "B"):
+        score = integrity[side]["score"]
+        body = integrity[side]["text"] or '<span class="muted">未填写</span>'
+        score_html = (f'{html.escape(score)} / 5' if score
+                      else '<span class="muted">未打分</span>')
+        integrity_parts.append(
+            f'<div class="integrity-side">'
+            f'<div class="integrity-head"><span class="side-tag">{side}</span>'
+            f'<span class="integrity-score score-{html.escape(score) or "x"}">'
+            f'{score_html}</span>'
+            f'<button class="copy" type="button">复制</button></div>'
+            f'<p class="pre">{body}</p></div>')
+    integrity_html = "".join(integrity_parts)
     verdict_class = {"A 更好": "v-a", "B 更好": "v-b", "Same": "v-same"}.get(verdict, "v-other")
     state_class = "s-ok" if state == "有效" else "s-bad"
 
@@ -153,6 +174,13 @@ def render_card(record: dict, base: Path) -> str:
   </section>
 
   <section class="sides">{''.join(sides)}</section>
+
+  <section class="block integrity">
+    <div class="block-title">交付完整性（A / B 各自评这一次跑的交付）</div>
+    <div class="integrity-grid">
+      {integrity_html}
+    </div>
+  </section>
 
   <section class="block reason">
     <div class="block-title">GSB 理由<button class="copy" type="button">复制</button></div>
@@ -221,6 +249,18 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   .pre { margin:0; white-space:pre-wrap; }
   .reason .pre { background:#fbfcfd; border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
   .remark .pre { color:#4b5563; }
+  .integrity-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .integrity-side { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fcfcfd; }
+  .integrity-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; }
+  .integrity-head .copy { margin-left:auto; }
+  .integrity-score { font-weight:700; font-size:12px; border-radius:999px; padding:1px 10px;
+    border:1px solid var(--line); }
+  .score-5 { color:#0f766e; border-color:#99f6e4; background:#f0fdfa; }
+  .score-4 { color:#1d4ed8; border-color:#bfdbfe; background:#eff6ff; }
+  .score-3 { color:#b45309; border-color:#fde68a; background:#fffbeb; }
+  .score-2 { color:#c2410c; border-color:#fed7aa; background:#fff7ed; }
+  .score-1 { color:#b91c1c; border-color:#fecaca; background:#fef2f2; }
+  .score-x { color:var(--muted); }
   .sides { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; }
   .side { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fcfcfd; }
   .side-a { border-left:4px solid var(--a); } .side-b { border-left:4px solid var(--b); }
@@ -317,11 +357,15 @@ cards.forEach(card => {
     text.classList.toggle('open');
     toggle.textContent = text.classList.contains('open') ? '收起' : '展开';
   });
-  const copy = card.querySelector('.copy');
-  if (copy) copy.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(card.querySelector('.reason .pre').innerText); } catch (e) {}
-    copy.textContent = '已复制'; copy.classList.add('copied');
-    setTimeout(() => { copy.textContent = '复制'; copy.classList.remove('copied'); }, 1500);
+  // 卡片里现在有多个复制按钮（完整性 A / B、GSB 理由）：各自复制自己那一块的正文
+  card.querySelectorAll('.copy').forEach(copy => {
+    copy.addEventListener('click', async () => {
+      const scope = copy.closest('.integrity-side') || copy.closest('.block') || card;
+      const target = scope.querySelector('.pre') || scope;
+      try { await navigator.clipboard.writeText(target.innerText); } catch (e) {}
+      copy.textContent = '已复制'; copy.classList.add('copied');
+      setTimeout(() => { copy.textContent = '复制'; copy.classList.remove('copied'); }, 1500);
+    });
   });
 });
 

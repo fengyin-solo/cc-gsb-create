@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""交付完整性打分与描述（A / B 各一份）。
+
+与 GSB 理由分工：
+  * GSB 理由比的是"A 和 B 谁更好"，写过程与产物的差异；
+  * 完整性只评**这一侧这一次跑的交付完整性**：需求功能点是否完整实现、代码能不能跑、
+    有没有虚假成功。规划、推理、工具调用这些过程维度一律不写在这里。
+
+一份数据落在 `<任务目录>/verify/round-1.integrity.json`：
+
+{
+  "A": {
+    "打分": 1..5 的整数,
+    "描述": "30 到 300 汉字，只写交付完整性",
+    "核对依据": ["5 分必填：逐条核对了哪些需求、跑过什么验证、结论是什么"],
+    "触发节点": "非 5 分必填：问题从哪里触发（哪一步 / 哪次改动）",
+    "实际行为": "非 5 分必填：模型实际做了什么",
+    "后果": "非 5 分必填：造成的客观后果（业务影响）",
+    "反例": [{"场景": "...", "动作": "...", "观察": "..."}],   # 5 分必填，至少 3 类
+    "依据": ["A.diff", "A.trace", "A.startup"]
+  },
+  "B": { ... }
+}
+
+用法：
+  python3 scripts/gsb_integrity.py digest  --parent <P> --range 1-21     # 写描述前先看原料
+  python3 scripts/gsb_integrity.py todo    --parent <P> --execute        # 缺哪几条
+  python3 scripts/gsb_integrity.py review  --parent <P> --range 1-21 --execute
+  python3 scripts/gsb_integrity.py check   --parent <P> --range 1-21     # 本地闸门
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gsb_common as C  # noqa: E402
+import gsb_reason as R  # noqa: E402
+
+NAME = "round-1.integrity.json"
+REVIEW_NAME = "round-1.integrity-review.json"
+SIDES = ("A", "B")
+
+SCORE_MIN, SCORE_MAX = 1, 5
+MIN_HAN, MAX_HAN = 30, 300
+
+# 与同一条 GSB 理由的重复：公共块到这么长就算照抄
+REASON_OVERLAP_BLOCK = 12
+# A / B 两侧互相查重：这个长度直接拦，短一档只提示（同题同结构，天然相似）
+SIDES_BLOCK = 18
+SIDES_BLOCK_HINT = 8
+# 公共块里至少要有这么多汉字才算"成句的重复"：纯命令名（npm run build 这类）不算，
+# 否则同一批里人人都会命中。口径与满意度项目的 B-5 标定一致。
+MIN_BLOCK_HAN = 6
+# 批级：同一列里句首前 6 字相同的占比上限
+HEAD_RATIO = 0.2
+LENGTH_SPREAD_WARN = 30
+
+# 非 5 分必须写清触发节点，这些是"过程词"，单用不算定位
+VAGUE_NODES = ("收尾", "中途", "准备环节", "准备阶段", "验证范围", "验证方式", "整体",
+               "过程中", "最后", "部分")
+
+HALF_MARK_RE = re.compile(r"[汉一-龥]")
+
+# 工程类任务的交付物常常是没有常规扩展名的文件：nginx.conf、Dockerfile、Makefile、
+# scripts/*.mjs 这类。GSB 理由那套按 .ts/.vue/.py 之类后缀找对象的写法会把它们漏掉，
+# 描述里点出这些文件同样算"有了具体对象"，所以这里单独补几个模式。
+EXTRA_EVIDENCE_PATTERNS = [
+    re.compile(r"[A-Za-z0-9_\-/]+\.(mjs|cjs|conf|ini|toml|txt|xml|env)\b"),
+    re.compile(r"\b(?:Dockerfile|Makefile|docker-compose\.ya?ml)\b"),
+]
+EVIDENCE_PATTERNS = tuple(R.EVIDENCE_PATTERNS) + tuple(EXTRA_EVIDENCE_PATTERNS)
+
+
+# ---------------------------------------------------------------- 读写
+
+def integrity_path(parent: Path, folder: str) -> Path:
+    return C.task_paths(parent, folder)["verify"] / NAME
+
+
+def review_path(parent: Path, folder: str) -> Path:
+    return C.task_paths(parent, folder)["verify"] / REVIEW_NAME
+
+
+def load_integrity(parent: Path, folder: str) -> dict:
+    return C.read_json(integrity_path(parent, folder), {}) or {}
+
+
+def han(text: str) -> int:
+    return sum(1 for ch in str(text) if "\u4e00" <= ch <= "\u9fff")
+
+
+# ---------------------------------------------------------------- 查重工具
+
+def longest_common_block(a: str, b: str) -> tuple[int, str]:
+    """最长公共子串（连续），返回 (长度, 文本)。两份文本都只有几百字，DP 足够。"""
+    a, b = str(a or ""), str(b or "")
+    if not a or not b:
+        return 0, ""
+    best_len, best_end = 0, 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best_len:
+                    best_len, best_end = cur[j], i
+        prev = cur
+    return best_len, a[best_end - best_len:best_end]
+
+
+def stripped_block_coverage(a: str, b: str, min_block: int) -> tuple[float, int]:
+    """把两段里 >= min_block 的公共块反复剥离，返回（覆盖较短那段的占比, 最长块）。"""
+    a, b = str(a or ""), str(b or "")
+    if not a or not b:
+        return 0.0, 0
+    shorter = min(len(a), len(b))
+    total, longest = 0, 0
+    left_a, left_b = a, b
+    for _ in range(40):
+        length, block = longest_common_block(left_a, left_b)
+        if length < min_block:
+            break
+        total += length
+        longest = max(longest, length)
+        left_a = left_a.replace(block, "␟", 1)
+        left_b = left_b.replace(block, "␟", 1)
+    return (total / shorter if shorter else 0.0), longest
+
+
+def block_han(block: str) -> int:
+    return sum(1 for ch in str(block or "") if "\u4e00" <= ch <= "\u9fff")
+
+
+# ---------------------------------------------------------------- 校验
+
+def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[list[str], list[str]]:
+    """单侧完整性：硬问题与提示分开返回。"""
+    problems: list[str] = []
+    warnings: list[str] = []
+    tag = f"{side} 侧"
+    if not isinstance(data, dict) or not data:
+        return [f"{tag}完整性缺失：没有打分与描述"], warnings
+
+    score = data.get("打分")
+    if not isinstance(score, int) or isinstance(score, bool) or not (SCORE_MIN <= score <= SCORE_MAX):
+        problems.append(f"{tag}完整性打分不合法：{score!r}，只能是 1 到 5 的整数")
+    text = str(data.get("描述") or "")
+    count = han(text)
+    if count < MIN_HAN:
+        problems.append(f"{tag}完整性描述只有 {count} 个汉字，少于 {MIN_HAN}")
+    if count > MAX_HAN:
+        problems.append(f"{tag}完整性描述有 {count} 个汉字，超过 {MAX_HAN}")
+    # 与 GSB 理由同一套风格闸：禁用符号、模板词、黑话、录屏/验收现场、harness 词、
+    # 版本控制口径、机械统计、依赖与网络现场（环境问题不算交付缺陷）
+    problems.extend(R.forbidden_style_problems(text, for_reason=True))
+    if not any(pattern.search(text) for pattern in EVIDENCE_PATTERNS):
+        problems.append(f"{tag}完整性描述没有任何具体文件名、命令或报错原文")
+
+    if isinstance(score, int) and score == SCORE_MAX:
+        grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
+        if len(grounds) < 2:
+            problems.append(f"{tag}完整性给 5 分，但「核对依据」不足两条（要写清逐条核对了哪些需求、"
+                            "跑过什么验证及结论）")
+        cases = [c for c in (data.get("反例") or []) if isinstance(c, dict)]
+        usable = [c for c in cases if str(c.get("场景") or "").strip()
+                  and str(c.get("动作") or "").strip() and str(c.get("观察") or "").strip()]
+        if len(usable) < 3:
+            problems.append(f"{tag}完整性给 5 分前必须先做反例：至少 3 类，每类写清场景、动作与观察"
+                            f"（现在只有 {len(usable)} 类完整反例）")
+        if R.PROCESS_NEGATIVE_RE.search(text):
+            warnings.append(f"{tag}完整性打了 5 分，描述里却出现失败或没做成的说法，核对一下")
+    elif isinstance(score, int):
+        for key, label in (("触发节点", "触发节点"), ("实际行为", "模型实际做了什么"),
+                           ("后果", "客观后果")):
+            if not str(data.get(key) or "").strip():
+                problems.append(f"{tag}完整性不是 5 分，但没有写{label}")
+        node = str(data.get("触发节点") or "").strip()
+        if node and len(node) < 12 and any(word in node for word in VAGUE_NODES):
+            warnings.append(f"{tag}触发节点只写了过程词，建议点到位次或对象：{node[:20]}")
+
+    if reason_text:
+        length, block = longest_common_block(text, reason_text)
+        if length >= REASON_OVERLAP_BLOCK and block_han(block) >= MIN_BLOCK_HAN:
+            problems.append(f"{tag}完整性描述与 GSB 理由有 {length} 字公共块（{block[:16]}），"
+                            "完整性要单独写，不能照抄对比文案")
+        elif length >= SIDES_BLOCK:
+            warnings.append(f"{tag}完整性描述与 GSB 理由有 {length} 字相同片段（{block[:16]}），"
+                            "看着主要是命令名，核对一下写法是否太像")
+    return problems, warnings
+
+
+def pair_problems(a: dict | None, b: dict | None, verdict: str) -> tuple[list[str], list[str]]:
+    """两侧之间的关系：互相查重 + 与结论的方向是否打架。"""
+    problems: list[str] = []
+    warnings: list[str] = []
+    ta = str((a or {}).get("描述") or "")
+    tb = str((b or {}).get("描述") or "")
+    if ta and tb:
+        length, block = longest_common_block(ta, tb)
+        if length >= SIDES_BLOCK and block_han(block) >= MIN_BLOCK_HAN:
+            problems.append(f"A 与 B 的完整性描述有 {length} 字公共块（{block[:16]}），两侧要各自写自己的产物")
+        elif length >= SIDES_BLOCK_HINT and block_han(block) >= MIN_BLOCK_HAN:
+            coverage, _ = stripped_block_coverage(ta, tb, SIDES_BLOCK_HINT)
+            warnings.append(f"A 与 B 的完整性描述有 {length} 字公共块，"
+                            f"8 字以上块累计覆盖 {coverage:.0%}，建议换一种说法")
+        elif length >= SIDES_BLOCK:
+            warnings.append(f"A 与 B 的完整性描述有 {length} 字相同片段（{block[:16]}），"
+                            "主要是命令名，核对一下即可")
+        if ta[:6] and ta[:6] == tb[:6]:
+            problems.append(f"A 与 B 的完整性描述句首前 6 字相同（{ta[:6]}）")
+    sa, sb = (a or {}).get("打分"), (b or {}).get("打分")
+    if isinstance(sa, int) and isinstance(sb, int) and verdict in R.VERDICTS:
+        if verdict == "A 更好" and sa < sb:
+            warnings.append(f"GSB 结论是 A 更好，但完整性 A {sa} 分低于 B {sb} 分，核对一下是否自相矛盾")
+        if verdict == "B 更好" and sb < sa:
+            warnings.append(f"GSB 结论是 B 更好，但完整性 B {sb} 分低于 A {sa} 分，核对一下是否自相矛盾")
+        if verdict == "Same" and abs(sa - sb) >= 2:
+            warnings.append(f"GSB 结论是 Same，但两侧完整性分差达到 {abs(sa - sb)} 分，核对一下")
+    return problems, warnings
+
+
+def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
+                    require_review: bool = True) -> tuple[list[str], list[str]]:
+    data = load_integrity(parent, folder)
+    reason = reason if reason is not None else R.load_reason(parent, folder)
+    reason_text = str((reason or {}).get("理由") or "")
+    verdict = str((reason or {}).get("结论") or "")
+    problems: list[str] = []
+    warnings: list[str] = []
+    for side in SIDES:
+        side_hard, side_warn = side_problems(side, data.get(side), reason_text=reason_text)
+        problems.extend(side_hard)
+        warnings.extend(side_warn)
+    pair_hard, pair_warn = pair_problems(data.get("A"), data.get("B"), verdict)
+    problems.extend(pair_hard)
+    warnings.extend(pair_warn)
+    if require_review:
+        review = C.read_json(review_path(parent, folder), {}) or {}
+        if not review:
+            problems.append("还没有做完整性描述逐句复核，先跑 "
+                            f"gsb_integrity.py review --parent {parent} --range <编号> --execute")
+        elif review.get("可疑句数"):
+            problems.append(f"完整性描述逐句复核查出 {review['可疑句数']} 处可疑句，改完再重跑 review")
+        else:
+            for side in SIDES:
+                if review.get(side, {}).get("描述") != str((data.get(side) or {}).get("描述") or ""):
+                    problems.append(f"{side} 侧完整性描述改过但没重新复核，重跑 review")
+    return problems, warnings
+
+
+def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
+    """批级：同一列（A 列 / B 列）里的句首雷同与整句重复。"""
+    problems: list[str] = []
+    warnings: list[str] = []
+    for side in SIDES:
+        texts = [(item["folder"], str(item[side])) for item in items if str(item[side]).strip()]
+        if len(texts) < 3:
+            continue
+        heads: dict[str, list[str]] = {}
+        for folder, text in texts:
+            heads.setdefault(text[:6], []).append(folder)
+        for head, folders in heads.items():
+            if len(folders) > 1 and len(folders) / len(texts) > HEAD_RATIO:
+                problems.append(f"{side} 列句首前 6 字雷同: {head!r} 出现在 {folders}")
+        seen: dict[str, str] = {}
+        for folder, text in texts:
+            for sentence in re.split(r"[。；\n]", text):
+                sentence = sentence.strip()
+                if len(sentence) < 12:
+                    continue
+                if sentence in seen and seen[sentence] != folder:
+                    problems.append(f"{side} 列整句在两条记录里重复: {sentence[:30]}")
+                seen[sentence] = folder
+        lengths = [han(text) for _, text in texts]
+        if max(lengths) - min(lengths) < LENGTH_SPREAD_WARN:
+            warnings.append(f"{side} 列完整性描述长度差只有 {max(lengths) - min(lengths)} 字，"
+                            "读起来会像同一套模板")
+    return problems, warnings
+
+
+# ---------------------------------------------------------------- review
+
+def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[dict]:
+    rows: list[dict] = []
+    for index, sentence in enumerate(re.split(r"[。；\n]", str(text or "")), start=1):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        reasons: list[str] = []
+        if re.search(r"我(?!们)", sentence):
+            reasons.append("出现第一人称，只写产物事实")
+        if re.search(r"实测|复现|跑了一遍|走了一遍|试了一遍|验了一遍", sentence):
+            reasons.append("写验收人自己的核对动作，改成产物事实")
+        hits = sorted({term for term in R.RECORDING_TERMS if term in sentence})
+        if hits:
+            reasons.append("出现验收现场口径的词: " + "、".join(hits))
+        if not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS):
+            if re.search(r"文件|组件|面板|接口|命令|报错|需求", sentence):
+                reasons.append("提到对象但没有具体文件名、命令或报错原文")
+        for label, blob in (("对侧描述", other_side_text), ("GSB 理由", reason_text)):
+            if not blob:
+                continue
+            length, block = longest_common_block(sentence, blob)
+            # 公共块里要有成句的汉字才算重复：文件名、命令名这类纯 ASCII 片段
+            # 是两侧都会点到的具体对象，口径与 side_problems 一致。
+            if length >= REASON_OVERLAP_BLOCK and block_han(block) >= MIN_BLOCK_HAN:
+                reasons.append(f"与{label}重复 {length} 字（{block[:14]}）")
+        rows.append({"序": index, "句": sentence, "判定": "可疑" if reasons else "通过",
+                     "原因": "；".join(reasons)})
+    return rows
+
+
+# ---------------------------------------------------------------- 子命令
+
+def cmd_digest(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        facts = C.read_json(C.task_paths(parent, folder)["verify"] / R.FACTS_NAME, {}) or {}
+        entry = {"编号": task["编号"], "folder": folder,
+                 "prompt": C.prompt_for_side(task),
+                 "需求点": [s for s in re.split(r"[。；\n]", C.prompt_for_side(task)) if len(s) >= 6]}
+        for side in SIDES:
+            data = facts.get(side, {})
+            events = R._raw_trace_events(parent, folder, side)
+            commands: list[dict] = []
+            for event in events:
+                command = str(event.get("command") or "")
+                if not command or not R.VERIFY_COMMAND_RE.search(command):
+                    continue
+                commands.append({"事件ID": event.get("id"), "命令": command[:160],
+                                 "结果": "失败" if event.get("error") else "通过"})
+            failures = [{"事件ID": event.get("id"), "工具": event.get("tool"),
+                         "对象": str(event.get("path") or event.get("command") or "")[:120]}
+                        for event in events if event.get("error")]
+            entry[side] = {
+                "改过的文件": [f.get("path") for f in (data.get("diff") or {}).get("files", [])],
+                "diff": (data.get("diff") or {}).get("shortstat", ""),
+                "验证命令": commands[:12],
+                "报错事件": failures[:8],
+                "启动复核": {k: v for k, v in (data.get("startup") or {}).items()
+                             if k in ("listening", "ready_seconds", "startup_failed", "failed_reason")},
+                "自述摘要": _last_assistant_text(parent, folder, side)[:240],
+            }
+        rows.append(entry)
+    C.print_json({"parent": str(parent), "rows": rows})
+
+
+def _last_assistant_text(parent: Path, folder: str, side: str) -> str:
+    path = C.side_dir(parent, folder, side, "traces") / "round-1.jsonl"
+    if not path.exists():
+        return ""
+    last = ""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        content = (row.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    last = text
+    return last
+
+
+def _collect_items(parent: Path, tasks: list[dict]) -> list[dict]:
+    items = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        data = load_integrity(parent, folder)
+        items.append({"编号": task["编号"], "folder": folder,
+                      "A": str((data.get("A") or {}).get("描述") or ""),
+                      "B": str((data.get("B") or {}).get("描述") or "")})
+    return items
+
+
+def cmd_todo(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+             if not C.is_skipped(t)]
+    missing, blocked = [], []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        if C.is_frozen(parent, folder):
+            continue
+        data = load_integrity(parent, folder)
+        if not data.get("A") or not data.get("B"):
+            missing.append({"编号": task["编号"], "folder": folder, "原因": "还没有完整性打分与描述"})
+            continue
+        hard, _ = record_problems(parent, folder, require_review=False)
+        if hard:
+            blocked.append({"编号": task["编号"], "folder": folder, "问题": hard[:4]})
+    payload = {"parent": str(parent), "missing": missing, "blocked": blocked,
+               "counts": {"missing": len(missing), "blocked": len(blocked)}}
+    if args.execute:
+        C.write_json(parent / "runs" / "integrity-todo.json", payload)
+    C.print_json(payload)
+
+
+def cmd_check(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+             if not C.is_skipped(t)]
+    rows = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        hard, warn = record_problems(parent, folder)
+        data = load_integrity(parent, folder)
+        rows.append({"编号": task["编号"], "folder": folder,
+                     "A": (data.get("A") or {}).get("打分"),
+                     "B": (data.get("B") or {}).get("打分"),
+                     "问题": hard, "提示": warn})
+    batch_problems, batch_warnings = cross_record_problems(_collect_items(parent, tasks))
+    C.print_json({"parent": str(parent), "rows": rows,
+                  "batch_problems": batch_problems, "batch_warnings": batch_warnings,
+                  "ok": not batch_problems and all(not row["问题"] for row in rows)})
+
+
+PROBE_NAME = "round-1.integrity-probe.json"
+
+# 边界输入这一档按项目类型给：画布类应用试超范围尺寸，PDF 阅读器试缩放上下限
+BOUNDARY_JS = """
+async () => {
+  const out = {步骤: [], 报错: []};
+  const byText = (selector, text) => Array.from(document.querySelectorAll(selector))
+    .find(node => (node.textContent || '').includes(text));
+  const editor = document.querySelector('.canvas-wrapper, .canvas-area');
+  if (editor) {
+    const input = document.querySelector('.header-toolbar .el-input-number input')
+      || document.querySelector('.canvas-size input');
+    const apply = byText('.header-toolbar button, .canvas-size button', '应用');
+    if (input && apply) {
+      input.value = '999';
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      input.dispatchEvent(new Event('change', {bubbles: true}));
+      await new Promise(r => setTimeout(r, 300));
+      apply.click();
+      await new Promise(r => setTimeout(r, 800));
+      out.步骤.push('把画布宽度填成 999 毫米再点应用');
+      out.观察 = document.querySelector('.canvas-info') ? document.querySelector('.canvas-info').innerText.replace(/\\s+/g,' ').slice(0,120) : '';
+      return out;
+    }
+    out.报错.push('没找到画布尺寸输入框');
+    return out;
+  }
+  const viewer = document.querySelector('.pdf-viewer');
+  if (viewer) {
+    const sample = byText('.toolbar__sample-btn', '示例二')
+      || document.querySelector('.toolbar__sample-btn');
+    if (sample) { sample.click(); await new Promise(r => setTimeout(r, 2500)); }
+    const fit = document.querySelector('button[title="适合宽度"]');
+    const zoom = document.querySelector('button[title="放大"]');
+    if (fit) { fit.click(); await new Promise(r => setTimeout(r, 800)); }
+    for (let i = 0; i < 5 && zoom; i++) { zoom.click(); await new Promise(r => setTimeout(r, 250)); }
+    if (fit) { fit.click(); await new Promise(r => setTimeout(r, 800)); }
+    out.步骤.push('打开示例文档后连点放大再回到适合宽度');
+    const z = document.querySelector('.toolbar__zoom-value');
+    out.观察 = z ? `缩放读数 ${z.innerText.trim()}` : '';
+    return out;
+  }
+  out.报错.push('既不是画布应用也不是阅读器，无法做边界反例');
+  return out;
+}
+"""
+
+
+def _probe_markers(page) -> dict:
+    return page.evaluate("""() => ({
+      editor: !!document.querySelector('.canvas-wrapper, .canvas-area'),
+      viewer: !!document.querySelector('.pdf-viewer'),
+      elements: document.querySelectorAll('.canvas-element').length,
+      layers: document.querySelectorAll('.layer-item').length,
+      pages: document.querySelectorAll('.pdf-page-wrapper, .pdf-page').length,
+      rootText: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 120),
+    })""")
+
+
+def probe_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
+    import gsb_recorder as REC
+    from playwright.sync_api import sync_playwright
+
+    folder = task["子文件夹名称"]
+    plan = C.read_json(C.task_paths(parent, folder)["verify"] / "recording-plan.json", {}) or {}
+    serve_cmd = str(plan.get("serve_cmd") or "").strip()
+    entry: dict = {"folder": folder, "side": side, "反例": [], "报错": []}
+    if not serve_cmd:
+        entry["error"] = "没有录制方案，起不了服务"
+        return entry
+    if not execute:
+        entry["dry_run"] = True
+        return entry
+    workspace = C.task_paths(parent, folder)[f"workspace{side}"]
+    port = REC.free_port(C.SIDE_PORT_BASE[side] + int(task["编号"]))
+    url = str(plan.get("url") or f"http://127.0.0.1:{port}/").replace("{port}", str(port))
+    command = f"cd {shlex.quote(str(workspace))} && {serve_cmd.replace('{port}', str(port))}"
+    process = subprocess.Popen(["bash", "-lc", command], cwd=str(workspace),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+    errors: list[str] = []
+    try:
+        if not REC.wait_for_port(port, timeout=150):
+            entry["error"] = "服务没起来（端口没监听）"
+            return entry
+        steps = plan.get("steps") or []
+        with sync_playwright() as play:
+            browser = play.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            page.on("console", lambda m: errors.append(f"{m.type}: {m.text[:120]}")
+                    if m.type == "error" else None)
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {str(e)[:120]}"))
+
+            def run_steps() -> None:
+                for step in steps:
+                    try:
+                        REC._run_step(page, step)
+                    except Exception:  # noqa: BLE001 - 反例只记观察，不因一步失败中断
+                        pass
+                    page.wait_for_timeout(500)
+
+            # 反例一：跑一遍演示动作，刷新后重进，看状态与画面还在不在
+            page.goto(url, wait_until="load", timeout=60000)
+            page.wait_for_timeout(1500)
+            run_steps()
+            before = _probe_markers(page)
+            page.reload(wait_until="load")
+            page.wait_for_timeout(2000)
+            after = _probe_markers(page)
+            entry["反例"].append({
+                "场景": "跑完演示动作后刷新重进",
+                "动作": "按录制方案走一遍，然后重新加载页面",
+                "观察": (f"刷新前元件 {before['elements']} 个 / 图层 {before['layers']} 条 / 页面 "
+                        f"{before['pages']} 个，刷新后 {after['elements']} / {after['layers']} / "
+                        f"{after['pages']}，页面仍能渲染：{after['rootText'][:60]}"),
+            })
+
+            # 反例二：同一串动作连做两遍，看会不会重复叠加或报错
+            page.goto(url, wait_until="load", timeout=60000)
+            page.wait_for_timeout(1500)
+            run_steps()
+            once = _probe_markers(page)
+            run_steps()
+            twice = _probe_markers(page)
+            entry["反例"].append({
+                "场景": "同一串操作连着做两遍",
+                "动作": "把录制方案的步骤连跑两轮",
+                "观察": (f"第一轮后元件 {once['elements']} 个 / 页面 {once['pages']} 个，第二轮后 "
+                        f"{twice['elements']} / {twice['pages']}，期间控制台报错 {len(errors)} 条"),
+            })
+
+            # 反例三：空态与超范围输入
+            page.goto(url, wait_until="load", timeout=60000)
+            page.wait_for_timeout(1500)
+            boundary = page.evaluate(BOUNDARY_JS)
+            entry["反例"].append({
+                "场景": "空态下给超范围或边界输入",
+                "动作": "；".join(boundary.get("步骤") or []) or "（没有可用的边界动作）",
+                "观察": (boundary.get("观察") or "")[:160]
+                + (f"；报错：{'; '.join(boundary.get('报错') or [])}" if boundary.get("报错") else ""),
+            })
+            context.close()
+            browser.close()
+        entry["控制台报错"] = errors[:10]
+    finally:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except Exception:
+            pass
+        time.sleep(1)
+    return entry
+
+
+def cmd_probe(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+             if not C.is_skipped(t)]
+    sides = SIDES if args.side == "both" else (args.side,)
+    rows = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        path = C.task_paths(parent, folder)["verify"] / PROBE_NAME
+        payload = C.read_json(path, {}) or {}
+        changed = False
+        for side in sides:
+            entry = probe_side(parent, task, side, execute=args.execute)
+            payload[side] = entry
+            changed = True
+            rows.append(entry)
+            print(f"[{folder}-{side}] 反例 {len(entry.get('反例') or [])} 条；"
+                  f"报错 {entry.get('error') or '无'}", flush=True)
+        if args.execute and changed:
+            C.write_json(path, payload)
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "rows": rows[:60], "ok": all(not row.get("error") for row in rows)})
+
+
+def cmd_review(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+             if not C.is_skipped(t)]
+    rows = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        data = load_integrity(parent, folder)
+        reason = R.load_reason(parent, folder)
+        reason_text = str((reason or {}).get("理由") or "")
+        payload: dict = {"编号": task["编号"], "folder": folder}
+        total = 0
+        for side in SIDES:
+            text = str((data.get(side) or {}).get("描述") or "")
+            other = str((data.get("B" if side == "A" else "A") or {}).get("描述") or "")
+            detail = review_rules(text, other_side_text=other, reason_text=reason_text)
+            suspicious = [row for row in detail if row["判定"] == "可疑"]
+            total += len(suspicious)
+            payload[side] = {"描述": text, "句数": len(detail),
+                             "可疑句数": len(suspicious), "可疑句": suspicious[:6]}
+        payload["可疑句数"] = total
+        if args.execute:
+            C.write_json(review_path(parent, folder), payload)
+        rows.append(payload)
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "rows": rows, "ok": all(not row["可疑句数"] for row in rows),
+                  "总计可疑句": sum(row["可疑句数"] for row in rows)})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CC GSB 交付完整性打分与描述")
+    sub = parser.add_subparsers(dest="command", required=True)
+    digest = sub.add_parser("digest")
+    digest.add_argument("--parent", required=True)
+    digest.add_argument("--range", default="")
+    todo = sub.add_parser("todo")
+    todo.add_argument("--parent", required=True)
+    todo.add_argument("--range", default="")
+    todo.add_argument("--execute", action="store_true")
+    review = sub.add_parser("review")
+    review.add_argument("--parent", required=True)
+    review.add_argument("--range", default="")
+    review.add_argument("--execute", action="store_true")
+    check = sub.add_parser("check")
+    check.add_argument("--parent", required=True)
+    check.add_argument("--range", default="")
+    probe = sub.add_parser("probe")
+    probe.add_argument("--parent", required=True)
+    probe.add_argument("--range", default="")
+    probe.add_argument("--side", choices=("A", "B", "both"), default="both")
+    probe.add_argument("--execute", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    {"digest": cmd_digest, "todo": cmd_todo, "review": cmd_review,
+     "check": cmd_check, "probe": cmd_probe}[args.command](args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

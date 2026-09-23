@@ -2264,8 +2264,16 @@ def cmd_bind_process(args) -> None:
         text = str(reason.get("理由") or "")
         claims = _process_claim_sentences(text)
         if not claims:
+            # 文案改过之后可能已经没有过程句了，上一轮留下的「过程依据」必须一起清掉：
+            # 留着就成了一条对不上任何句子的僵尸绑定，人工核理由时会看到理由里没有的断言。
+            if reason.get("过程依据"):
+                reason["过程依据"] = []
+                reason["schema_version"] = 2
+                if args.execute:
+                    C.write_json(Path(parent) / folder / "verify" / "round-1.reason.json", reason)
             rows.append({"编号": task["编号"], "folder": folder, "过程句": 0,
-                         "绑定事件": 0, "未解决": []})
+                         "绑定事件": 0, "未解决": [],
+                         "清理过期绑定": 1 if not args.execute else "已清理"})
             continue
         events = {side: _raw_trace_events(parent, folder, side) for side in C.SIDES}
         bindings = []

@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gsb_common as C  # noqa: E402
+import gsb_integrity as I  # noqa: E402
 import gsb_reason as R  # noqa: E402
 
 COLUMNS = [
@@ -27,7 +28,10 @@ COLUMNS = [
     "Harness", "Harness 版本", "操作系统", "环境可复现等级", "初始环境快照",
     "A-SessionID", "A-轨迹文件", "A-产物快照", "A-运行录屏",
     "B-SessionID", "B-轨迹文件", "B-产物快照", "B-运行录屏",
-    "GSB 结论", "GSB 理由", "备注", "数据状态", "更新时间",
+    "GSB 结论", "GSB 理由",
+    # 甲方 2026-09-23 新增：A / B 两侧各自的交付完整性打分与描述
+    "A-完整性打分", "A-完整性描述", "B-完整性打分", "B-完整性描述",
+    "备注", "数据状态", "更新时间",
 ]
 
 SHA_RE = re.compile(r"/commit/([0-9a-f]{40})$")
@@ -141,6 +145,12 @@ def row_for(parent: Path, task: dict) -> dict:
         row[f"{side}-轨迹文件"] = side_data.get("trace", "")
         row[f"{side}-产物快照"] = side_data.get("permalink", "")
         row[f"{side}-运行录屏"] = str(C.side_dir(parent, folder, side, "records") / "recording.mp4")
+    # 交付完整性：A / B 各自的打分与描述（甲方 2026-09-23 新增）
+    integrity = I.load_integrity(parent, folder)
+    for side in C.SIDES:
+        side_data = integrity.get(side) or {}
+        row[f"{side}-完整性打分"] = side_data.get("打分", "")
+        row[f"{side}-完整性描述"] = side_data.get("描述", "")
     return row
 
 
@@ -160,7 +170,12 @@ def load_rows(parent: Path) -> list[dict]:
 
 
 def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
-    """replace=True 时按编号就地改写已有行，不追加重复行。"""
+    """replace=True 时按编号就地改写已有行，不追加重复行。
+
+    表头按名字对位：旧表里多出来的列（例如提交环节补在最右的 `提交状态`）原地保留，
+    COLUMNS 里新增的列（2026-09-23 的 A/B 完整性四列）追加到表头最右，
+    不会因为列序变化把已有数据写到别的格子里。
+    """
     import openpyxl
 
     path = Path(parent) / C.RESULT_NAME
@@ -171,7 +186,16 @@ def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = C.RESULT_SHEET
-        ws.append(COLUMNS)
+    header = [str(c.value).strip() if c.value is not None else "" for c in ws[1]] \
+        if ws.max_row >= 1 else []
+    if header and not any(header):
+        header = []          # 全新的空表：表头直接按 COLUMNS 起，别留一个空列把编号顶到第二列
+    for column in COLUMNS:
+        if column and column not in header:
+            header.append(column)
+    for column_no, name in enumerate(header, start=1):
+        ws.cell(row=1, column=column_no, value=name)
+    position = {name: idx for idx, name in enumerate(header, start=1) if name}
     index: dict[str, int] = {}
     if replace:
         for row_no, values in enumerate(ws.iter_rows(values_only=True), start=1):
@@ -179,13 +203,14 @@ def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
                 continue
             index[str(values[0]).strip()] = row_no
     for row in rows:
-        values = [row.get(col, "") for col in COLUMNS]
         row_no = index.get(str(row.get("编号", "")).strip())
         if row_no:
-            for col_no, value in enumerate(values, start=1):
-                ws.cell(row=row_no, column=col_no, value=value)
+            for column, value in row.items():
+                col_no = position.get(str(column).strip())
+                if col_no:
+                    ws.cell(row=row_no, column=col_no, value=value)
         else:
-            ws.append(values)
+            ws.append([row.get(name, "") for name in header])
     wb.save(path)
 
 
@@ -452,6 +477,11 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
         # 逐句复核是独立一层：冻结记录不重复要求
         if not frozen:
             problems.extend(R.review_problems(parent, folder))
+    if folder:
+        # 交付完整性（A / B 各一份打分与描述）：冻结记录只查值是否合法，不要求复核文件
+        integrity_problems, _ = I.record_problems(parent, folder, reason=reason,
+                                                   require_review=not frozen)
+        problems.extend(integrity_problems)
     base_sha = SHA_RE.search(str(row.get("初始环境快照", "")))
     if not base_sha:
         problems.append("初始环境快照不是 40 位 commit permalink")

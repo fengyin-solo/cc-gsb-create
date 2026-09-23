@@ -39,6 +39,15 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 - **理由只写场内证据**：录屏与验收现场，以及验收人自己在本地做的验证（本地跑测试、起服务看结果、
   临时写的校验或复现脚本、没提交进 git 的脚本），一句都不许进理由。这些是场外环境的动作，
   不是 A、B 两次模型运行的产物与过程。轨迹里真跑过、产物里真有的测试与验证照旧可以写。
+- **交付完整性单独写，只评这一次跑的交付**（甲方 2026-09-23 新增字段）：A、B 两侧各一份
+  `完整性打分`（1 到 5，5 分满分）与 `完整性描述`，写在 `<任务目录>/verify/round-1.integrity.json`。
+  只判需求功能点是否完整实现、代码能不能跑、有没有虚假成功；规划、推理、工具调用这些过程维度
+  写进 GSB 理由，不写在这里。5 分必须先做过至少三类反例并留下场景与观察，另写清逐条核对了哪些
+  需求、跑过什么验证、结论是什么；不给 5 分必须写清触发节点、模型实际做了什么、客观后果，
+  判虚假成功要写清宣称改了什么与实际改了什么。描述 30 到 300 汉字，指到具体文件名、命令或
+  报错原文。允许与 GSB 分析有少量重复，**严禁整段照抄**（公共块 >= 12 字直接拦），A、B 两侧
+  互相也查重（>= 18 字直接拦，8 到 17 字提示）。口径见
+  [references/integrity-rubric.md](references/integrity-rubric.md)。
 - **只有用户明确说「请帮我批量提交数据」才提交**，平时不自动提；提交走平台的 GSB 专用模块，
   不是旧的满意度表单，接口与字段口径见 [references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)。
 
@@ -121,6 +130,13 @@ python3 scripts/gsb_reason.py bind-process --parent "$PARENT" --range 1-21 --exe
 # 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
 python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
+# 交付完整性：A / B 各一份打分与描述（甲方新增字段），写进 verify/round-1.integrity.json
+# 先看原料：按侧列出需求点、改过的文件、轨迹里真跑过的验证命令与报错、启动复核、模型自述
+python3 scripts/gsb_integrity.py digest --parent "$PARENT" --range 1-21
+# 5 分要先做至少三类反例（场景/动作/观察）并写核对依据；非 5 分写触发节点/实际行为/后果
+python3 scripts/gsb_integrity.py todo --parent "$PARENT" --execute    # 缺哪几条
+python3 scripts/gsb_integrity.py review --parent "$PARENT" --range 1-21 --execute
+python3 scripts/gsb_integrity.py check  --parent "$PARENT" --range 1-21
 # 判 Same 的还要交两份东西，缺一件写不进表、提交不出去：四角度留痕 + 独立复核
 python3 scripts/gsb_reason.py same-check  --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py adversarial --parent "$PARENT" --range 1-21 --execute
@@ -168,6 +184,9 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
 每轮结束和整批收口时还会做一次**理由体检**（`gsb_reason.py check` 的严格档）：没绑定原始
 轨迹、模板腔、骨架雷同、批级查重这些都不算交付完成，按类计数写进 `runs/reason-gate.json`，
 并在结束语里报「理由未过 N 条」。所以整批不会在理由还没写好时看着"跑完了"。
+同一时刻也做一次**完整性体检**（`gsb_integrity.py check`）：A / B 两侧缺打分或缺描述、
+5 分没做反例、描述照抄 GSB 理由或两侧撞车，都算没交付完，计数写进 `runs/integrity-gate.json`，
+结束语里报「完整性未过 N 条」。
 
 被预算砍掉、熔断或被网关拖住而转成 `deferred` 的侧，用 `resume` 单独补，已交付的不动：
 
@@ -293,6 +312,8 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
 | `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`；平台允许 200 到 500 汉字，本 skill 目标 200 到 260 汉字，复杂题最多写到约 280，只写模型运行差异 |
+| `verify/round-1.integrity.json` | 读完两侧产物与轨迹后写 | A / B 各一份 `打分`（1 到 5）与 `描述`（30 到 300 汉字）；5 分带 `核对依据` 与至少三类 `反例`，非 5 分带 `触发节点` / `实际行为` / `后果`；平台只收 `描述`，所以依据（5 分）或触发节点 / 实际行为 / 后果（非 5 分）也要写进描述正文；只评这一次跑的交付完整性 |
+| `verify/round-1.integrity-review.json` | `gsb_integrity.py review --execute` 写 | 完整性描述的逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`（特别复杂的判 `地狱`，别整批一律 `困难`）、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
@@ -364,6 +385,10 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 覆盖度打回先重提 | `gsb_submit.py audit/fix` | 返修按规则分两路：**G5「过程与产物未同时覆盖」先原样重提**（覆盖度模型判断，同文案会翻转，实测 4887 原样重提即过），同一条文案被这条连拒两次才改判「改写」；**G6「理由与轨迹对不上」直接改写**（平台每次都点名轨迹里的具体位置，实测 5013 同文案连提 4 次全挂）。「改写」类如果表里文案与平台上被拒的那份一字不差，`fix` 直接停下报 `need-rewrite`，不发这个 PUT |
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
+| 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 30 到 300 汉字、没有具体文件名或报错原文、出现录屏与验收现场口径，都拦 |
+| 5 分先做反例 | `gsb_integrity.py check` | 打 5 分必须留至少三类反例（场景 / 动作 / 观察）与至少两条核对依据；反例不足、只写「没问题」都不给过 |
+| 完整性与理由不重复（G12 本地口径） | `gsb_integrity.py check`、`gsb_submit.py` | 与同一条 GSB 理由的公共块 >= 12 字直接拦（严禁照抄对比文案）；A 与 B 两侧描述的公共块 >= 18 字直接拦、8 到 17 字提示；同一列句首前 6 字雷同或整句重复也拦 |
+| 完整性与结论不自相矛盾 | `gsb_integrity.py check` | 结论判 A 更好但 A 的完整性分低于 B、或判 Same 而两侧分差 >= 2，给提示要求核对 |
 | 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，列出来等人工换题或重跑 |
@@ -381,6 +406,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 - 录屏三段式做法与 720p / 90 秒约束：[references/recording.md](references/recording.md)
 - 项目级运行环境与 `.gsb-runtime` 契约：[references/project-runtime.md](references/project-runtime.md)
 - 对比分析与 GSB 理由写法、风格闸门：[references/gsb-reason.md](references/gsb-reason.md)
+- 交付完整性打分与描述的档位、反例前置与查重口径：[references/integrity-rubric.md](references/integrity-rubric.md)
 - 本地结果表字段契约：[references/result-workbook.md](references/result-workbook.md)
 - 验收数据预览页与本地服务：[references/preview.md](references/preview.md)
 - SOLO-QA GSB 提交接口、字段映射与质检规则码：[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)

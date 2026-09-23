@@ -38,6 +38,7 @@ RECORDER = SKILL_DIR / "scripts" / "gsb_recorder.py"
 FACTS = SKILL_DIR / "scripts" / "gsb_facts.py"
 RESULT = SKILL_DIR / "scripts" / "gsb_result.py"
 REASON = SKILL_DIR / "scripts" / "gsb_reason.py"
+INTEGRITY = SKILL_DIR / "scripts" / "gsb_integrity.py"
 
 REC = None  # 录屏模块按需加载：它带着 playwright / Quartz 这些重依赖
 
@@ -198,6 +199,78 @@ def reason_gate(parent: Path, args) -> dict:
     return gate
 
 
+INTEGRITY_GATE_LABELS = (
+    ("缺完整性", "完整性缺失"),
+    ("打分不合法", "打分不合法"),
+    ("反例不足", "必须先做反例"),
+    ("缺四要素", "却不是 5 分，但没有写"),
+    ("照抄理由", "与 GSB 理由有"),
+    ("两侧撞车", "完整性描述有"),
+    ("查重与长度", "雷同"),
+    ("其他", ""),
+)
+
+
+def integrity_gate(parent: Path, args) -> dict:
+    """收口体检：A / B 两侧的交付完整性打分与描述是否齐全、合规。
+
+    甲方 2026-09-23 新增这两个字段，写在 `<任务目录>/verify/round-1.integrity.json`。
+    跟理由体检同一个道理：不知道哪几条没写，整批就会看着"跑完了"。
+    """
+    cmd = [sys.executable, str(INTEGRITY), "check", "--parent", str(parent)]
+    if getattr(args, "range", ""):
+        cmd += ["--range", args.range]
+    try:
+        result = C.run_command(cmd, cwd=parent, timeout=900)
+    except Exception as exc:  # noqa: BLE001 - 体检本身失败不该拖垮守护
+        return {"ok": False, "error": str(exc)[:200], "bad": [], "batch": [], "counts": {}}
+    try:
+        data = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"ok": False, "error": (result.stderr or result.stdout or "")[-300:],
+                "bad": [], "batch": [], "counts": {}}
+    bad: list[dict] = []
+    counts: dict[str, int] = {}
+    for row in data.get("rows") or []:
+        problems = row.get("问题") or []
+        if not problems:
+            continue
+        label = next((name for name, needle in INTEGRITY_GATE_LABELS
+                      if needle and any(needle in item for item in problems)), "其他")
+        counts[label] = counts.get(label, 0) + 1
+        bad.append({"folder": row.get("folder"), "编号": row.get("编号"),
+                    "类": label, "问题": problems[:2]})
+    batch = data.get("batch_problems") or []
+    for text in batch:
+        label = next((name for name, needle in INTEGRITY_GATE_LABELS
+                      if needle and needle in text), "其他")
+        counts[label] = counts.get(label, 0) + 1
+    gate = {"ok": bool(data.get("ok")) and not bad and not batch,
+            "bad": bad, "batch": batch, "counts": counts, "updated_at": C.now_iso()}
+    C.write_json(parent / "runs" / "integrity-gate.json", gate)
+    return gate
+
+
+def report_integrity_gate(parent: Path, gate: dict, *, first: bool = False) -> None:
+    if gate.get("error"):
+        log(parent, f"完整性体检没能跑起来：{gate['error'][:160]}")
+        return
+    counts = gate.get("counts") or {}
+    if gate.get("ok"):
+        if first:
+            log(parent, "完整性体检通过：A / B 两侧的打分与描述都齐、都合规")
+        return
+    detail = "、".join(f"{name} {count} 条" for name, count in counts.items()) or "无"
+    log(parent, f"完整性体检：{len(gate.get('bad') or [])} 条不合格、批级问题 "
+                f"{len(gate.get('batch') or [])} 条（{detail}）")
+    for item in (gate.get("bad") or [])[:5]:
+        log(parent, f"  {item.get('编号')} {item.get('folder')}：{item.get('类')} —— "
+                    f"{(item.get('问题') or [''])[0][:90]}")
+    log(parent, "完整性还没到可交付状态：先 `gsb_integrity.py digest` 看这一条两侧的"
+                "产物与验证事件，写 `verify/round-1.integrity.json`（5 分要先做反例），"
+                "再 `gsb_integrity.py review --execute` 与 `gsb_integrity.py check` 复检")
+
+
 def reason_gate_line(gate: dict) -> str:
     if gate.get("error"):
         return f"理由体检没能跑起来：{gate['error'][:160]}"
@@ -245,6 +318,7 @@ def supervise(args) -> dict:
     warn_budgets(parent, args)
     rounds, no_progress, last_pending = 0, 0, None
     last_gate_signature = None
+    last_integrity_signature = None
     history: list[dict] = []
     while rounds < max(1, args.max_rounds):
         rounds += 1
@@ -316,6 +390,12 @@ def supervise(args) -> dict:
         if gate_signature != last_gate_signature:
             last_gate_signature = gate_signature
             report_reason_gate(parent, gate)
+        integrity = integrity_gate(parent, args)
+        integrity_signature = json.dumps(integrity.get("counts") or {}, ensure_ascii=False,
+                                        sort_keys=True)
+        if integrity_signature != last_integrity_signature:
+            last_integrity_signature = integrity_signature
+            report_integrity_gate(parent, integrity)
         history.append({"round": rounds, "pending": len(pending)})
         time.sleep(10)
 
@@ -325,12 +405,16 @@ def supervise(args) -> dict:
     waiting = waiting_push(parent, tasks)
     gate = reason_gate(parent, args)
     report_reason_gate(parent, gate, first=True)
+    integrity = integrity_gate(parent, args)
+    report_integrity_gate(parent, integrity, first=True)
     summary = {"parent": str(parent), "rounds": rounds, "pending_sides": pending,
                "missing_recordings": missing, "stuck_recordings": stuck,
-               "waiting_push": waiting, "reason_gate": gate, "history": history}
+               "waiting_push": waiting, "reason_gate": gate,
+               "integrity_gate": integrity, "history": history}
     log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条，"
                 f"人工待处理录屏 {len(stuck)} 条，等对侧一起推 {len(waiting)} 条，"
-                f"理由未过 {len(gate.get('bad') or [])} 条")
+                f"理由未过 {len(gate.get('bad') or [])} 条，"
+                f"完整性未过 {len(integrity.get('bad') or [])} 条")
     C.print_json(summary)
     return summary
 

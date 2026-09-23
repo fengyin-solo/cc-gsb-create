@@ -377,6 +377,16 @@ def build_payload(row: dict, fields: list[dict]) -> tuple[dict, list[str], list[
     if data.get("a_artifact_snapshot") and data.get("a_artifact_snapshot") == data.get("b_artifact_snapshot"):
         problems.append("A、B 的产物快照是同一个 commit")
 
+    # 交付完整性：甲方 2026-09-23 新增，A / B 各一份打分与描述。
+    # 平台字段名要先 probe 确认，这里按候选名逐个找，找不到就明确报出来，绝不猜一个就发。
+    for column, candidates in INTEGRITY_FIELDS.items():
+        key = next((name for name in candidates if name in by_key), None)
+        if key is None:
+            problems.append(f"平台 schema 里没有「{column}」对应的字段（候选名 "
+                            f"{'/'.join(candidates)}），先跑 probe 确认平台字段名再提交")
+            continue
+        put(key, row.get(column))
+
     for key in ATTACHMENT_KEYS + VIDEO_KEYS:
         source = Path(str(row.get(SOURCES[key], "")))
         if not str(source) or str(source) in ("", "."):
@@ -418,6 +428,19 @@ SOURCES = {
     "b_artifact_snapshot": "B-产物快照",
     "a_screencast": "A-运行录屏",
     "b_screencast": "B-运行录屏",
+}
+
+# 交付完整性四列 → 平台上可能出现的 field_key（按顺序取第一个真存在的）。
+# 任何一条都必须在 probe 出来的 form-schema 里对上，找不到就地报错，不硬猜。
+INTEGRITY_FIELDS = {
+    "A-完整性打分": ("a_completeness_score", "a_integrity_score", "a_completion_score",
+                     "a_delivery_score", "a_completeness_rating"),
+    "A-完整性描述": ("a_completeness_comment", "a_completeness_desc", "a_integrity_comment",
+                     "a_completeness_description", "a_delivery_comment"),
+    "B-完整性打分": ("b_completeness_score", "b_integrity_score", "b_completion_score",
+                     "b_delivery_score", "b_completeness_rating"),
+    "B-完整性描述": ("b_completeness_comment", "b_completeness_desc", "b_integrity_comment",
+                     "b_completeness_description", "b_delivery_comment"),
 }
 
 

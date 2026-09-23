@@ -19,6 +19,7 @@ sys.path.insert(0, str(SKILL / "scripts"))
 
 import gsb_common as C  # noqa: E402
 import gsb_facts as FACTS  # noqa: E402
+import gsb_integrity as INTEG  # noqa: E402
 import gsb_recorder as REC  # noqa: E402
 import gsb_reason as R  # noqa: E402
 import gsb_result as RES  # noqa: E402
@@ -358,6 +359,14 @@ def _build_fake_parent(tmp_path: Path) -> Path:
                   "依据": ["A.diff", "A.trace", "A.startup", "B.diff", "B.trace", "B.startup"]})
     C.write_json(task_dir / "verify/round-1.reason-review.json",
                  {"编号": 1, "folder": folder, "模式": "rules", "可疑句数": 0, "句子": []})
+    # 2026-09-23：甲方新增 A / B 两侧的交付完整性打分与描述，夹具一并带上
+    integrity_a = _integrity_side()
+    integrity_b = _integrity_side(
+        描述=B_INTEGRITY_TEXT)
+    C.write_json(task_dir / "verify" / INTEG.NAME, {"A": integrity_a, "B": integrity_b})
+    C.write_json(task_dir / "verify" / INTEG.REVIEW_NAME,
+                 {"可疑句数": 0,
+                  "A": {"描述": integrity_a["描述"]}, "B": {"描述": integrity_b["描述"]}})
     return parent
 
 
@@ -1296,6 +1305,15 @@ GSB_FIELDS = [
      "options": ["A 更好", "Same", "B 更好"], "max_length": 0},
     {"field_key": "gsb_reason", "label": "GSB 理由", "is_required": True, "options": [], "max_length": 0},
     {"field_key": "remark", "label": "备注", "is_required": False, "options": [], "max_length": 0},
+    # 甲方 2026-09-23 新增：A / B 两侧的交付完整性打分与描述
+    {"field_key": "a_completeness_score", "label": "A-完整性打分", "is_required": True,
+     "options": ["1", "2", "3", "4", "5"], "max_length": 0},
+    {"field_key": "a_completeness_comment", "label": "A-完整性描述", "is_required": True,
+     "options": [], "max_length": 300},
+    {"field_key": "b_completeness_score", "label": "B-完整性打分", "is_required": True,
+     "options": ["1", "2", "3", "4", "5"], "max_length": 0},
+    {"field_key": "b_completeness_comment", "label": "B-完整性描述", "is_required": True,
+     "options": [], "max_length": 300},
 ]
 
 
@@ -1321,6 +1339,10 @@ def _submit_row(tmp_path: Path, **override) -> dict:
         "B-产物快照": f"https://github.com/o/r/commit/{'c' * 40}",
         "B-运行录屏": str(work / "records" / "b.mp4"),
         "GSB 结论": "A 更好", "GSB 理由": GOOD_REASON, "备注": "", "数据状态": "有效",
+        "A-完整性打分": 4, "A-完整性描述": GOOD_INTEGRITY_TEXT,
+        "B-完整性打分": 4,
+        "B-完整性描述": ("顶部导航入口这一条已经交付：Header.tsx 里加入口并在 router.ts 注册路由，"
+                        "npm run build 通过，切到设置页再回来入口仍然可用。"),
     }
     row.update(override)
     return row
@@ -3762,3 +3784,148 @@ def test_supervise_reason_gate_reports_unbound(tmp_path: Path) -> None:
     assert gate["ok"] is False
     assert gate["counts"].get("未绑定轨迹") == 1, gate
     assert gate["bad"][0]["folder"] == "99000031-codegen-1"
+
+
+# ---------------------------------------------------------------- 交付完整性
+
+B_INTEGRITY_TEXT = (
+    "顶部导航入口这一条需求已经交付：Header.tsx 里加入口并在 router.ts 注册了路由，"
+    "切换页面再回来入口仍然可用。没有发现没做或做偏的功能点。"
+)
+GOOD_INTEGRITY_TEXT = (
+    "收藏总览需求已经交付：Sidebar.tsx 里接入看板并复用 design.ts 的配色，"
+    "重新加载之后选择还在，空态补了说明文字。没有发现没做或做偏的功能点。"
+)
+
+
+def _integrity_side(**overrides) -> dict:
+    data = {"打分": 4, "描述": GOOD_INTEGRITY_TEXT,
+            "触发节点": "空态下只显示一行灰字（Sidebar.tsx 的 empty 分支）",
+            "实际行为": "只在空态渲染一行灰字，没有做引导按钮",
+            "后果": "用户第一次进来不知道要先添加元件",
+            "依据": ["A.diff", "A.trace", "A.startup"]}
+    data.update(overrides)
+    return data
+
+
+def test_integrity_requires_both_sides_and_score_range() -> None:
+    problems, _ = INTEG.side_problems("A", None, reason_text="")
+    assert any("完整性缺失" in item for item in problems)
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=6), reason_text="")
+    assert any("打分不合法" in item for item in problems)
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分="5"), reason_text="")
+    assert any("打分不合法" in item for item in problems)
+
+
+def test_integrity_description_length_and_evidence() -> None:
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述="太短了"), reason_text="")
+    assert any("少于" in item for item in problems)
+    long_text = GOOD_INTEGRITY_TEXT * 8
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=long_text), reason_text="")
+    assert any("超过" in item for item in problems)
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(描述="这一版把侧栏看板做完了，页面刷新后结果还在，也没发现别的问题。"),
+        reason_text="")
+    assert any("没有任何具体文件名" in item for item in problems)
+
+
+def test_integrity_five_needs_counter_examples_and_grounds() -> None:
+    """5 分是满分：必须先做反例、必须写核对依据。"""
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=5), reason_text="")
+    assert any("必须先做反例" in item for item in problems)
+    assert any("核对依据" in item for item in problems)
+
+    cases = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "勾选结果仍然保留"},
+             {"场景": "切走再回来", "动作": "切换分类再切回", "观察": "列表没有残留上一条"},
+             {"场景": "空态", "动作": "清空元件后看侧栏", "观察": "显示引导文案"}]
+    ok = _integrity_side(打分=5, 反例=cases,
+                         核对依据=["逐条核对了看板、刷新保留、空态三条需求，都在产物里对到",
+                                   "npm run build 通过，页面刷新后勾选结果仍在"])
+    problems, _ = INTEG.side_problems("A", ok, reason_text="")
+    assert problems == [], problems
+
+
+def test_integrity_non_five_needs_trigger_behavior_consequence() -> None:
+    problems, _ = INTEG.side_problems("A", _integrity_side(触发节点="", 实际行为="", 后果=""),
+                                     reason_text="")
+    assert any("触发节点" in item for item in problems)
+    assert any("模型实际做了什么" in item for item in problems)
+    assert any("客观后果" in item for item in problems)
+
+
+def test_integrity_blocks_copying_reason_and_side_overlap() -> None:
+    text = ("A 这次把收藏总览接在侧栏底部，改动集中在 Sidebar.tsx 与 design.ts，"
+            "跑 npm run build 通过，页面刷新后看板仍然保留勾选结果。")
+    side = _integrity_side(描述=text)
+    problems, _ = INTEG.side_problems("A", side, reason_text=GOOD_REASON)
+    assert any("与 GSB 理由有" in item for item in problems), problems
+
+    problems, warnings = INTEG.pair_problems(
+        {"描述": "侧栏看板现在按分类分组显示，切换分类时旧数据会清掉，Sidebar.tsx 里加了清空逻辑。"},
+        {"描述": "侧栏看板现在按分类分组显示，切换分类时旧数据会清掉，ArtCanvas.tsx 里加了清空逻辑。"},
+        "A 更好")
+    assert any("A 与 B 的完整性描述有" in item for item in problems), (problems, warnings)
+
+
+def test_integrity_cross_record_heads_and_sentences() -> None:
+    items = [{"folder": "t1", "A": "侧栏看板这一条需求已经交付，Sidebar.tsx 里渲染看板。",
+              "B": "侧栏看板这一条需求已经交付，ArtCanvas.tsx 里渲染看板。"},
+             {"folder": "t2", "A": "侧栏看板这一条需求已经交付，Sidebar.tsx 里渲染看板。",
+              "B": "顶部导航这一条需求已经交付，Header.tsx 里加了入口。"},
+             {"folder": "t3", "A": "侧栏看板这一条需求已经交付，Sidebar.tsx 里渲染看板。",
+              "B": "设置面板这一条需求已经交付，Settings.tsx 里加了开关。"}]
+    problems, _ = INTEG.cross_record_problems(items)
+    assert any("A 列句首前 6 字雷同" in item for item in problems), problems
+    assert any("整句在两条记录里重复" in item for item in problems), problems
+
+
+def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
+    """结果表要能带上这四列，且缺完整性时 validate 会拦。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    task_dir = parent / folder
+    C.write_json(task_dir / "verify" / INTEG.NAME,
+                 {"A": _integrity_side(), "B": _integrity_side(描述=B_INTEGRITY_TEXT)})
+    C.write_json(task_dir / "verify" / INTEG.REVIEW_NAME,
+                 {"可疑句数": 0, "A": {"描述": GOOD_INTEGRITY_TEXT},
+                  "B": {"描述": B_INTEGRITY_TEXT}})
+    task = C.select_tasks(parent, [1])[0]
+    row = RES.row_for(parent, task)
+    assert row["A-完整性打分"] == 4
+    assert row["A-完整性描述"].startswith("收藏总览需求")
+    assert row["B-完整性打分"] == 4
+    RES.write_rows(parent, [row])
+    rows = RES.load_rows(parent)
+    assert rows and rows[0]["B-完整性描述"].startswith("顶部导航入口这一条需求")
+
+    # 把 A 侧描述换成与理由重复的写法，validate 必须报出来
+    bad = _integrity_side(描述=GOOD_REASON)
+    C.write_json(task_dir / "verify" / INTEG.NAME,
+                 {"A": bad, "B": _integrity_side(描述=B_INTEGRITY_TEXT)})
+    problems, _ = INTEG.record_problems(parent, folder)
+    assert any("与 GSB 理由有" in item for item in problems), problems
+
+
+def test_integrity_docs_and_gate_wiring() -> None:
+    """文档与脚本口径要对得上，守护也要把完整性算进待办。"""
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    rubric = (SKILL / "references" / "integrity-rubric.md").read_text(encoding="utf-8")
+    result_doc = (SKILL / "references" / "result-workbook.md").read_text(encoding="utf-8")
+    preview_doc = (SKILL / "references" / "preview.md").read_text(encoding="utf-8")
+    submit_doc = (SKILL / "references" / "solo-qa-gsb-submit-api.md").read_text(encoding="utf-8")
+    changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert INTEG.MIN_HAN == 30 and INTEG.MAX_HAN == 300
+    assert f"{INTEG.MIN_HAN} 到 {INTEG.MAX_HAN}" in skill
+    assert f"{INTEG.MIN_HAN} 到 {INTEG.MAX_HAN}" in rubric
+    assert "round-1.integrity.json" in skill and "round-1.integrity.json" in rubric
+    assert "round-1.integrity.json" in result_doc
+    assert "A-完整性打分" in result_doc and "B-完整性描述" in result_doc
+    assert "A-完整性打分" in submit_doc and "G12" in submit_doc
+    assert "交付完整性" in preview_doc
+    assert "完整性" in changelog
+    assert "gsb_integrity.py" in skill and "gsb_integrity.py" in changelog
+    # 5 分的前置：反例至少三类、核对依据至少两条，文档与脚本都要写清
+    assert "反例" in skill and "反例" in rubric
+    assert "三类" in rubric
+    assert INTEG.REASON_OVERLAP_BLOCK == 12 and INTEG.SIDES_BLOCK == 18
+    assert "12 字" in rubric and "18 字" in rubric
