@@ -46,7 +46,9 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   「触发点在」「实际行为是」「后果是」「另做的三类反例」「逐条核对」这类内部核对格式，
   也不要把我们验证的方法与模式写进去；**过程维度一句都不许进来**（模型宣称过什么、我们怎么
   核对、还没验到哪一步、能不能复核都写进 GSB 理由），描述里只留交付事实：需求做到哪一步、
-  哪里没做对、用户会碰到什么。
+  哪里没做对、用户会碰到什么。**我们探针的检查项也不许进描述**：端口正常监听、返回码、
+  连点两次、空态触发检测、把场景列成一串（刷新重进、重复操作、空态……）都会被判清单式写法；
+  场景只能写成「在什么条件下、用户看到什么」，比如「刷新重进之后勾选还在」。
   **5 分只留给挑不出毛病的交付**：默认给 4 分并写清那一处小问题；确实挑不出毛病才给 5 分，
   且给 5 分前必须先做过至少三类反例并留下场景与观察。判虚假成功要写清宣称改了什么与实际
   改了什么。描述 30 到 300 汉字，指到具体文件名、命令或报错原文。允许与 GSB 分析有少量重复，
@@ -137,6 +139,9 @@ python3 scripts/gsb_reason.py check --parent "$PARENT" --range 1-21
 # 交付完整性：A / B 各一份打分与描述（甲方新增字段），写进 verify/round-1.integrity.json
 # 先看原料：按侧列出需求点、改过的文件、轨迹里真跑过的验证命令与报错、启动复核、模型自述
 python3 scripts/gsb_integrity.py digest --parent "$PARENT" --range 1-21
+# 写之前先拿素材卡：只有交付事实（需求点、这一侧产物真改过的文件、轨迹里落过笔的文件）
+# 与不能出现的写法；探针的检查项（刷新重进、连点两次、空态触发、端口监听、返回码）不进描述
+python3 scripts/gsb_integrity.py brief --parent "$PARENT" --range 1-21
 # 5 分要先做至少三类反例（场景/动作/观察）并写核对依据；非 5 分写触发节点/实际行为/后果
 python3 scripts/gsb_integrity.py todo --parent "$PARENT" --execute    # 缺哪几条
 python3 scripts/gsb_integrity.py review --parent "$PARENT" --range 1-21 --execute
@@ -391,6 +396,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 30 到 300 汉字、没有具体文件名或报错原文、出现录屏与验收现场口径，都拦 |
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧」这类内部核对格式，直接拦 |
+| 完整性描述不写核对清单 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「端口正常监听 / 返回码 / 连点两次 / 空态触发检测 / 探针 / 复测」这些我们探针的检查项，或者把核对场景列成一串（刷新重进、重复操作、空态……），直接拦；场景要写成「在什么条件下、用户看到什么」 |
 | 完整性描述只写交付 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「它最后写成 / 宣称 / 自己写了…跑过 / 真跑过 / 跑过一遍 / 验证 / 复核 / 没有在页面上点过 / 可复核 / 还没被确认 / 只停在逐行看代码」这类过程口径，直接拦；这一段只评交付本身 |
 | 完整性描述收尾不许套模板 | `gsb_integrity.py check` | 收尾反复用「漏做或做偏的地方没有看到」这类同一句结论，或者一列里多条用同一句收尾，直接拦；收尾要跟着这一条的内容写，或者不写结论句 |
 | 5 分要克制 | `gsb_integrity.py check` | 一列里 5 分占比超过四成给提示；5 分的反例观察里出现「没有变化 / 报错 / 失败 / 无法」这类信号，或反例期间控制台有报错，提示回头按档位表往下调 |

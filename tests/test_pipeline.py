@@ -3906,6 +3906,34 @@ def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
     assert problems == [], problems
 
 
+def test_integrity_description_must_not_read_like_a_checklist() -> None:
+    """探针的检查项不进描述：端口正常监听、连点两次、空态触发检测这类都不许写。"""
+    text = ("看板与筛选都做完了，改的是 Sidebar.tsx 与 design.ts，启动后端口正常监听。"
+            "刷新重进、连点两次生成与空态触发检测时，勾选都还在。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=text), reason_text="")
+    assert any("核对清单或跑题现场" in item for item in problems), problems
+    assert any("列成了一串" in item for item in problems), problems
+
+    good = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
+            "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=good), reason_text="")
+    assert problems == [], problems
+
+
+def test_integrity_local_fields_must_be_substantial() -> None:
+    """非 5 分的三要素与 5 分的核对依据都要写得出来内容。"""
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(实际行为="不捕获", 后果="会中断"), reason_text="")
+    assert any("说不清" in item for item in problems), problems
+
+    cases = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "勾选结果仍然保留"},
+             {"场景": "重复操作", "动作": "连点两次新建", "观察": "只多出一条"},
+             {"场景": "空态", "动作": "清空后看侧栏", "观察": "显示引导文案"}]
+    thin = _integrity_side(打分=5, 反例=cases, 核对依据=["对过三条", "构建通过"])
+    problems, _ = INTEG.side_problems("A", thin, reason_text="")
+    assert any("太短" in item for item in problems), problems
+
+
 def test_integrity_closing_must_not_be_a_template() -> None:
     """收尾不许套模板：同一句结论反复用、或一列里多条同一个结尾，都要拦。"""
     templated = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts，"

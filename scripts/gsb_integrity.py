@@ -87,7 +87,7 @@ PROCESS_DESC_PHRASES = [
     "真跑", "实跑", "跑过", "试过", "验过", "验证", "复核", "点过", "翻过", "走过",
     "确认过", "核对过", "回归过", "没有在页面", "在页面上点", "起起来的页面", "在页面里",
     "可复核", "能复核", "只跑了", "只做了构建", "逐行", "还没被确认", "没人确认",
-    "没有确认", "不知道刚", "留待确认", "只停在",
+    "没有确认", "留待确认", "只停在",
 ]
 
 # 收尾不许套模板（甲方 2026-09-23 第三次打回）：一列里二十来条都用「漏做或做偏的地方没有看到」
@@ -100,9 +100,26 @@ CLOSING_TEMPLATE_PHRASES = [
 # 收尾小句短到什么程度就不再比：太短的多半是"改的是 X.js"这种带文件名的
 CLOSING_TAIL_MIN_HAN = 6
 
+# 我们自己的核对清单与跑题现场（甲方 2026-09-24 第四次打回）：像
+# 「启动后端口正常监听。刷新重进、连点两次生成与空态触发检测时……」这种，是探针的场景清单，
+# 不是这一侧的交付表现。场景只能写成「在什么条件下、用户看到什么」。
+CHECKLIST_PHRASES = [
+    "触发检测", "空态触发", "连点两次", "连点", "探针", "自测", "手测", "复测", "回归",
+    "走查", "端口正常", "正常监听", "端口监听", "监听正常", "服务正常", "启动后端口", "返回码",
+]
+# 把核对场景列成一串（刷新重进、重复操作、空态…）也算清单式写法
+SCENARIO_WORDS = ("刷新重进", "刷新后重进", "重复操作", "重复挑", "连点", "空态", "边界输入",
+                  "超范围输入", "越界输入", "切走再回来", "刷新后再进")
+CHECKLIST_LIST_RE = re.compile(
+    r"(?:" + "|".join(SCENARIO_WORDS) + r")[、与和，,][^。；\n]{0,24}?"
+    r"(?:" + "|".join(SCENARIO_WORDS) + r")")
+
 # 5 分是留给「挑不出毛病」的：探针反例里出现这些信号就说明还有瑕疵，按档位表往下调。
 FIVE_ANOMALY_MARKERS = ("失败", "报错", "既不是", "无法", "没有变化", "没变",
                         "没有出现", "没有反应", "没有生效")
+# 探针的观察里会带上「期间控制台报错 0 条」这种计数，先把计数抹掉再比标记，
+# 否则每一条 5 分都会被"报错"这个词误伤。
+PROBE_COUNT_RE = re.compile(r"报错\s*\d+\s*条|控制台\s*\d+\s*条")
 FIVE_RATIO_WARN = 0.4
 
 # 非 5 分必须写清触发节点，这些是"过程词"，单用不算定位
@@ -254,12 +271,26 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
             f"{tag}完整性描述收尾用了套模板的一句（{'、'.join(closing)}）："
             "收尾要跟着这一条自己的内容写，点出对象或数量，比如「这四条在 CanvasArea.vue 里都能对到」，"
             "或者干脆不写结论句")
+    checklist = [phrase for phrase in CHECKLIST_PHRASES if phrase in text]
+    if checklist:
+        problems.append(
+            f"{tag}完整性描述里出现我们核对清单或跑题现场的说法（{'、'.join(checklist)}）："
+            "端口监听、返回码、连点、触发检测这些是我们探针的检查项，不是这一侧的交付表现；"
+            "要写场景就写成「在什么条件下、用户看到什么」，例如「刷新重进之后勾选还在」")
+    listed = CHECKLIST_LIST_RE.search(text)
+    if listed:
+        problems.append(
+            f"{tag}完整性描述把核对场景列成了一串（{listed.group(0)[:18]}）："
+            "挑其中一条写成用户看到的结果就行，别把检查项一个个念出来")
 
     if isinstance(score, int) and score == SCORE_MAX:
         grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
         if len(grounds) < 2:
             problems.append(f"{tag}完整性给 5 分，但「核对依据」不足两条（要写清逐条核对了哪些需求、"
                             "跑过什么验证及结论）")
+        thin = [item[:16] for item in grounds if han(item) < 12]
+        if thin:
+            problems.append(f"{tag}5 分的「核对依据」太短，写不出对过什么：{'、'.join(thin)}")
         cases = [c for c in (data.get("反例") or []) if isinstance(c, dict)]
         usable = [c for c in cases if str(c.get("场景") or "").strip()
                   and str(c.get("动作") or "").strip() and str(c.get("观察") or "").strip()]
@@ -271,8 +302,12 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
     elif isinstance(score, int):
         for key, label in (("触发节点", "触发节点"), ("实际行为", "模型实际做了什么"),
                            ("后果", "客观后果")):
-            if not str(data.get(key) or "").strip():
+            value = str(data.get(key) or "").strip()
+            if not value:
                 problems.append(f"{tag}完整性不是 5 分，但没有写{label}")
+            elif han(value) < 10:
+                problems.append(f"{tag}「{label}」只有 {han(value)} 个汉字，说不清是哪一步、"
+                                "做了什么、用户会碰到什么")
         node = str(data.get("触发节点") or "").strip()
         if node and len(node) < 12 and any(word in node for word in VAGUE_NODES):
             warnings.append(f"{tag}触发节点只写了过程词，建议点到位次或对象：{node[:20]}")
@@ -362,6 +397,15 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
                 warnings.append(
                     f"{side} 侧描述点到 {name}，它在产物里确实改过，但这一侧轨迹里没有对应的编辑事件"
                     "（可能是用命令重写的），平台偶尔会按「描述与轨迹对应不上」打回，核对一下")
+        # 「依据」要指向这一条自己的素材锚点
+        anchors = set(((facts.get("anchors") or {}) or {}).keys())
+        if anchors:
+            declared = [str(item) for item in ((data.get(side) or {}).get("依据") or [])]
+            unknown = [item for item in declared if item and item not in anchors]
+            if unknown:
+                problems.append(
+                    f"{side} 侧完整性的「依据」里有不存在的锚点：{'、'.join(unknown)}；"
+                    f"这一条可用的是 {'、'.join(sorted(anchors))}")
     # 5 分留给挑不出毛病的交付：反例探针里已经有异常信号，就不能再按满分记
     probe = C.read_json(probe_path(parent, folder), {}) or {}
     for side in SIDES:
@@ -369,6 +413,7 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
             continue
         entry = probe.get(side) or {}
         blob = "；".join(str(case.get("观察") or "") for case in (entry.get("反例") or []))
+        blob = PROBE_COUNT_RE.sub("", blob)
         hit = [marker for marker in FIVE_ANOMALY_MARKERS if marker in blob]
         if hit:
             warnings.append(f"{side} 侧完整性打了 5 分，反例观察里出现 {'、'.join(hit)}："
@@ -478,6 +523,11 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
         if process:
             reasons.append("出现过程维度的说法: " + "、".join(process)
                            + "，这一段只写交付本身")
+        checklist = [phrase for phrase in CHECKLIST_PHRASES if phrase in sentence]
+        if checklist:
+            reasons.append("出现核对清单或跑题现场的说法: " + "、".join(checklist))
+        if CHECKLIST_LIST_RE.search(sentence):
+            reasons.append("把核对场景列成了一串，改成用户看到的结果")
         if not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS):
             if re.search(r"文件|组件|面板|接口|命令|报错|需求", sentence):
                 reasons.append("提到对象但没有具体文件名、命令或报错原文")
@@ -532,6 +582,50 @@ def cmd_digest(args) -> None:
             }
         rows.append(entry)
     C.print_json({"parent": str(parent), "rows": rows})
+
+
+def cmd_brief(args) -> None:
+    """写描述前的素材卡：只给交付事实，不给探针的检查项。
+
+    2026-09-24 甲方打回「启动后端口正常监听。刷新重进、连点两次生成与空态触发检测时」这类写法，
+    根源是照着探针的检查项写描述。这里按侧给出：题面的需求点、这一侧产物里真改过的文件、
+    轨迹里落过笔的文件（平台按这个核「描述与轨迹对应不上」），以及写的时候不能出现的写法。
+    """
+    parent = Path(args.parent).expanduser().resolve()
+    tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    rows = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        facts = R.load_facts(parent, folder) or {}
+        reason = R.load_reason(parent, folder) or {}
+        entry = {"编号": task["编号"], "folder": folder, "结论": reason.get("结论", ""),
+                 "需求点": [part.strip() for part in re.split(r"[。；\n]", C.prompt_for_side(task))
+                          if len(part.strip()) >= 6]}
+        for side in SIDES:
+            data = facts.get(side) or {}
+            files = [str(item.get("path") or "") for item in (data.get("diff") or {}).get("files", [])]
+            edited, _seen = trace_file_state(parent, folder, side)
+            entry[side] = {
+                "产物里改过的文件": files,
+                "轨迹里落过笔的文件": sorted(edited),
+                "打分": (load_integrity(parent, folder).get(side) or {}).get("打分", ""),
+            }
+        rows.append(entry)
+    C.print_json({
+        "parent": str(parent),
+        "提醒": [
+            "描述只写这一侧交付本身：哪些需求做到哪一步、哪一处没做或做偏、用户会碰到什么。",
+            "不要把探针的检查项写进去：刷新重进、连点两次、空态触发、端口正常监听、返回码这些"
+            "都是我们核对用的，场景要写成「在什么条件下、用户看到什么」。",
+            "点到文件必须是这一侧'产物里改过的文件'里的，写对侧改的文件平台会判描述与轨迹不符。",
+            "判分用 verify/round-1.integrity-probe.json 的反例：挑出毛病就往下调档，"
+            "反例本身不要抄进描述。",
+            "5 分默认不给：需求逐条对得上、边界也没留下问题才给，且要在核对依据里写清对过什么。",
+        ],
+        "rows": rows,
+    })
 
 
 def _last_assistant_text(parent: Path, folder: str, side: str) -> str:
@@ -823,6 +917,9 @@ def build_parser() -> argparse.ArgumentParser:
     digest = sub.add_parser("digest")
     digest.add_argument("--parent", required=True)
     digest.add_argument("--range", default="")
+    brief = sub.add_parser("brief")
+    brief.add_argument("--parent", required=True)
+    brief.add_argument("--range", default="")
     todo = sub.add_parser("todo")
     todo.add_argument("--parent", required=True)
     todo.add_argument("--range", default="")
@@ -845,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     {"digest": cmd_digest, "todo": cmd_todo, "review": cmd_review,
-     "check": cmd_check, "probe": cmd_probe}[args.command](args)
+     "check": cmd_check, "probe": cmd_probe, "brief": cmd_brief}[args.command](args)
     return 0
 
 
