@@ -3728,3 +3728,37 @@ def test_many_same_records_are_flagged() -> None:
     warnings = R.same_ratio_warnings(three)
     assert warnings and "偏高" in warnings[0]
     assert R.same_ratio_warnings(items[:3]) == []      # 少于 6 条不按比例判
+
+def test_template_reason_phrases_and_skeletons_are_blocked() -> None:
+    """模板腔与"换文件名"的骨架雷同都要拦：这是批量写理由最常见的翻车方式。"""
+    templated = "A 把 playbackRangeController.js 改完才让那条验证命令通过。"
+    assert R.template_phrase_problems(templated)
+    assert not R.template_phrase_problems("A 收尾时只跑了一次构建，验证主要放在自写脚本里。")
+
+    rows = [
+        {"folder": "t1", "理由": "差别在实现。B 把 canvas.js 改完才让那条验证命令通过。整体上 B 更好。"},
+        {"folder": "t2", "理由": "差别在实现。B 把 storage.js 改完才让那条验证命令通过。整体上 B 更好。"},
+    ]
+    problems = R.cross_record_problems(rows)
+    assert any("骨架雷同" in item for item in problems), problems
+
+
+def test_supervise_reason_gate_reports_unbound(tmp_path: Path) -> None:
+    """守护收口体检：没绑定轨迹的理由要算进待办，别让整批"看着跑完"。"""
+    import argparse
+
+    parent = _build_fake_parent(tmp_path)
+    args = argparse.Namespace(range="", parallel=1)
+    gate = SUP.reason_gate(parent, args)
+    assert gate["ok"] is True, gate
+    assert (parent / "runs" / "reason-gate.json").exists()
+
+    path = parent / "99000031-codegen-1" / "verify" / "round-1.reason.json"
+    reason = json.loads(path.read_text(encoding="utf-8"))
+    reason.pop("过程依据", None)
+    reason.pop("schema_version", None)
+    path.write_text(json.dumps(reason, ensure_ascii=False), encoding="utf-8")
+    gate = SUP.reason_gate(parent, args)
+    assert gate["ok"] is False
+    assert gate["counts"].get("未绑定轨迹") == 1, gate
+    assert gate["bad"][0]["folder"] == "99000031-codegen-1"

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -36,6 +37,7 @@ RUNNER = SKILL_DIR / "scripts" / "gsb_runner.py"
 RECORDER = SKILL_DIR / "scripts" / "gsb_recorder.py"
 FACTS = SKILL_DIR / "scripts" / "gsb_facts.py"
 RESULT = SKILL_DIR / "scripts" / "gsb_result.py"
+REASON = SKILL_DIR / "scripts" / "gsb_reason.py"
 
 REC = None  # 录屏模块按需加载：它带着 playwright / Quartz 这些重依赖
 
@@ -142,6 +144,86 @@ def recording_state(parent: Path, folder: str, side: str) -> dict:
     return REC.recording_state(parent, folder, side)
 
 
+REASON_GATE_LABELS = (
+    ("未绑定轨迹", "还没有绑定原始轨迹事件"),
+    ("模板腔", "批量套模板"),
+    ("骨架雷同", "骨架雷同"),
+    ("与轨迹不符", "过程句写了失败或没通过"),
+    ("查重与长度", "重复"),
+    ("其他", ""),
+)
+
+
+def reason_gate(parent: Path, args) -> dict:
+    """收口体检：跑一遍严格档的理由闸门，把没绑定 / 模板腔 / 骨架雷同列出来。
+
+    2026-09-23 加：以前守护只管跑题、录屏、事实卡，理由写没写好要靠人自己想起来跑
+    `gsb_reason.py check`。cc-01798 那批就是这么漏的——44 条理由全是 schema v1（没有
+    过程依据）、里面还大量是"改完 X 才让那条验证命令通过"的模板句，整批却看着"跑完了"。
+    现在每轮和收口都体检一次，并把这些算进待办，不让整批在理由没写好时收工。
+    """
+    cmd = [sys.executable, str(REASON), "check", "--parent", str(parent)]
+    if getattr(args, "range", ""):
+        cmd += ["--range", args.range]
+    try:
+        result = C.run_command(cmd, cwd=parent, timeout=900)
+    except Exception as exc:  # noqa: BLE001 - 体检本身失败不该拖垮守护
+        return {"ok": False, "error": str(exc)[:200], "bad": [], "batch": [], "counts": {}}
+    try:
+        data = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"ok": False,
+                "error": (result.stderr or result.stdout or "")[-300:],
+                "bad": [], "batch": [], "counts": {}}
+    bad: list[dict] = []
+    counts: dict[str, int] = {}
+    for row in data.get("rows") or []:
+        problems = row.get("problems") or []
+        if not problems:
+            continue
+        label = next((name for name, needle in REASON_GATE_LABELS
+                      if needle and any(needle in item for item in problems)), "其他")
+        counts[label] = counts.get(label, 0) + 1
+        bad.append({"folder": row.get("folder"), "编号": row.get("编号"),
+                    "类": label, "问题": problems[:2]})
+    batch = data.get("batch_problems") or []
+    for text in batch:
+        label = next((name for name, needle in REASON_GATE_LABELS
+                      if needle and needle in text), "其他")
+        counts[label] = counts.get(label, 0) + 1
+    gate = {"ok": bool(data.get("ok")) and not bad and not batch,
+            "bad": bad, "batch": batch, "counts": counts,
+            "updated_at": C.now_iso()}
+    C.write_json(parent / "runs" / "reason-gate.json", gate)
+    return gate
+
+
+def reason_gate_line(gate: dict) -> str:
+    if gate.get("error"):
+        return f"理由体检没能跑起来：{gate['error'][:160]}"
+    counts = gate.get("counts") or {}
+    detail = "、".join(f"{name} {count} 条" for name, count in counts.items()) or "无"
+    return (f"理由体检：{len(gate.get('bad') or [])} 条不合格、批级问题 "
+            f"{len(gate.get('batch') or [])} 条（{detail}）")
+
+
+def report_reason_gate(parent: Path, gate: dict, *, first: bool = False) -> None:
+    """理由体检不合格时点名，并给出下一步该跑哪条命令。"""
+    if gate.get("ok"):
+        if first:
+            log(parent, "理由体检通过：已写进表的理由都绑定了原始轨迹、没有模板腔")
+        return
+    log(parent, reason_gate_line(gate))
+    for item in (gate.get("bad") or [])[:5]:
+        log(parent, f"  {item.get('编号')} {item.get('folder')}：{item.get('类')} —— "
+                    f"{(item.get('问题') or [''])[0][:90]}")
+    for text in (gate.get("batch") or [])[:3]:
+        log(parent, f"  批级：{text[:100]}")
+    log(parent, "理由还没到可交付状态：先 `gsb_reason.py digest` 看这一条的原始事件，"
+                "按它写过程句，再 `gsb_reason.py bind-process --execute` 绑定、"
+                "`gsb_reason.py check` 复检；没绑定或模板腔的记录不算交付完成")
+
+
 def run_step(argv: list[str], parent: Path) -> int:
     log(parent, "执行：" + " ".join(argv))
     proc = subprocess.run(argv, cwd=str(parent))
@@ -162,6 +244,7 @@ def supervise(args) -> dict:
     tasks = selected_tasks(parent, numbers)
     warn_budgets(parent, args)
     rounds, no_progress, last_pending = 0, 0, None
+    last_gate_signature = None
     history: list[dict] = []
     while rounds < max(1, args.max_rounds):
         rounds += 1
@@ -226,6 +309,13 @@ def supervise(args) -> dict:
         if args.range:
             append_cmd += ["--range", args.range]
         run_step(append_cmd + ["--execute", "--confirm", "APPEND"], parent)
+        # 每轮体检一次理由：没绑定轨迹、模板腔、骨架雷同都不算交付完成，
+        # 早一轮发现，就少一批要返工的文案。计数变了才刷屏，避免每轮重复打印。
+        gate = reason_gate(parent, args)
+        gate_signature = json.dumps(gate.get("counts") or {}, ensure_ascii=False, sort_keys=True)
+        if gate_signature != last_gate_signature:
+            last_gate_signature = gate_signature
+            report_reason_gate(parent, gate)
         history.append({"round": rounds, "pending": len(pending)})
         time.sleep(10)
 
@@ -233,11 +323,14 @@ def supervise(args) -> dict:
     missing = missing_recordings(parent, tasks)
     stuck = stuck_recordings(parent, tasks)
     waiting = waiting_push(parent, tasks)
+    gate = reason_gate(parent, args)
+    report_reason_gate(parent, gate, first=True)
     summary = {"parent": str(parent), "rounds": rounds, "pending_sides": pending,
                "missing_recordings": missing, "stuck_recordings": stuck,
-               "waiting_push": waiting, "history": history}
+               "waiting_push": waiting, "reason_gate": gate, "history": history}
     log(parent, f"结束：还剩 {len(pending)} 侧未交付，缺录屏 {len(missing)} 条，"
-                f"人工待处理录屏 {len(stuck)} 条，等对侧一起推 {len(waiting)} 条")
+                f"人工待处理录屏 {len(stuck)} 条，等对侧一起推 {len(waiting)} 条，"
+                f"理由未过 {len(gate.get('bad') or [])} 条")
     C.print_json(summary)
     return summary
 

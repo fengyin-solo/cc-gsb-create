@@ -186,6 +186,21 @@ def reason_state(project: Path, tasks: list[dict]) -> dict:
         return {"reason_todo": {}, "reason_error": str(exc)[:200]}
 
 
+def reason_gate_state(project: Path) -> dict:
+    """收口体检（守护每轮写 runs/reason-gate.json）：没绑定 / 模板腔 / 骨架雷同的条数。
+
+    2026-09-23 加：批量报告里要能直接看到"理由没写完"的项目，别只看跑题与录屏。
+    """
+    payload = C.read_json(project / "runs" / "reason-gate.json", {}) or {}
+    if not payload:
+        return {}
+    return {"ok": bool(payload.get("ok")),
+            "未过条数": len(payload.get("bad") or []),
+            "批级问题": len(payload.get("batch") or []),
+            "分类": payload.get("counts") or {},
+            "updated_at": payload.get("updated_at") or ""}
+
+
 def result_rows(project: Path) -> int:
     try:
         import gsb_result as RES
@@ -333,6 +348,7 @@ def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
             "pending_sides": len(final["pending_sides"]),
             "missing_recordings": len(final["missing_recordings"]),
             "reason_todo": final.get("reason_todo", {}),
+            "reason_gate": reason_gate_state(entry["project"]),
             "result_rows": final["result_rows"],
         }
         summary["projects"].append(record)
@@ -511,6 +527,7 @@ def batch(args) -> dict:
                 "pending_sides": len(final["pending_sides"]),
                 "missing_recordings": len(final["missing_recordings"]),
                 "reason_todo": final.get("reason_todo", {}),
+                "reason_gate": reason_gate_state(project),
                 "result_rows": final["result_rows"],
             }
             summary["projects"].append(entry)
