@@ -949,7 +949,36 @@ def record_page(url: str, out_dir: Path, steps: list[dict]) -> Path:
 def _run_step(page, step: dict) -> None:
     action = step.get("action")
     if action == "click":
-        page.click(step["selector"], timeout=15000)
+        # modifiers 用来做 Ctrl / Shift 组合点击（画布类产物的多选全靠它）
+        page.click(step["selector"], timeout=15000,
+                   modifiers=step.get("modifiers") or None)
+    elif action == "dblclick":
+        # 画布类产物常用双击进入就地编辑（文字元件改内容），单击进不去
+        page.dblclick(step["selector"], timeout=15000)
+    elif action == "hover":
+        page.hover(step["selector"], timeout=15000)
+    elif action == "drag":
+        # HTML5 拖放：元件库里 draggable 的项拖到画布上才算把元件放上去。
+        # Playwright 的 drag_and_drop 走真实鼠标输入，Chromium 会据此生成
+        # dragstart / dragover / drop，产物里用 dataTransfer 传数据也收得到。
+        # 非 draggable 的目标（例如画布上的元件本身）不会触发 HTML5 拖放，
+        # 这时它就是一次 mousedown -> move -> up，正好用来演示拖动已有元件。
+        # 落点默认是目标中心，需要贴边/贴角时用 target_position 给相对坐标。
+        source = step["selector"]
+        target = step.get("target") or step.get("to")
+        if not target:
+            raise KeyError("drag 步骤需要 target（拖放目标选择器）")
+        kwargs: dict = {"timeout": 20000}
+        if step.get("target_position"):
+            kwargs["target_position"] = step["target_position"]
+        if step.get("source_position"):
+            kwargs["source_position"] = step["source_position"]
+        page.drag_and_drop(source, target, **kwargs)
+    elif action == "scroll":
+        # 长文档类产物靠滚轮翻页（页码、懒加载、回收都靠滚动触发）
+        if step.get("selector"):
+            page.hover(step["selector"], timeout=15000)
+        page.mouse.wheel(int(step.get("x", 0)), int(step.get("y", 600)))
     elif action == "fill":
         page.fill(step["selector"], step.get("text", ""), timeout=15000)
     elif action in ("set_files", "upload"):

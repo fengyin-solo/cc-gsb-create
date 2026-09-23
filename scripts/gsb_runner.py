@@ -2017,6 +2017,36 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
 
                 if record.get("ok"):
                     results[key] = record
+                    # 一次收尾会把两侧一起推（自己 + 刚落地的对侧）：对侧那条推送失败时
+                    # record 是别人的、ok 仍是 True，不在这里补排队，对侧就永远停在 ready
+                    # （2026-09-23 实测：B 的 push 撞上 github TLS 抖动，之后没人再碰它，
+                    # 而 run/pipeline 见到 ready 直接跳过，远端 B 分支一直是基准提交）。
+                    for item in (record.get("flush") or []):
+                        peer = item.get("side")
+                        if not peer or peer == side or item.get("ok"):
+                            continue
+                        if item.get("readback_failed"):
+                            # 推送其实发出去了，只是回读没读到：留着让复核处理，不算失败
+                            continue
+                        peer_key = unit_key(task, peer)
+                        if peer_key in results or peer_key in deferred:
+                            continue
+                        busy = ({entry["key"] for entry in running.values()}
+                                | {unit_key(entry[0], entry[1]) for entry in list(queue)})
+                        if peer_key in busy:
+                            continue
+                        if load_side_state(parent, task["子文件夹名称"],
+                                           peer).get("status") != "ready":
+                            continue
+                        push_retries[peer_key] = push_retries.get(peer_key, 0) + 1
+                        if push_retries[peer_key] >= MAX_PUSH_RETRIES:
+                            defer(task, peer,
+                                  f"推送连续失败 {push_retries[peer_key]} 次")
+                            continue
+                        print(f"[{peer_key}] 跟着对侧收尾一起推时失败（"
+                              f"{str(item.get('error', ''))[:120]}），重排一次只推不跑",
+                              flush=True)
+                        requeue(task, peer, 0, "push")
                     if downstream_runner:
                         # 延迟推送后，一次收尾可能把两侧都推上去（自己 + 刚落地的对侧），
                         # 下游按真正推送成功的侧排队，别按"这一轮跑的是谁"记
