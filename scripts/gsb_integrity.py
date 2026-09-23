@@ -73,6 +73,16 @@ MACHINE_PHRASES = [
     "另做的三类反例", "三类反例", "反例", "逐条核对", "核对依据", "本侧", "该侧",
 ]
 
+# 这一段只写交付本身。下面这些都是过程维度的说法（模型宣称过什么、我们怎么驗、验到哪一步），
+# 甲方 2026-09-23 第二次打回时点名：`它最后写成所有需求都已验证`、`只跑了构建`、
+# `没有在起起来的页面上点过`、`页面上的表现还没被确认` 这类都不许出现在描述里。
+PROCESS_DESC_PHRASES = [
+    "它最后", "最后写成", "宣称", "自己跑", "自己把", "跑过一", "跑了一遍", "跑过一遍",
+    "没有跑过", "没跑过", "没有在页面", "在页面上点", "起起来的页面", "在页面里", "点过一遍",
+    "可复核", "能复核", "验证过", "已验证", "只跑了", "只做了构建", "逐行", "试过", "走过一遍",
+    "还没被确认", "没人确认", "没有确认", "不知道刚", "留待确认",
+]
+
 # 5 分是留给「挑不出毛病」的：探针反例里出现这些信号就说明还有瑕疵，按档位表往下调。
 FIVE_ANOMALY_MARKERS = ("失败", "报错", "既不是", "无法", "没有变化", "没变",
                         "没有出现", "没有反应", "没有生效")
@@ -189,6 +199,12 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
             f"{tag}完整性描述里出现内部口径的写法（{'、'.join(hits)}）："
             "这段要写得像验收人自己的一段话，直接说什么文件做了什么、哪里不对，"
             "不要用改动落在、触发点在、反例这类核对格式的词")
+    process = [phrase for phrase in PROCESS_DESC_PHRASES if phrase in text]
+    if process:
+        problems.append(
+            f"{tag}完整性描述里出现过程维度的说法（{'、'.join(process)}）："
+            "这一段只评交付本身，写清需求做到哪一步、哪里没做对、用户会碰到什么，"
+            "模型宣称过什么、我们怎么核对的、还没验到哪一步都写进 GSB 理由，不写在这里")
 
     if isinstance(score, int) and score == SCORE_MAX:
         grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
@@ -354,6 +370,10 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
         if machine:
             reasons.append("出现内部核对口径的写法: " + "、".join(machine)
                            + "，改成验收人自己的一段话")
+        process = [phrase for phrase in PROCESS_DESC_PHRASES if phrase in sentence]
+        if process:
+            reasons.append("出现过程维度的说法: " + "、".join(process)
+                           + "，这一段只写交付本身")
         if not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS):
             if re.search(r"文件|组件|面板|接口|命令|报错|需求", sentence):
                 reasons.append("提到对象但没有具体文件名、命令或报错原文")

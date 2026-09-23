@@ -3886,6 +3886,13 @@ def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=text), reason_text="")
     assert any("内部口径的写法" in item for item in problems), problems
 
+    # 过程维度（模型宣称、我们核对到哪一步、还没验什么）同样不许进来
+    process = ("看板与筛选都做出来了，改的是 Sidebar.tsx 与 design.ts。它最后写成所有需求都已验证，"
+               "可交付里能复核的只有 npm run build，这条交互没有在起起来的页面上点过，"
+               "页面上的实际表现还没被确认。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=process), reason_text="")
+    assert any("过程维度的说法" in item for item in problems), problems
+
     clean = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
              "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=clean), reason_text="")
