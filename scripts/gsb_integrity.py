@@ -140,6 +140,19 @@ VERDICT_PHRASES = [
     "交付按", "这一条按", "按完全不可用记", "按不可用记", "按未完成记", "按不合格记",
     "按满分记", "算圆满", "都算圆满", "算作交付",
 ]
+# 验收方式不能出现在描述里（甲方 2026-09-24：不许露出"从代码里看出来的""起服务用无头浏览器
+# 点了一遍"这类方法痕迹）。描述只写产品事实。
+METHOD_PHRASES = [
+    "代码", "源码", "静态分析", "读代码", "看代码", "读了一遍代码", "代码里", "实现里",
+    "无头浏览器", "headless", "浏览器里", "打开浏览器", "自动点", "模拟点", "模拟操作",
+    "点了一遍", "走了一遍", "逐条验", "过了一遍", "启动服务", "起了服务", "起服务",
+]
+# 一眼像 AI 写的词与作文连接词（甲方 2026-09-24）
+AI_PHRASES = [
+    "首先", "其次", "再者", "此外", "与此同时", "综上所述", "综上", "整体来看", "综合来看",
+    "可以看出", "值得注意的是", "值得一提", "旨在", "极大地", "显著提升", "很好地", "流畅",
+    "完善", "丰富", "良好", "充分体现", "不仅", "与之相对", "总体而言", "总的来说",
+]
 # 问题句里出现这些词，就必须同时点名文件、命令或报错原文（甲方样例都是这么写的）
 GAP_MARKER_PHRASES = [
     "问题出在", "问题是", "缺口", "没做到", "没做成", "没实现", "没有落点", "欠缺", "遗漏",
@@ -338,6 +351,17 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
             f"{tag}完整性描述里出现了打分结论（{'、'.join(verdict)}）："
             "这一段只写交付本身，有问题就平实地写清哪一处、什么条件下出现、用户会碰到什么，"
             "不要写「这一条按完全不可用记」这类给分结论")
+    method = [phrase for phrase in METHOD_PHRASES if phrase in text]
+    if method:
+        problems.append(
+            f"{tag}完整性描述里露出了验收方式（{'、'.join(method)}）："
+            "这一段只写产品事实，不写我们是怎么查出来的（对着代码看、起服务用无头浏览器点一遍"
+            "这类都不许写），也不要出现代码、源码这类词")
+    ai = [phrase for phrase in AI_PHRASES if phrase in text]
+    if ai:
+        problems.append(
+            f"{tag}完整性描述里有像 AI 写的词（{'、'.join(ai)}）："
+            "换成正常人说话的口吻，别用首先/此外/整体来看这类作文词与空评价词")
     # 打分与描述要自洽（甲方 2026-09-24 定稿）：
     #   5 分 = 挑不出毛病，描述里不许出现任何瑕疵与缺口；
     #   非 5 分必须在描述里点出那一处，读的人才知道为什么扣分。
@@ -606,6 +630,12 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
         checklist = [phrase for phrase in CHECKLIST_PHRASES if phrase in sentence]
         if checklist:
             reasons.append("出现核对清单或跑题现场的说法: " + "、".join(checklist))
+        method = [phrase for phrase in METHOD_PHRASES if phrase in sentence]
+        if method:
+            reasons.append("露出了验收方式: " + "、".join(method) + "，只写产品事实")
+        ai = [phrase for phrase in AI_PHRASES if phrase in sentence]
+        if ai:
+            reasons.append("像 AI 写的词: " + "、".join(ai))
         if CHECKLIST_LIST_RE.search(sentence):
             reasons.append("把核对场景列成了一串，改成用户看到的结果")
         # 问题句必须落到具体对象上：甲方样例里，

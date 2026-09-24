@@ -1550,13 +1550,19 @@ class DownstreamRunner:
         self._pushed: dict[str, set[str]] = {}
         self._queued: set[str] = set()
         self._queue: deque[str] = deque()
+        # 验收队列：一侧推完就立刻按提示词对代码，必要时起服务按点验（不必等另一侧）
+        self._accept_queue: deque[tuple[str, str]] = deque()
+        self._accept_seen: set[tuple[str, str]] = set()
+        self.accept_results: list[dict] = []
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
 
     def start(self) -> None:
         self._thread.start()
+        self._accept_thread.start()
 
     def stop(self, timeout: float = 1800.0) -> None:
         self._stop.set()
@@ -1572,6 +1578,10 @@ class DownstreamRunner:
         """
         with self._lock:
             self._pushed.setdefault(folder, set()).add(side)
+            key = (folder, side)
+            if key not in self._accept_seen:
+                self._accept_seen.add(key)
+                self._accept_queue.append(key)
             have = set(self._pushed[folder])
             for other in C.SIDES:
                 if other in have:
@@ -1583,6 +1593,39 @@ class DownstreamRunner:
                 self._queued.add(folder)
                 self._queue.append(folder)
         self._wake.set()
+
+    def _accept_loop(self) -> None:
+        """交付完整性验收：一侧推完就做这一侧的，代码优先、页面兜底。"""
+        scripts = Path(__file__).resolve().parent
+        tool = scripts / "gsb_acceptance.py"
+        while True:
+            with self._lock:
+                item = self._accept_queue.popleft() if self._accept_queue else None
+            if item is None:
+                if self._stop.is_set():
+                    return
+                time.sleep(5)
+                continue
+            folder, side = item
+            task = self.tasks.get(folder)
+            if not task:
+                continue
+            number = str(task.get("编号"))
+            entry: dict = {"folder": folder, "side": side}
+            for command in ("audit", "accept"):
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, str(tool), command, "--parent", str(self.parent),
+                         "--range", number, "--side", side, "--execute"],
+                        capture_output=True, text=True, timeout=1800)
+                    entry[command] = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
+                    if proc.returncode != 0:
+                        entry[command + "_err"] = (proc.stderr or proc.stdout)[-300:]
+                except Exception as exc:  # noqa: BLE001 - 验收失败不能拖垮批次
+                    entry[command] = f"failed: {str(exc)[:200]}"
+                    break
+            self.accept_results.append(entry)
+            print(f"[integrity] {folder}-{side} 验收 {entry}", flush=True)
 
     def pending_reason(self) -> list[dict]:
         return list(self.reason_ready)

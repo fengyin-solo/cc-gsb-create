@@ -328,7 +328,9 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 |---|---|---|
 | `verify/recording-plan.json` | 跑题前写 | `serve_cmd`（支持 `{port}` 占位）、`url`、`steps`（1~2 步演示动作） |
 | `verify/round-1.reason.json` | 读完轨迹与产物 diff 后写 | `结论`、`理由`、`备注`、`依据`；平台允许 200 到 500 汉字，本 skill 目标 200 到 260 汉字，复杂题最多写到约 280，只写模型运行差异 |
-| `verify/round-1.integrity.json` | 读完两侧产物与轨迹后写 | A / B 各一份 `打分`（1 到 5）与 `描述`（80 到 260 汉字，通常两句话）；**描述要像验收人写的一段话**：一句结论带出主体，再顺着题面的需求点说做成什么样、带上跑出来的具体值（「撤销后按钮计数从 2 个回落到 1 个」），非 5 分再补一句「问题出在哪次改动 / 哪个文件、什么条件、用户看到什么」；5 分带 `核对依据` 与至少三类 `反例`，非 5 分带 `触发节点` / `实际行为` / `后果`，且缺口要写进描述正文；**5 分表示挑不出毛病，描述里不许出现缺口**，反例里有不好的证据就往下调档；不许出现「改动落在」「触发点在」「反例」「这一侧」这类内部核对格式，也不许写探针动作原文（清掉浏览器存储再进页面）；默认给 4 分；只评这一次跑的交付完整性（写法与正反例见 [references/integrity-samples.md](references/integrity-samples.md)） |
+| `verify/round-1.audit-<SIDE>.json` | 这一侧推完立刻跑 `gsb_acceptance.py audit` | 提示词拆成的需求点 × 代码核对：每条需求落到「做到 / 有问题 / 看不出来」并记下命中的文件名；代码层能定论的点直接下结论，不必起服务 |
+| `verify/round-1.acceptance-<SIDE>.json` | 代码层看不出问题时跑 `gsb_acceptance.py accept` | 起服务后用无头浏览器按需求点走的动作与观察（静默跑，只留结构化记录）；自动挂在「这一侧推完」之后，不等另一侧 |
+| `verify/round-1.integrity.json` | 读完这一侧的需求点核对与页面观察后写 | A / B 各一份 `打分`（1 到 5）与 `描述`（80 到 260 汉字，通常两句话）；**描述要像验收人写的一段话**：一句结论带出主体，再顺着题面的需求点说做成什么样、带上跑出来的具体值（「撤销后按钮计数从 2 个回落到 1 个」），非 5 分再补一句「问题出在哪次改动 / 哪个文件、什么条件、用户看到什么」；5 分带 `核对依据` 与至少三类 `反例`，非 5 分带 `触发节点` / `实际行为` / `后果`，且缺口要写进描述正文；**5 分表示挑不出毛病，描述里不许出现缺口**，反例里有不好的证据就往下调档；默认 4 分是上限，有证据就把分往下压；不许出现「改动落在」「触发点在」「反例」「这一侧」这类内部核对格式，不许写探针动作原文（清掉浏览器存储再进页面），也不许露出验收方式（代码、读代码、无头浏览器、模拟点击、点了一遍）或「首先/此外/整体来看」这类 AI 腔（写法与正反例见 [references/integrity-samples.md](references/integrity-samples.md)） |
 | `verify/round-1.integrity-review.json` | `gsb_integrity.py review --execute` 写 | 完整性描述的逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
@@ -403,6 +405,9 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 80 到 260 汉字、没有具体文件名或报错原文或实测数值、出现录屏与验收现场口径，都拦 |
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧 / 这一侧 / 那一侧」这类内部核对格式，直接拦 |
+| 完整性描述不露验收方式 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「代码 / 源码 / 静态分析 / 读代码 / 无头浏览器 / 起了服务 / 模拟点击 / 点了一遍 / 走了一遍」这类词直接拦：描述只写产品事实，不写我们是怎么查出来的 |
+| 完整性描述不许 AI 腔 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「首先 / 其次 / 此外 / 与此同时 / 综上所述 / 整体来看 / 可以看出 / 值得注意 / 旨在 / 极大地 / 显著提升 / 很好地 / 流畅 / 完善 / 丰富 / 良好 / 不仅」这类词直接拦，换成人话 |
+| 完整性验收代码优先 | `gsb_acceptance.py audit`、`gsb_acceptance.py accept` | 先按提示词逐条对代码，代码层能定论的不起服务；看不出问题的才起服务、用无头浏览器按点验；每侧推完就做这一侧，不等另一侧 |
 | 完整性描述不抄探针脚本 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现探针的动作原文（清掉浏览器存储再进页面这类）直接拦；换成用户视角的结果——「重新打开后目录照常展开」 |
 | 完整性描述不写核对清单 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「端口正常监听 / 返回码 / 连点两次 / 空态触发检测 / 探针 / 复测」这些我们探针的检查项，或者把核对场景列成一串（刷新重进、重复操作、空态……），直接拦；场景要写成「在什么条件下、用户看到什么」 |
 | 完整性描述只写交付 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「它最后写成 / 宣称 / 自己写了…跑过 / 真跑过 / 跑过一遍 / 验证 / 复核 / 没有在页面上点过 / 可复核 / 还没被确认 / 只停在逐行看代码」这类过程口径，直接拦；这一段只评交付本身 |

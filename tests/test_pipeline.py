@@ -4039,6 +4039,40 @@ def test_integrity_blocks_scoring_verdict_tail() -> None:
     assert not any("打分结论" in item for item in problems), problems
 
 
+def test_integrity_blocks_method_and_ai_wording() -> None:
+    """描述不许露出验收方式（代码/无头浏览器/点了一遍），也不许有 AI 腔。"""
+    method = ("看板、筛选与空态都做出来了，Sidebar.tsx 与 design.ts 里都能对到，"
+              "读代码时发现空态分支只渲染了一行灰字，用户进来不知道要先添加元件。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=method), reason_text="")
+    assert any("露出了验收方式" in item for item in problems), problems
+
+    browser = ("看板、筛选与空态都做出来了，Sidebar.tsx 与 design.ts 里都能对到，"
+               "起了服务用无头浏览器点了一遍，空态下侧栏只给一行灰字，用户不知道要先添加元件。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=browser), reason_text="")
+    assert any("露出了验收方式" in item for item in problems), problems
+
+    ai = ("首先把看板接进侧栏，其次补了筛选，此外空态也做了说明，整体来看这一版完善了很多。"
+          "空态下侧栏给一行灰字，用户不知道要先添加元件，Sidebar.tsx 里能对到。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=ai), reason_text="")
+    assert any("像 AI 写的词" in item for item in problems), problems
+
+
+def test_acceptance_audit_splits_prompt_points(tmp_path: Path) -> None:
+    """代码优先的验收：需求点拆得出来，代码里找不到实现的需求点会被标出来。"""
+    import gsb_acceptance as ACC
+
+    points = ACC.prompt_points("夜里想看能看见哪些星。请在侧栏补一块此刻可见概览：按仰角分成几段。")
+    assert points and any("此刻可见" in point for point in points)
+    words = ACC.keywords("请在侧栏补一块此刻可见概览，并按仰角从高到低分段")
+    assert any(word in "仰角" for word in words) or "仰角" in words
+
+    workspace = tmp_path / "ws"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "App.vue").write_text("<script>仰角分段</script>", encoding="utf-8")
+    hits = ACC.scan_workspace(workspace, ["仰角", "主题色"])
+    assert list(hits) == ["src/App.vue"], hits
+
+
 def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     """结果表要能带上这四列，且缺完整性时 validate 会拦。"""
     parent = _build_fake_parent(tmp_path)
