@@ -3790,11 +3790,19 @@ def test_supervise_reason_gate_reports_unbound(tmp_path: Path) -> None:
 
 B_INTEGRITY_TEXT = (
     "顶部导航入口这一条需求已经交付：Header.tsx 里加入口并在 router.ts 注册了路由，"
-    "切换页面再回来入口仍然可用。两处都在 Header.tsx 与 router.ts 里对得到。"
+    "切换页面再回来入口仍然可用，窄屏下会收进折叠菜单里。"
+    "缺口在权限这一层：router.ts 只按路由名判，换个角色进来同一个入口仍然可点，点进去是一片空白。"
 )
 GOOD_INTEGRITY_TEXT = (
-    "收藏总览需求已经交付：Sidebar.tsx 里接入看板并复用 design.ts 的配色，"
-    "重新加载之后选择还在，空态补了说明文字。三条都能在 Sidebar.tsx 与 design.ts 里对到。"
+    "收藏总览按需求点做下来了：Sidebar.tsx 里接入看板并复用 design.ts 的配色，"
+    "重新打开页面之后选择仍在，空态下侧栏给出的是一句引导而不是空白，元件多到两屏时列表跟着滚动。"
+    "问题出在 Sidebar.tsx 的筛选分支：切到另一个分类之后计数没有重算，标着 3 个的入口点进去只有 2 条。"
+)
+# 5 分那格是「挑不出毛病」，描述里不许出现任何缺口
+FIVE_INTEGRITY_TEXT = (
+    "收藏总览按需求点做下来了：Sidebar.tsx 里接入看板并复用 design.ts 的配色，"
+    "重新打开页面之后选择仍在，空态下侧栏给出的是一句引导而不是空白，"
+    "元件多到两屏时列表跟着滚动，切到另一个分类之后计数与列表一起重算。"
 )
 
 
@@ -3838,7 +3846,7 @@ def test_integrity_five_needs_counter_examples_and_grounds() -> None:
     cases = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "勾选结果仍然保留"},
              {"场景": "切走再回来", "动作": "切换分类再切回", "观察": "列表没有残留上一条"},
              {"场景": "空态", "动作": "清空元件后看侧栏", "观察": "显示引导文案"}]
-    ok = _integrity_side(打分=5, 反例=cases,
+    ok = _integrity_side(打分=5, 描述=FIVE_INTEGRITY_TEXT, 反例=cases,
                          核对依据=["逐条核对了看板、刷新保留、空态三条需求，都在产物里对到",
                                    "npm run build 通过，页面刷新后勾选结果仍在"])
     problems, _ = INTEG.side_problems("A", ok, reason_text="")
@@ -3900,8 +3908,10 @@ def test_integrity_description_must_read_like_a_person_wrote_it() -> None:
             "A", _integrity_side(描述=GOOD_INTEGRITY_TEXT + extra), reason_text="")
         assert any("过程维度的说法" in item for item in problems), (extra, problems)
 
-    clean = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
-             "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
+    clean = ("看板、筛选与空态说明都做出来了，Sidebar.tsx 与 design.ts 里都能对到："
+             "重新打开之后勾选还在，空态下侧栏给出的是一句引导而不是空白。"
+             "问题出在 design.ts 里的一处配色：换到深色主题之后未选中的行仍用浅色底，"
+             "字压在上面读不清。")
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=clean), reason_text="")
     assert problems == [], problems
 
@@ -3914,8 +3924,10 @@ def test_integrity_description_must_not_read_like_a_checklist() -> None:
     assert any("核对清单或跑题现场" in item for item in problems), problems
     assert any("列成了一串" in item for item in problems), problems
 
-    good = ("看板、筛选与空态说明都做出来了，改的是 Sidebar.tsx 与 design.ts："
-            "刷新重进之后勾选还在，空态下侧栏给出的是一句引导而不是空白。")
+    good = ("看板、筛选与空态说明都做出来了，Sidebar.tsx 与 design.ts 里都能对到："
+            "重新打开之后勾选还在，空态下侧栏给出的是一句引导而不是空白。"
+            "问题出在 design.ts 里的一处配色：换到深色主题之后未选中的行仍用浅色底，"
+            "字压在上面读不清。")
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=good), reason_text="")
     assert problems == [], problems
 
@@ -3929,7 +3941,8 @@ def test_integrity_local_fields_must_be_substantial() -> None:
     cases = [{"场景": "刷新后重进", "动作": "重新加载页面", "观察": "勾选结果仍然保留"},
              {"场景": "重复操作", "动作": "连点两次新建", "观察": "只多出一条"},
              {"场景": "空态", "动作": "清空后看侧栏", "观察": "显示引导文案"}]
-    thin = _integrity_side(打分=5, 反例=cases, 核对依据=["对过三条", "构建通过"])
+    thin = _integrity_side(打分=5, 描述=FIVE_INTEGRITY_TEXT, 反例=cases,
+                           核对依据=["对过三条", "构建通过"])
     problems, _ = INTEG.side_problems("A", thin, reason_text="")
     assert any("太短" in item for item in problems), problems
 
@@ -3961,6 +3974,71 @@ def test_integrity_five_ratio_warns_when_most_sides_are_full_marks() -> None:
     assert any("个 5 分" in item for item in warnings), warnings
 
 
+def test_integrity_five_must_not_describe_a_gap() -> None:
+    """甲方 2026-09-24：5 分就是挑不出毛病，描述里不许出现缺口。"""
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=5, 描述=GOOD_INTEGRITY_TEXT), reason_text="")
+    assert any("打了 5 分，描述里却写着缺口" in item for item in problems), problems
+
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=5, 描述=FIVE_INTEGRITY_TEXT), reason_text="")
+    assert not any("缺口" in item for item in problems), problems
+
+
+def test_integrity_below_five_must_describe_the_gap() -> None:
+    """非 5 分必须在描述里点出那一处，只留在本地字段里平台看不见。"""
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(描述=FIVE_INTEGRITY_TEXT), reason_text="")
+    assert any("描述里却没有点出那一处" in item for item in problems), problems
+
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(描述=GOOD_INTEGRITY_TEXT), reason_text="")
+    assert not any("描述里却没有点出那一处" in item for item in problems), problems
+
+
+def test_integrity_gap_sentence_must_name_something() -> None:
+    """问题句要点名文件、命令、报错原文或实测数值，说不清在哪就没法复查。"""
+    rows = INTEG.review_rules(
+        "看板与筛选都做出来了，Sidebar.tsx 与 design.ts 里都能对到，重新打开之后勾选还在。"
+        "这一格的问题是计数没有跟着分类重算。",
+        other_side_text="", reason_text="")
+    assert any("问题句没有点名" in row["原因"] for row in rows if row["判定"] == "可疑"), rows
+
+    rows = INTEG.review_rules(
+        "看板与筛选都做出来了，Sidebar.tsx 与 design.ts 里都能对到，重新打开之后勾选还在。"
+        "问题出在 Sidebar.tsx 的筛选分支：标着 3 个的入口点进去只有 2 条。",
+        other_side_text="", reason_text="")
+    assert all(row["判定"] == "通过" for row in rows), rows
+
+
+def test_integrity_blocks_probe_step_and_side_wording() -> None:
+    """探针动作原文与「这一侧」这类内部口径都不进描述。"""
+    probe_step = ("侧栏看板与筛选都做出来了，Sidebar.tsx 与 design.ts 里都能对到；"
+                  "清掉浏览器存储再进页面，目录照常展开。"
+                  "问题出在 design.ts 的配色：深色主题下未选中的行仍用浅色底。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=probe_step), reason_text="")
+    assert any("探针的动作原文" in item for item in problems), problems
+
+    side_word = ("侧栏看板与筛选都做出来了，Sidebar.tsx 与 design.ts 里都能对到，"
+                 "这一侧没有留下别的问题。"
+                 "问题出在 design.ts 的配色：深色主题下未选中的行仍用浅色底。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(描述=side_word), reason_text="")
+    assert any("内部口径的写法" in item for item in problems), problems
+
+
+def test_integrity_blocks_scoring_verdict_tail() -> None:
+    """描述只写交付本身：不写「这一条按完全不可用记」这类给分结论（甲方 2026-09-24）。"""
+    verdict = ("星表这一层改对了：Sidebar.tsx 里每颗星都补了中文名并标注所属星座。"
+               "问题出在 App.vue 里的一处取值：页面刚起步就抛 Cannot read properties of "
+               "undefined，整页空白，星座目录与画布都用不了，这一条按完全不可用记。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=1, 描述=verdict), reason_text="")
+    assert any("打分结论" in item for item in problems), problems
+
+    plain = verdict.replace("，这一条按完全不可用记", "，用户打开页面什么也做不了")
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=1, 描述=plain), reason_text="")
+    assert not any("打分结论" in item for item in problems), problems
+
+
 def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     """结果表要能带上这四列，且缺完整性时 validate 会拦。"""
     parent = _build_fake_parent(tmp_path)
@@ -3974,7 +4052,7 @@ def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     task = C.select_tasks(parent, [1])[0]
     row = RES.row_for(parent, task)
     assert row["A-完整性打分"] == 4
-    assert row["A-完整性描述"].startswith("收藏总览需求")
+    assert row["A-完整性描述"].startswith("收藏总览按需求点")
     assert row["B-完整性打分"] == 4
     RES.write_rows(parent, [row])
     rows = RES.load_rows(parent)
@@ -4033,7 +4111,7 @@ def test_integrity_docs_and_gate_wiring() -> None:
     preview_doc = (SKILL / "references" / "preview.md").read_text(encoding="utf-8")
     submit_doc = (SKILL / "references" / "solo-qa-gsb-submit-api.md").read_text(encoding="utf-8")
     changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert INTEG.MIN_HAN == 30 and INTEG.MAX_HAN == 300
+    assert INTEG.MIN_HAN == 80 and INTEG.MAX_HAN == 260
     assert f"{INTEG.MIN_HAN} 到 {INTEG.MAX_HAN}" in skill
     assert f"{INTEG.MIN_HAN} 到 {INTEG.MAX_HAN}" in rubric
     assert "round-1.integrity.json" in skill and "round-1.integrity.json" in rubric
@@ -4046,5 +4124,16 @@ def test_integrity_docs_and_gate_wiring() -> None:
     # 5 分的前置：反例至少三类、核对依据至少两条，文档与脚本都要写清
     assert "反例" in skill and "反例" in rubric
     assert "三类" in rubric
-    assert INTEG.REASON_OVERLAP_BLOCK == 12 and INTEG.SIDES_BLOCK == 18
-    assert "12 字" in rubric and "18 字" in rubric
+    assert INTEG.REASON_OVERLAP_BLOCK == 16 and INTEG.SIDES_BLOCK == 24
+    assert "16 字" in rubric and "24 字" in rubric
+    # 甲方 2026-09-24 定稿：5 分表示挑不出毛病（描述里不许写缺口），非 5 分必须写出那一处
+    samples = (SKILL / "references" / "integrity-samples.md").read_text(encoding="utf-8")
+    assert "integrity-samples.md" in skill and "integrity-samples.md" in rubric
+    assert "store/eeg.ts" in samples and "stores/iot.ts" in samples
+    assert "5 分表示这份交付挑不出毛病" in rubric
+    # 通顺：因果衔接、文件写进叙述、问题句的顺序（甲方 2026-09-24 补的第 5 条）
+    assert "前后要连得上" in rubric and "先说在哪、再说为什么" in rubric
+    assert "不要当脚注堆在句尾" in rubric
+    assert "这一侧" in INTEG.MACHINE_PHRASES
+    assert "清掉浏览器存储" in INTEG.PROBE_STEP_PHRASES
+    assert "这一条按" in INTEG.VERDICT_PHRASES

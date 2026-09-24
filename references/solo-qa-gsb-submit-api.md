@@ -69,7 +69,7 @@
 | `gsb_verdict` | GSB 结论 | select | R | `GSB 结论`（`A 更好` / `Same` / `B 更好`） |
 | `gsb_reason` | GSB 理由 | textarea | R | `GSB 理由` |
 | `a_score_delivery` | A-完整性打分 | score / select | R | `A-完整性打分`（1 到 5） |
-| `a_desc_delivery` | A-完整性描述 | textarea | R | `A-完整性描述`（30 到 300 汉字） |
+| `a_desc_delivery` | A-完整性描述 | textarea | R | `A-完整性描述`（80 到 260 汉字，5 分那格不许写缺口） |
 | `b_score_delivery` | B-完整性打分 | score / select | R | `B-完整性打分` |
 | `b_desc_delivery` | B-完整性描述 | textarea | R | `B-完整性描述` |
 | `remark` | 备注 | textarea | - | 不提交，备注只在本地结果表留档 |

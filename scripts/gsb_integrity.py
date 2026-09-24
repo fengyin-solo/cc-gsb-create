@@ -11,7 +11,7 @@
 {
   "A": {
     "打分": 1..5 的整数,
-    "描述": "30 到 300 汉字，只写交付完整性",
+    "描述": "80 到 260 汉字、通常两句话，只写交付完整性",
     "核对依据": ["5 分必填：逐条核对了哪些需求、跑过什么验证、结论是什么"],
     "触发节点": "非 5 分必填：问题从哪里触发（哪一步 / 哪次改动）",
     "实际行为": "非 5 分必填：模型实际做了什么",
@@ -22,11 +22,17 @@
   "B": { ... }
 }
 
+打分口径（甲方 2026-09-24 定稿）：
+  * 5 分表示这份交付挑不出毛病 —— 描述里不许出现任何瑕疵与缺口；
+    探针反例里已经有不好的证据（报错、没变化、超时、空态缺说明……）就不要给 5 分，往下调一档。
+  * 非 5 分的描述里必须点出那一处：哪次改动 / 哪个文件、什么条件下、用户会看到什么。
+
 用法：
   python3 scripts/gsb_integrity.py digest  --parent <P> --range 1-21     # 写描述前先看原料
   python3 scripts/gsb_integrity.py todo    --parent <P> --execute        # 缺哪几条
   python3 scripts/gsb_integrity.py review  --parent <P> --range 1-21 --execute
   python3 scripts/gsb_integrity.py check   --parent <P> --range 1-21     # 本地闸门
+  python3 scripts/gsb_integrity.py probe-import --parent <P> --from <原始快照目录>
 """
 
 from __future__ import annotations
@@ -53,15 +59,19 @@ REVIEW_NAME = "round-1.integrity-review.json"
 SIDES = ("A", "B")
 
 SCORE_MIN, SCORE_MAX = 1, 5
-MIN_HAN, MAX_HAN = 30, 300
+# 甲方 2026-09-24 定稿：描述通常两句话，80 到 260 汉字
+MIN_HAN, MAX_HAN = 80, 260
 
-# 与同一条 GSB 理由的重复：公共块到这么长就算照抄
-REASON_OVERLAP_BLOCK = 12
+# 与同一条 GSB 理由的重复：公共块到这么长就算照抄。
+# 2026-09-24 从 12 放到 16：理由与描述本来就要点同一批文件与需求词，12 字太紧，
+# 会把描述逼成同义词替换，反而更像机器写的。
+REASON_OVERLAP_BLOCK = 16
+REASON_OVERLAP_HINT = 20
 # A / B 两侧互相查重：这个长度直接拦，短一档只提示（同题同结构，天然相似）
-SIDES_BLOCK = 18
-SIDES_BLOCK_HINT = 8
-# 公共块里至少要有这么多汉字才算"成句的重复"：纯命令名（npm run build 这类）不算，
-# 否则同一批里人人都会命中。口径与满意度项目的 B-5 标定一致。
+SIDES_BLOCK = 24
+SIDES_BLOCK_HINT = 12
+# 公共块里至少要有这么多汉字才算"成句的重复"：纯命令名与纯文件路径
+# （components/ConstellationCatalog.vue 这种）不算，否则同一批里人人都会命中。
 MIN_BLOCK_HAN = 6
 # 批级：同一列里句首前 6 字相同的占比上限
 HEAD_RATIO = 0.2
@@ -76,7 +86,9 @@ CROSS_BLOCK_HINT_HAN = 6
 # 出现在平台字段里读起来就是模板（甲方 2026-09-23 打回的第一类问题）。
 MACHINE_PHRASES = [
     "改动落在", "改动都落在", "落点是", "触发点在", "实际行为是", "后果是",
-    "另做的三类反例", "三类反例", "反例", "逐条核对", "核对依据", "本侧", "该侧",
+    "另做的三类反例", "三类反例", "反例", "逐条核对", "核对依据",
+    # 2026-09-24：本侧 / 该侧 / 这一侧 / 那一侧都是我们的内部口径，描述里一律不出现
+    "本侧", "该侧", "这一侧", "那一侧",
 ]
 
 # 这一段只写交付本身。下面这些都是过程维度的说法（模型宣称过什么、我们怎么驗、验到哪一步），
@@ -107,6 +119,32 @@ CHECKLIST_PHRASES = [
     "触发检测", "空态触发", "连点两次", "连点", "探针", "自测", "手测", "复测", "回归",
     "走查", "端口正常", "正常监听", "端口监听", "监听正常", "服务正常", "启动后端口", "返回码",
 ]
+# 探针的动作原文（2026-09-24 甲方第五次打回）：描述里出现「清掉浏览器存储再进页面」这种
+# 我们跑题时的操作，就是在抄探针脚本。场景要写成用户视角的结果：
+# 「重新打开后目录照常展开」可以，「清掉浏览器存储再进页面」不行。
+PROBE_STEP_PHRASES = [
+    "清掉浏览器存储", "清掉本地存储", "清空浏览器存储", "清空本地存储",
+    "把存储清掉", "把存储清空", "把浏览器存储", "清掉存储", "清空存储",
+]
+# 5 分是满分：描述里出现这些说法就自相矛盾（甲方 2026-09-24 定稿）
+FIVE_SCORE_GAP_PHRASES = [
+    "缺口", "问题出在", "问题是", "没做到", "没做成", "没实现", "没有落点", "欠缺", "遗漏",
+    "差一步", "缺了一层", "缺了两层", "不完整", "有瑕疵", "小问题", "没补",
+]
+# 非 5 分必须在描述里点出那一处，否则读的人看不到为什么扣分
+NON_FIVE_GAP_PHRASES = tuple(dict.fromkeys(
+    FIVE_SCORE_GAP_PHRASES + ["不生效", "对不上", "失效", "不可用", "打不开", "一片空白"]))
+# 描述只写交付本身，不写打分结论（甲方 2026-09-24：`这一条按完全不可用记` 这类不要写，
+# 有问题就平实地写清哪一处、什么条件、用户会碰到什么）。
+VERDICT_PHRASES = [
+    "交付按", "这一条按", "按完全不可用记", "按不可用记", "按未完成记", "按不合格记",
+    "按满分记", "算圆满", "都算圆满", "算作交付",
+]
+# 问题句里出现这些词，就必须同时点名文件、命令或报错原文（甲方样例都是这么写的）
+GAP_MARKER_PHRASES = [
+    "问题出在", "问题是", "缺口", "没做到", "没做成", "没实现", "没有落点", "欠缺", "遗漏",
+    "对不上",
+]
 # 把核对场景列成一串（刷新重进、重复操作、空态…）也算清单式写法
 SCENARIO_WORDS = ("刷新重进", "刷新后重进", "重复操作", "重复挑", "连点", "空态", "边界输入",
                   "超范围输入", "越界输入", "切走再回来", "刷新后再进")
@@ -134,6 +172,12 @@ HALF_MARK_RE = re.compile(r"[汉一-龥]")
 EXTRA_EVIDENCE_PATTERNS = [
     re.compile(r"[A-Za-z0-9_\-/]+\.(mjs|cjs|conf|ini|toml|txt|xml|env)\b"),
     re.compile(r"\b(?:Dockerfile|Makefile|docker-compose\.ya?ml)\b"),
+    # 2026-09-24：甲方样例里的具体对象常常是实测观察值，不是文件名 ——
+    # 「撤销后按钮计数从 2 个回落到 1 个」「地平线以上共 40 颗」「亮于 3.0 等」都算。
+    re.compile(r"\d+\s*/\s*\d+"),
+    re.compile(r"\d+(?:\.\d+)?\s*(?:颗|个|条|项|档|级|次|组|秒|帧|等)"),
+    re.compile(r"\d+(?:\.\d+)?\s*[%°]"),
+    re.compile(r"(?:LST|GMT|UTC)\s*[:+]?\s*\d"),
 ]
 EVIDENCE_PATTERNS = tuple(R.EVIDENCE_PATTERNS) + tuple(EXTRA_EVIDENCE_PATTERNS)
 
@@ -282,6 +326,33 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
         problems.append(
             f"{tag}完整性描述把核对场景列成了一串（{listed.group(0)[:18]}）："
             "挑其中一条写成用户看到的结果就行，别把检查项一个个念出来")
+    steps = [phrase for phrase in PROBE_STEP_PHRASES if phrase in text]
+    if steps:
+        problems.append(
+            f"{tag}完整性描述里出现了探针的动作原文（{'、'.join(steps)}）："
+            "「清掉浏览器存储再进页面」是我们跑反例时的操作，不是交付表现；"
+            "换成用户视角的结果，例如「重新打开后目录照常展开」")
+    verdict = [phrase for phrase in VERDICT_PHRASES if phrase in text]
+    if verdict:
+        problems.append(
+            f"{tag}完整性描述里出现了打分结论（{'、'.join(verdict)}）："
+            "这一段只写交付本身，有问题就平实地写清哪一处、什么条件下出现、用户会碰到什么，"
+            "不要写「这一条按完全不可用记」这类给分结论")
+    # 打分与描述要自洽（甲方 2026-09-24 定稿）：
+    #   5 分 = 挑不出毛病，描述里不许出现任何瑕疵与缺口；
+    #   非 5 分必须在描述里点出那一处，读的人才知道为什么扣分。
+    gap_hits = [phrase for phrase in FIVE_SCORE_GAP_PHRASES if phrase in text]
+    if isinstance(score, int) and not isinstance(score, bool):
+        if score == SCORE_MAX and gap_hits:
+            problems.append(
+                f"{tag}完整性打了 5 分，描述里却写着缺口（{'、'.join(gap_hits)}）："
+                "5 分表示这份交付挑不出毛病，描述里不能出现任何瑕疵；"
+                "确实有这一处缺口就按档位表往下调到 4 分或更低")
+        if score < SCORE_MAX and not any(phrase in text for phrase in NON_FIVE_GAP_PHRASES):
+            problems.append(
+                f"{tag}完整性不是 5 分，描述里却没有点出那一处："
+                "把哪次改动 / 哪个文件出的问题、什么条件下出现、用户会看到什么写进去，"
+                "读的人才知道为什么不是满分")
 
     if isinstance(score, int) and score == SCORE_MAX:
         grounds = [str(x).strip() for x in (data.get("核对依据") or []) if str(x).strip()]
@@ -317,7 +388,7 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
         if length >= REASON_OVERLAP_BLOCK and block_han(block) >= MIN_BLOCK_HAN:
             problems.append(f"{tag}完整性描述与 GSB 理由有 {length} 字公共块（{block[:16]}），"
                             "完整性要单独写，不能照抄对比文案")
-        elif length >= SIDES_BLOCK:
+        elif length >= REASON_OVERLAP_HINT and block_han(block) >= MIN_BLOCK_HAN:
             warnings.append(f"{tag}完整性描述与 GSB 理由有 {length} 字相同片段（{block[:16]}），"
                             "看着主要是命令名，核对一下写法是否太像")
     return problems, warnings
@@ -336,10 +407,7 @@ def pair_problems(a: dict | None, b: dict | None, verdict: str) -> tuple[list[st
         elif length >= SIDES_BLOCK_HINT and block_han(block) >= MIN_BLOCK_HAN:
             coverage, _ = stripped_block_coverage(ta, tb, SIDES_BLOCK_HINT)
             warnings.append(f"A 与 B 的完整性描述有 {length} 字公共块，"
-                            f"8 字以上块累计覆盖 {coverage:.0%}，建议换一种说法")
-        elif length >= SIDES_BLOCK:
-            warnings.append(f"A 与 B 的完整性描述有 {length} 字相同片段（{block[:16]}），"
-                            "主要是命令名，核对一下即可")
+                            f"{SIDES_BLOCK_HINT} 字以上块累计覆盖 {coverage:.0%}，建议换一种说法")
         if ta[:6] and ta[:6] == tb[:6]:
             problems.append(f"A 与 B 的完整性描述句首前 6 字相同（{ta[:6]}）")
     sa, sb = (a or {}).get("打分"), (b or {}).get("打分")
@@ -512,7 +580,10 @@ def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
 
 def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[dict]:
     rows: list[dict] = []
-    for index, sentence in enumerate(re.split(r"[。；\n]", str(text or "")), start=1):
+    # 2026-09-24：按整句（句号）切，不再按分号切。甲方样例的判断单位就是"一句话"——
+    # 「问题出在写 store/eeg.ts 那次改动，……，交付按未完成记。」是一句，
+    # 断成小句后再要求每小句都点名文件，只会把人逼回去写「改动在 X 与 Y」那种尾巴。
+    for index, sentence in enumerate(re.split(r"[。\n]", str(text or "")), start=1):
         sentence = sentence.strip()
         if not sentence:
             continue
@@ -537,9 +608,12 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
             reasons.append("出现核对清单或跑题现场的说法: " + "、".join(checklist))
         if CHECKLIST_LIST_RE.search(sentence):
             reasons.append("把核对场景列成了一串，改成用户看到的结果")
-        if not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS):
-            if re.search(r"文件|组件|面板|接口|命令|报错|需求", sentence):
-                reasons.append("提到对象但没有具体文件名、命令或报错原文")
+        # 问题句必须落到具体对象上：甲方样例里，
+        # 「问题出在写 store/eeg.ts 那次改动」「stores/iot.ts 里存的坐标是按截短后的位数写入的」
+        # 都点名了文件。只说「有一处缺口」而说不清在哪，读的人没法复查。
+        if (any(phrase in sentence for phrase in GAP_MARKER_PHRASES)
+                and not any(pattern.search(sentence) for pattern in EVIDENCE_PATTERNS)):
+            reasons.append("问题句没有点名文件、命令、报错原文或实测数值，说不清缺口出在哪")
         for label, blob in (("对侧描述", other_side_text), ("GSB 理由", reason_text)):
             if not blob:
                 continue
@@ -616,22 +690,34 @@ def cmd_brief(args) -> None:
             data = facts.get(side) or {}
             files = [str(item.get("path") or "") for item in (data.get("diff") or {}).get("files", [])]
             edited, _seen = trace_file_state(parent, folder, side)
+            entry_probe = ((C.read_json(probe_path(parent, folder), {}) or {}).get(side) or {})
             entry[side] = {
                 "产物里改过的文件": files,
                 "轨迹里落过笔的文件": sorted(edited),
                 "打分": (load_integrity(parent, folder).get(side) or {}).get("打分", ""),
+                # 写描述时的观察值来源：反例里的实测结果，翻成人话写进去，别抄整段界面原文
+                "反例观察": [{"场景": case.get("场景"), "观察": case.get("观察")}
+                            for case in (entry_probe.get("反例") or []) if isinstance(case, dict)],
+                "控制台报错": entry_probe.get("控制台报错") or [],
             }
         rows.append(entry)
     C.print_json({
         "parent": str(parent),
         "提醒": [
-            "描述只写这一侧交付本身：哪些需求做到哪一步、哪一处没做或做偏、用户会碰到什么。",
+            "描述只写交付本身：一句交付结论 + 顺着需求点说做成什么样，非 5 分再补一句"
+            "「问题出在哪次改动 / 哪个文件，什么条件下，用户看到什么」。通常是两句话、80 到 260 汉字。",
+            "5 分表示挑不出毛病：描述里不许出现任何缺口。反例观察里有报错、没变化、超时、"
+            "空态缺说明这些不好的证据，就别给 5 分，往下调一档再写。",
+            "观察值要写成像人话的实测结果（按钮计数从 2 个回落到 1 个、地平线以上共 40 颗），"
+            "不要整段抄界面上的原文。",
             "不要把探针的检查项写进去：刷新重进、连点两次、空态触发、端口正常监听、返回码这些"
-            "都是我们核对用的，场景要写成「在什么条件下、用户看到什么」。",
+            "都是我们核对用的；也不要写探针的动作原文（清掉浏览器存储再进页面），"
+            "场景要写成「在什么条件下、用户看到什么」。",
             "点到文件必须是这一侧'产物里改过的文件'里的，写对侧改的文件平台会判描述与轨迹不符。",
             "判分用 verify/round-1.integrity-probe.json 的反例：挑出毛病就往下调档，"
             "反例本身不要抄进描述。",
-            "5 分默认不给：需求逐条对得上、边界也没留下问题才给，且要在核对依据里写清对过什么。",
+            "5 分默认不给：需求逐条对得上、边界也没留下问题才给，且要在核对依据里写清对过什么。"
+            "一列里 5 分超过四成，回头逐条重看。",
         ],
         "rows": rows,
     })
@@ -891,6 +977,86 @@ def cmd_probe(args) -> None:
                   "rows": rows[:60], "ok": all(not row.get("error") for row in rows)})
 
 
+def _one_line(value: object, limit: int = 160) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def probe_entry_from_snapshot(side: str, snap: dict) -> dict:
+    """把一次真实跑题的浏览器快照翻成 5 分判定要用的反例记录。
+
+    快照由探针脚本产出（服务是否起来、页面根节点、控制台报错、刷新重进、连点两次、
+    边界与空态）。这里只做搬运与规范化，不新增观察，也不替产品说话。
+    """
+    probes = snap.get("probes") or {}
+    entry: dict = {"side": side, "反例": [], "控制台报错": []}
+    reload_probe = probes.get("reload") or {}
+    entry["反例"].append({
+        "场景": "重新打开页面",
+        "动作": "刷新后重进，看状态与画面还在不在",
+        "观察": _one_line(
+            ("页面根节点可见" if snap.get("root_visible") else "页面根节点不可见")
+            + f"；本地存储 {reload_probe.get('storage_keys') or []}；"
+            + f"页面开头：{reload_probe.get('body_head') or snap.get('title') or ''}"),
+    })
+    repeat = probes.get("repeat_click") or []
+    repeat2 = probes.get("repeat_click_second") or []
+    entry["反例"].append({
+        "场景": "同一操作连着做两遍",
+        "动作": "把主入口连点两次，看会不会重复叠加或报错",
+        "观察": _one_line(
+            f"第一次命中 {repeat}；第二次命中 {repeat2}；"
+            f"连点后的提示：{snap.get('visible_warnings_after_click') or []}"),
+    })
+    extremes = probes.get("range_extremes") or []
+    empty_probe = probes.get("empty_state") or {}
+    entry["反例"].append({
+        "场景": "空态与超范围输入",
+        "动作": "把数值推到上下限，再看空态与越界提示",
+        "观察": _one_line(
+            f"边界结果 {extremes}；越界提示 {snap.get('visible_warnings_after_extremes') or []}；"
+            f"空态页面：{empty_probe.get('body') or empty_probe.get('storage_keys') or ''}"),
+    })
+    console = [str(item) for item in (snap.get("console_errors") or [])]
+    console += [str(item) for item in (snap.get("console_errors_after_extremes") or [])]
+    for item in console:
+        if item not in entry["控制台报错"]:
+            entry["控制台报错"].append(item)
+    entry["服务起来"] = bool(snap.get("server_up"))
+    entry["根节点可见"] = bool(snap.get("root_visible"))
+    entry["来源"] = str(snap.get("url") or "")
+    return entry
+
+
+def cmd_probe_import(args) -> None:
+    """从原始浏览器快照目录导入反例记录（甲方 2026-09-24：5 分要有真跑过的反例）。"""
+    parent = Path(args.parent).expanduser().resolve()
+    source = Path(args.source).expanduser().resolve()
+    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+             if not C.is_skipped(t)]
+    rows = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        path = C.task_paths(parent, folder)["verify"] / PROBE_NAME
+        payload = C.read_json(path, {}) or {}
+        changed = False
+        for side in (SIDES if args.side == "both" else (args.side,)):
+            snap_path = source / f"{folder}-{side}.json"
+            snap = C.read_json(snap_path, {}) or {}
+            if not snap:
+                rows.append({"folder": folder, "side": side, "导入": False,
+                             "原因": f"没有找到 {snap_path.name}"})
+                continue
+            payload[side] = probe_entry_from_snapshot(side, snap)
+            changed = True
+            rows.append({"folder": folder, "side": side, "导入": True,
+                         "反例": len(payload[side]["反例"]),
+                         "控制台报错": len(payload[side]["控制台报错"])})
+        if args.execute and changed:
+            C.write_json(path, payload)
+    C.print_json({"parent": str(parent), "source": str(source), "execute": bool(args.execute),
+                  "rows": rows[:80], "ok": all(row.get("导入") for row in rows)})
+
+
 def cmd_review(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
@@ -945,13 +1111,21 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--range", default="")
     probe.add_argument("--side", choices=("A", "B", "both"), default="both")
     probe.add_argument("--execute", action="store_true")
+    probe_import = sub.add_parser("probe-import")
+    probe_import.add_argument("--parent", required=True)
+    probe_import.add_argument("--range", default="")
+    probe_import.add_argument("--side", choices=("A", "B", "both"), default="both")
+    probe_import.add_argument("--from", dest="source", required=True,
+                              help="原始浏览器快照目录，文件名形如 <folder>-<side>.json")
+    probe_import.add_argument("--execute", action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     {"digest": cmd_digest, "todo": cmd_todo, "review": cmd_review,
-     "check": cmd_check, "probe": cmd_probe, "brief": cmd_brief}[args.command](args)
+     "check": cmd_check, "probe": cmd_probe, "brief": cmd_brief,
+     "probe-import": cmd_probe_import}[args.command](args)
     return 0
 
 
