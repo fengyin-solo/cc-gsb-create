@@ -1149,7 +1149,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
             failures = 0
             if len(submitted) >= next_qc_check:
                 warning = qc_followup(api, submitted,
-                                      first_batch=len(submitted) == QC_FOLLOWUP_MIN)
+                                      first_batch=len(submitted) == QC_FIRST_BATCH)
                 print(json.dumps({"质检跟进": warning}, ensure_ascii=False), flush=True)
                 if warning.get("停止"):
                     return submitted, warning["警告"], warning
