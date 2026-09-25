@@ -3862,6 +3862,33 @@ def test_integrity_description_length_and_evidence() -> None:
     assert any("没有任何实测数值" in item for item in problems)
 
 
+def test_integrity_startup_failure_cannot_claim_available() -> None:
+    """启动失败或页面空白时，描述前半句不能写成功能已经可用。"""
+    facts = {"A": {"startup": {"startup_failed": "启动命令结束，5103 端口没有监听"}},
+             "B": {"startup": {"page_error": "Page.goto: net::ERR_CONNECTION_REFUSED"}}}
+    bad = (
+        "风险分级已经接入，处理人员可以看到风险标签与处置优先级。"
+        "问题出在 database/migration_add_risk_grading.sql：5103 端口仍未监听，用户进不了分级列表。"
+    )
+    problems = INTEG.startup_claim_problems("A", bad, facts)
+    assert any("仍写成完成态" in item for item in problems), problems
+
+    safe = (
+        "风险分级和人工审核队列没有形成可用结果，处理人员看不到风险标签与后台入口。"
+        "问题出在 database/migration_add_risk_grading.sql：5103 端口仍未监听，用户进不了分级列表。"
+    )
+    assert INTEG.startup_claim_problems("A", safe, facts) == []
+    assert INTEG.startup_claim_problems(
+        "A",
+        "页面入口没有达到可以操作的水平。"
+        "问题出在 frontend/src/App.vue：5509 端口仍未监听，页面停在空白状态。",
+        facts,
+    ) == []
+    assert INTEG.startup_claim_problems("B", bad, facts)
+    assert INTEG.startup_claim_problems(
+        "A", bad, {"A": {"startup": {"startup_failed": "", "page_error": ""}}}) == []
+
+
 def test_integrity_five_needs_counter_examples_and_grounds() -> None:
     """5 分是满分：必须先做反例、必须写核对依据。"""
     problems, _ = INTEG.side_problems("A", _integrity_side(打分=5), reason_text="")

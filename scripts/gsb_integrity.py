@@ -173,6 +173,15 @@ GAP_MARKER_PHRASES = [
     "问题出在", "问题是", "缺口", "没做到", "没做成", "没实现", "没有落点", "欠缺", "遗漏",
     "对不上",
 ]
+# 2026-09-25：启动失败或页面空白时，前半句不能再写功能已经可用。
+STARTUP_FAILURE_FIELDS = ("startup_failed", "page_error")
+STARTUP_COMPLETION_CLAIM_PATTERNS = (
+    re.compile(r"已经(?:可用|接入|接通|完成|落地|支持)"),
+    re.compile(r"(?:可以|能够)(?:看到|查看|使用|进入|操作|继续|打开)"),
+    re.compile(r"(?:正常|稳定)(?:运行|使用|显示)"),
+    re.compile(r"仍(?:然)?(?:可用|可使用|能使用|可以打开)"),
+    re.compile(r"页面(?:能|可以)打开"),
+)
 # 把核对场景列成一串（刷新重进、重复操作、空态…）也算清单式写法
 SCENARIO_WORDS = ("刷新重进", "刷新后重进", "重复操作", "重复挑", "连点", "空态", "边界输入",
                   "超范围输入", "越界输入", "切走再回来", "刷新后再进")
@@ -299,6 +308,31 @@ def stripped_block_coverage(a: str, b: str, min_block: int) -> tuple[float, int]
 
 def block_han(block: str) -> int:
     return sum(1 for ch in str(block or "") if "\u4e00" <= ch <= "\u9fff")
+
+
+def startup_claim_problems(side: str, text: str, facts: dict) -> list[str]:
+    """启动失败或页面空白时，描述前半句不能写成已经可用的完成态。"""
+    startup = ((facts.get(side) or {}).get("startup") or {})
+    if not any(str(startup.get(key) or "").strip() for key in STARTUP_FAILURE_FIELDS):
+        return []
+    lead = re.split(r"问题出在|问题是|缺口|没做到|没做成|没实现|没有落点|欠缺|遗漏|对不上",
+                    str(text or ""), maxsplit=1)[0]
+    def negated(match: re.Match) -> bool:
+        prefix = lead[max(0, match.start() - 12):match.start()]
+        return bool(re.search(r"(?:没有|未能|无法|不能|未形成|没有形成|不可)[^，。；]{0,8}$", prefix))
+
+    hits = sorted({
+        match.group(0)
+        for pattern in STARTUP_COMPLETION_CLAIM_PATTERNS
+        for match in pattern.finditer(lead)
+        if not negated(match)
+    })
+    if not hits:
+        return []
+    return [
+        f"{side} 侧启动失败或页面空白，描述前半句仍写成完成态（{'、'.join(hits)}）："
+        "先说明这次交付没有形成可用结果，再写失败入口、报错或用户后果"
+    ]
 
 
 # ---------------------------------------------------------------- 校验
@@ -515,6 +549,10 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     #   2) 是自己改的文件、但轨迹里没有编辑事件（模型可能用 heredoc 重写）—— 平台时打回时放过，
     #      只提示，让人回头核对。
     facts = R.load_facts(parent, folder) or {}
+    for side in SIDES:
+        problems.extend(
+            startup_claim_problems(side, str((data.get(side) or {}).get("描述") or ""), facts)
+        )
 
     def diff_names(which: str) -> set[str]:
         files = ((facts.get(which) or {}).get("diff") or {}).get("files") or []
