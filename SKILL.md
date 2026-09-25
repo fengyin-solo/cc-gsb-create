@@ -281,10 +281,13 @@ python3 scripts/gsb_preview.py stop --parent "$PARENT"      # 关掉预览服务
 
 平台给 pair-wise 数据单开了模块：页面 `/app/gsb/submit`，接口 `/api/v1/gsb/*`，
 字段是 A / B 两份轨迹、两份产物快照、两段录屏加一份 GSB 理由，没有五维打分。
-凭据与会话沿用旧标注项目的 `~/.codex/coding-agent-satisfaction/solo-qa.json`。
+凭据与会话沿用旧标注项目的 `~/.codex/coding-agent-satisfaction/`。多个账号各自保存完整档案，
+当前账号写在 `solo-qa.json`，切换只改这个指针，不把密码写进 skill 或 git。
 
 ```bash
-python3 scripts/gsb_submit.py login                                    # 登录并保存会话
+python3 scripts/gsb_submit.py accounts                                 # 看已保存账号与当前账号
+python3 scripts/gsb_submit.py accounts --use wangxue                   # 切回旧账号
+python3 scripts/gsb_submit.py login                                    # 登录当前账号并保存会话
 python3 scripts/gsb_submit.py probe                                     # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21   # dry-run，看要传哪几个文件

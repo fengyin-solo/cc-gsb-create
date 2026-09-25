@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-09-25 提交平台支持多账号存档与切换
+
+同一台机器需要在不同提交账号之间切换，尤其是旧账号以后还要切回来。原来只有一份
+`solo-qa.json`，切换会直接覆盖旧密码，而且会话 cookie 没有绑定账号。
+
+- `scripts/gsb_submit.py`：新增账号档案目录 `solo-qa-accounts/<username>.json`、
+  当前账号清单 `solo-qa-accounts.json` 与 `accounts --use <username>`；登录和当前会话继续
+  走 `solo-qa.json`，但会话文件写入 `username`，账号不匹配时不会复用旧 cookie。
+- `SKILL.md` 与 `references/solo-qa-gsb-submit-api.md`：补账号查看、切换和凭据存放说明。
+- `tests/test_pipeline.py`：覆盖账号存档、切换、凭据权限与会话隔离。
+- 密码只写本机 `~/.codex/coding-agent-satisfaction/`，不进入 skill、git 或日志。
+
 ## 2026-09-25 启动失败或页面空白时，不能先写功能已可用
 
 甲方看预览时指出：描述前半句写「风险分级和人工审核队列已经接入，处理人员可以看到风险标签」，

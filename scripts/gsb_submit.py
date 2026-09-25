@@ -50,8 +50,11 @@ import gsb_result as R  # noqa: E402
 HOME = Path(os.environ.get("CODING_AGENT_SATISFACTION_HOME", "~/.codex/coding-agent-satisfaction")).expanduser()
 CRED_FILE = HOME / "solo-qa.json"
 SESSION_FILE = HOME / "solo-qa-session.json"
+ACCOUNTS_FILE = HOME / "solo-qa-accounts.json"
+ACCOUNT_DIR = HOME / "solo-qa-accounts"
 CSRF_COOKIE = "solo_qa_csrf"
 CSRF_HEADER = "X-CSRF-Token"
+ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 SCHEMA_PATH = "/gsb/form-schema"
 COLLECTION_PATH = "/gsb/submissions"
@@ -132,19 +135,96 @@ class GsbSubmitError(RuntimeError):
     """流程级硬错误：带它停下并报给用户，不继续猜。"""
 
 
-def load_credentials() -> dict:
-    if not CRED_FILE.exists():
-        raise GsbSubmitError(f"缺少平台凭据: {CRED_FILE}（内容形如 {{\"base_url\",\"username\",\"password\"}}，权限 600）")
-    data = json.loads(CRED_FILE.read_text(encoding="utf-8"))
+def _validate_credentials(data: dict, path: Path) -> dict:
     if not data.get("base_url") or not data.get("username") or not data.get("password"):
-        raise GsbSubmitError(f"{CRED_FILE} 里缺 base_url / username / password")
+        raise GsbSubmitError(f"{path} 里缺 base_url / username / password")
     return data
 
 
-def session_from_disk() -> http.cookiejar.CookieJar:
+def _read_credentials_file(path: Path) -> dict:
+    if not path.exists():
+        raise GsbSubmitError(
+            f"缺少平台凭据: {path}（内容形如 {{\"base_url\",\"username\",\"password\"}}，权限 600）"
+        )
+    return _validate_credentials(json.loads(path.read_text(encoding="utf-8")), path)
+
+
+def _write_secret_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+    os.chmod(temp, 0o600)
+    temp.replace(path)
+    os.chmod(path, 0o600)
+
+
+def account_path(username: str) -> Path:
+    username = str(username or "").strip()
+    if not username or not ACCOUNT_NAME_RE.fullmatch(username):
+        raise GsbSubmitError("账号名只能包含字母、数字、点、下划线和连字符")
+    return ACCOUNT_DIR / f"{username}.json"
+
+
+def saved_account_names() -> list[str]:
+    if not ACCOUNT_DIR.exists():
+        return []
+    return sorted(path.stem for path in ACCOUNT_DIR.glob("*.json") if path.is_file())
+
+
+def active_account_name() -> str:
+    if ACCOUNTS_FILE.exists():
+        data = json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+        username = str(data.get("active") or "").strip()
+        if username:
+            return username
+    if CRED_FILE.exists():
+        return str(json.loads(CRED_FILE.read_text(encoding="utf-8")).get("username") or "").strip()
+    return ""
+
+
+def load_credentials(account: str = "") -> dict:
+    requested = str(account or os.environ.get("SOLO_QA_ACCOUNT") or "").strip()
+    if requested:
+        path = account_path(requested)
+        return _read_credentials_file(path)
+    active = active_account_name()
+    if active:
+        path = account_path(active)
+        if path.exists():
+            return _read_credentials_file(path)
+    return _read_credentials_file(CRED_FILE)
+
+
+def save_account_credentials(data: dict, *, activate: bool = True) -> dict:
+    username = str(data.get("username") or "").strip()
+    cred = _validate_credentials(dict(data), account_path(username))
+    username = str(cred["username"])
+    _write_secret_json(account_path(username), cred)
+    if activate:
+        switch_account(username)
+    return cred
+
+
+def switch_account(username: str) -> dict:
+    path = account_path(username)
+    cred = _read_credentials_file(path)
+    _write_secret_json(CRED_FILE, cred)
+    _write_secret_json(
+        ACCOUNTS_FILE,
+        {"active": str(cred["username"]), "accounts": saved_account_names()},
+    )
+    return cred
+
+
+def session_from_disk(username: str = "") -> http.cookiejar.CookieJar:
     jar = http.cookiejar.CookieJar()
     if SESSION_FILE.exists():
-        for cookie in json.loads(SESSION_FILE.read_text(encoding="utf-8")).get("cookies", []):
+        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        if username and str(data.get("username") or "") != username:
+            return jar
+        for cookie in data.get("cookies", []):
             jar.set_cookie(http.cookiejar.Cookie(
                 version=0, name=cookie["name"], value=cookie["value"], port=None, port_specified=False,
                 domain=cookie.get("domain", "solo2.jzxhnh.com"), domain_specified=True, domain_initial_dot=False,
@@ -154,13 +234,9 @@ def session_from_disk() -> http.cookiejar.CookieJar:
     return jar
 
 
-def save_session(jar: http.cookiejar.CookieJar) -> None:
-    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+def save_session(jar: http.cookiejar.CookieJar, username: str = "") -> None:
     cookies = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in jar]
-    fd = os.open(str(SESSION_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        json.dump({"cookies": cookies}, handle, ensure_ascii=False, indent=2)
-    os.chmod(SESSION_FILE, 0o600)
+    _write_secret_json(SESSION_FILE, {"username": username, "cookies": cookies})
 
 
 def csrf_token(jar: http.cookiejar.CookieJar) -> str:
@@ -241,7 +317,7 @@ def field_errors(payload: dict) -> list[str]:
 def connect(*, need_login=False) -> tuple[Api, dict]:
     """拿一个可用会话；本地会话过期时用保存的账号密码重新登录一次。"""
     cred = load_credentials()
-    jar = session_from_disk()
+    jar = session_from_disk(cred["username"])
     api = Api(cred["base_url"], jar)
     if not need_login:
         status, payload = api.request("GET", "/auth/me")
@@ -253,7 +329,7 @@ def connect(*, need_login=False) -> tuple[Api, dict]:
     }, tries=5)
     if status != 200:
         raise GsbSubmitError(f"登录失败: HTTP {status} {field_errors(payload)}")
-    save_session(jar)
+    save_session(jar, cred["username"])
     status, me = api.request("GET", "/auth/me")
     return api, me if status == 200 else payload.get("user", payload)
 
@@ -698,9 +774,24 @@ def cmd_login(args) -> None:
     api, status, payload = do_login()
     if status != 200:
         raise GsbSubmitError(f"登录失败: HTTP {status} {field_errors(payload)}")
-    save_session(api.jar)
+    cred = load_credentials()
+    save_session(api.jar, cred["username"])
     C.print_json({"ok": True, "base_url": api.base_url, "user": payload.get("user", {}).get("username"),
                   "role": payload.get("user", {}).get("role"), "session_file": str(SESSION_FILE)})
+
+
+def cmd_accounts(args) -> None:
+    if getattr(args, "use", ""):
+        switch_account(args.use)
+    cred = load_credentials()
+    C.print_json({
+        "active": cred["username"],
+        "base_url": cred["base_url"],
+        "accounts": saved_account_names(),
+        "credential_file": str(CRED_FILE),
+        "accounts_file": str(ACCOUNTS_FILE),
+        "session_file": str(SESSION_FILE),
+    })
 
 
 def cmd_probe(args) -> None:
@@ -1452,6 +1543,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("login")
     sub.add_parser("probe")
+    accounts = sub.add_parser("accounts")
+    accounts.add_argument("--use", default="", help="切换到已保存的账号")
 
     for name in ("preview", "submit", "sync-status", "fix", "audit"):
         p = sub.add_parser(name)
@@ -1499,7 +1592,8 @@ def main() -> None:
         if expect and args.confirm != expect:
             C.die(f"{args.command} --execute 需要 --confirm {expect}")
     try:
-        handlers = {"login": cmd_login, "probe": cmd_probe, "preview": cmd_preview,
+        handlers = {"login": cmd_login, "probe": cmd_probe, "accounts": cmd_accounts,
+                    "preview": cmd_preview,
                     "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix,
                     "audit": cmd_audit}
         handlers[args.command](args)

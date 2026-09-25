@@ -231,7 +231,9 @@ python3 scripts/gsb_submit.py audit --parent "$PARENT" --repair-rounds 2   # 最
 cd ~/.codex/skills/cc-gsb-create
 PARENT="/path/to/<父目录>"
 
-python3 scripts/gsb_submit.py login                                  # 登录并保存会话
+python3 scripts/gsb_submit.py accounts                               # 看已保存账号与当前账号
+python3 scripts/gsb_submit.py accounts --use zouyonghong            # 切换当前账号
+python3 scripts/gsb_submit.py login                                  # 登录当前账号并保存会话
 python3 scripts/gsb_submit.py probe                                   # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5  # 组装 + 本地校验 + 列上传清单，不写平台
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1    # dry-run
@@ -240,6 +242,11 @@ python3 scripts/gsb_submit.py audit   --parent "$PARENT" --execute --confirm AUD
 python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写质检结论
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
+
+账号档案放在 `~/.codex/coding-agent-satisfaction/solo-qa-accounts/<username>.json`，
+每个文件都含完整凭据且权限为 600；`solo-qa.json` 只保存当前账号的副本，
+`solo-qa-accounts.json` 记录当前账号名。会话文件带 `username`，切换账号后旧账号 cookie
+不会被新账号复用。`accounts` 只打印账号名与平台地址，不打印密码、cookie 或 CSRF。
 
 节拍：
 
