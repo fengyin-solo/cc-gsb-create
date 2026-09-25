@@ -6,8 +6,9 @@
 `solo-qa.json`，切换会直接覆盖旧密码，而且会话 cookie 没有绑定账号。
 
 - `scripts/gsb_submit.py`：新增账号档案目录 `solo-qa-accounts/<username>.json`、
-  当前账号清单 `solo-qa-accounts.json` 与 `accounts --use <username>`；登录和当前会话继续
-  走 `solo-qa.json`，但会话文件写入 `username`，账号不匹配时不会复用旧 cookie。
+  当前账号清单 `solo-qa-accounts.json` 与 `accounts --use <username>`；登录继续走
+  `solo-qa.json`，每个账号的会话独立写进 `solo-qa-sessions/<username>.json`。
+  `/auth/me` 返回的账号与当前账号不一致时会丢弃该会话并重新登录，登录响应也要账号一致。
 - `SKILL.md` 与 `references/solo-qa-gsb-submit-api.md`：补账号查看、切换和凭据存放说明。
 - `tests/test_pipeline.py`：覆盖账号存档、切换、凭据权限与会话隔离。
 - 密码只写本机 `~/.codex/coding-agent-satisfaction/`，不进入 skill、git 或日志。

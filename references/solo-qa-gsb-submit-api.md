@@ -3,7 +3,7 @@
 本期 GSB 数据**不在旧满意度表单里提交**，平台给 pair-wise 数据单开了一个模块。
 登录、会话、CSRF 与旧项目完全一致，换掉的只是表单、路由与字段。凭据沿用
 `~/.codex/coding-agent-satisfaction/solo-qa.json`（600 权限），会话沿用同目录的
-`solo-qa-session.json`，任何输出都不打印密码、cookie 与 CSRF 值。
+`solo-qa-sessions/<username>.json`，任何输出都不打印密码、cookie 与 CSRF 值。
 
 **默认不提交**：`scripts/gsb_submit.py` 全部子命令默认 dry-run，
 只有 `--execute --confirm SUBMIT|FIX` 才真的写平台。
@@ -245,8 +245,10 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 
 账号档案放在 `~/.codex/coding-agent-satisfaction/solo-qa-accounts/<username>.json`，
 每个文件都含完整凭据且权限为 600；`solo-qa.json` 只保存当前账号的副本，
-`solo-qa-accounts.json` 记录当前账号名。会话文件带 `username`，切换账号后旧账号 cookie
-不会被新账号复用。`accounts` 只打印账号名与平台地址，不打印密码、cookie 或 CSRF。
+`solo-qa-accounts.json` 记录当前账号名。每个账号的会话单独放在
+`solo-qa-sessions/<username>.json`，切换账号不会覆盖另一账号的 cookie；
+`/auth/me` 返回的账号与当前账号不一致时会丢弃该会话并重新登录。
+`accounts` 只打印账号名与平台地址，不打印密码、cookie 或 CSRF。
 
 节拍：
 

@@ -2,7 +2,7 @@
 """SOLO-QA GSB（pair-wise）提交客户端。
 
 平台给 GSB 数据单开了一套路由，登录与会话沿用旧标注项目的那一套：
-凭据 ~/.codex/coding-agent-satisfaction/solo-qa.json，会话 solo-qa-session.json，
+凭据 ~/.codex/coding-agent-satisfaction/solo-qa.json，账号会话 solo-qa-sessions/<username>.json，
 写操作带 X-CSRF-Token。接口清单与字段口径见 references/solo-qa-gsb-submit-api.md。
 
 用法（默认全部 dry-run，只有加 --execute --confirm 才写平台）：
@@ -52,6 +52,7 @@ CRED_FILE = HOME / "solo-qa.json"
 SESSION_FILE = HOME / "solo-qa-session.json"
 ACCOUNTS_FILE = HOME / "solo-qa-accounts.json"
 ACCOUNT_DIR = HOME / "solo-qa-accounts"
+SESSION_DIR = HOME / "solo-qa-sessions"
 CSRF_COOKIE = "solo_qa_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -167,6 +168,13 @@ def account_path(username: str) -> Path:
     return ACCOUNT_DIR / f"{username}.json"
 
 
+def session_path(username: str) -> Path:
+    username = str(username or "").strip()
+    if not username or not ACCOUNT_NAME_RE.fullmatch(username):
+        raise GsbSubmitError("账号名只能包含字母、数字、点、下划线和连字符")
+    return SESSION_DIR / f"{username}.json"
+
+
 def saved_account_names() -> list[str]:
     if not ACCOUNT_DIR.exists():
         return []
@@ -210,6 +218,8 @@ def save_account_credentials(data: dict, *, activate: bool = True) -> dict:
 def switch_account(username: str) -> dict:
     path = account_path(username)
     cred = _read_credentials_file(path)
+    if str(cred["username"]) != username:
+        raise GsbSubmitError(f"账号档案 {path} 里的用户名 {cred['username']!r} 与文件名不一致")
     _write_secret_json(CRED_FILE, cred)
     _write_secret_json(
         ACCOUNTS_FILE,
@@ -220,10 +230,13 @@ def switch_account(username: str) -> dict:
 
 def session_from_disk(username: str = "") -> http.cookiejar.CookieJar:
     jar = http.cookiejar.CookieJar()
-    if SESSION_FILE.exists():
-        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    candidates = [session_path(username), SESSION_FILE] if username else [SESSION_FILE]
+    for path in candidates:
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
         if username and str(data.get("username") or "") != username:
-            return jar
+            continue
         for cookie in data.get("cookies", []):
             jar.set_cookie(http.cookiejar.Cookie(
                 version=0, name=cookie["name"], value=cookie["value"], port=None, port_specified=False,
@@ -231,12 +244,14 @@ def session_from_disk(username: str = "") -> http.cookiejar.CookieJar:
                 path=cookie.get("path", "/"), path_specified=True, secure=True, expires=None, discard=False,
                 comment=None, comment_url=None, rest={}, rfc2109=False,
             ))
+        break
     return jar
 
 
 def save_session(jar: http.cookiejar.CookieJar, username: str = "") -> None:
     cookies = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in jar]
-    _write_secret_json(SESSION_FILE, {"username": username, "cookies": cookies})
+    path = session_path(username) if username else SESSION_FILE
+    _write_secret_json(path, {"username": username, "cookies": cookies})
 
 
 def csrf_token(jar: http.cookiejar.CookieJar) -> str:
@@ -314,6 +329,23 @@ def field_errors(payload: dict) -> list[str]:
     return [str(detail)] if detail else []
 
 
+def response_username(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    user = payload.get("user")
+    if isinstance(user, dict) and user.get("username"):
+        return str(user["username"])
+    return str(payload.get("username") or "")
+
+
+def require_expected_user(payload: dict, expected: str, action: str) -> None:
+    actual = response_username(payload)
+    if actual != expected:
+        raise GsbSubmitError(
+            f"{action}返回账号 {actual or '未知'}，与当前账号 {expected} 不一致，已停止继续操作"
+        )
+
+
 def connect(*, need_login=False) -> tuple[Api, dict]:
     """拿一个可用会话；本地会话过期时用保存的账号密码重新登录一次。"""
     cred = load_credentials()
@@ -321,17 +353,24 @@ def connect(*, need_login=False) -> tuple[Api, dict]:
     api = Api(cred["base_url"], jar)
     if not need_login:
         status, payload = api.request("GET", "/auth/me")
-        if status == 200:
+        if status == 200 and response_username(payload) == cred["username"]:
             return api, payload
+    # 旧会话缺失、失效或属于另一个账号时都从空 cookie 重新登录，避免残留会话混入。
+    jar = http.cookiejar.CookieJar()
+    api = Api(cred["base_url"], jar)
     # 网关会抖（实测 SSL EOF），登录是幂等的，这里给它退避重试；建单那类 POST 仍然只发一次
     status, payload = api.request("POST", "/auth/login", json_body={
         "username": cred["username"], "password": cred["password"],
     }, tries=5)
     if status != 200:
         raise GsbSubmitError(f"登录失败: HTTP {status} {field_errors(payload)}")
+    require_expected_user(payload, cred["username"], "登录")
     save_session(jar, cred["username"])
     status, me = api.request("GET", "/auth/me")
-    return api, me if status == 200 else payload.get("user", payload)
+    if status == 200:
+        require_expected_user(me, cred["username"], "会话校验")
+        return api, me
+    return api, payload.get("user", payload)
 
 
 def form_schema(api: Api, path: str = SCHEMA_PATH) -> dict:
@@ -760,37 +799,40 @@ def poll_detail(api: Api, record_id: int, *, timeout: float = 900, interval: flo
 
 # ---------------------------------------------------------------- 子命令
 
-def do_login() -> tuple[Api, int, dict]:
+def do_login() -> tuple[Api, int, dict, dict]:
     """登录并存会话。POST 只在网络层失败时重试，不重复建单。"""
     cred = load_credentials()
     api = Api(cred["base_url"], http.cookiejar.CookieJar())
     status, payload = api.request("POST", "/auth/login", json_body={
         "username": cred["username"], "password": cred["password"],
     }, tries=5)
-    return api, status, payload
+    return api, status, payload, cred
 
 
 def cmd_login(args) -> None:
-    api, status, payload = do_login()
+    api, status, payload, cred = do_login()
     if status != 200:
         raise GsbSubmitError(f"登录失败: HTTP {status} {field_errors(payload)}")
-    cred = load_credentials()
+    require_expected_user(payload, cred["username"], "登录")
     save_session(api.jar, cred["username"])
     C.print_json({"ok": True, "base_url": api.base_url, "user": payload.get("user", {}).get("username"),
-                  "role": payload.get("user", {}).get("role"), "session_file": str(SESSION_FILE)})
+                  "role": payload.get("user", {}).get("role"),
+                  "session_file": str(session_path(cred["username"]))})
 
 
 def cmd_accounts(args) -> None:
     if getattr(args, "use", ""):
-        switch_account(args.use)
-    cred = load_credentials()
+        cred = switch_account(args.use)
+    else:
+        cred = load_credentials()
     C.print_json({
         "active": cred["username"],
         "base_url": cred["base_url"],
         "accounts": saved_account_names(),
         "credential_file": str(CRED_FILE),
         "accounts_file": str(ACCOUNTS_FILE),
-        "session_file": str(SESSION_FILE),
+        "session_dir": str(SESSION_DIR),
+        "active_session_file": str(session_path(cred["username"])),
     })
 
 

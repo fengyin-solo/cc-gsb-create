@@ -1543,6 +1543,7 @@ def test_submit_accounts_switch_and_keep_sessions_isolated(tmp_path: Path, monke
     monkeypatch.setattr(SUB, "SESSION_FILE", tmp_path / "solo-qa-session.json")
     monkeypatch.setattr(SUB, "ACCOUNTS_FILE", tmp_path / "solo-qa-accounts.json")
     monkeypatch.setattr(SUB, "ACCOUNT_DIR", tmp_path / "solo-qa-accounts")
+    monkeypatch.setattr(SUB, "SESSION_DIR", tmp_path / "solo-qa-sessions")
     monkeypatch.setenv("SOLO_QA_ACCOUNT", "")
 
     wangxue = {"base_url": "https://example.test", "username": "wangxue", "password": "secret-a"}
@@ -1558,7 +1559,7 @@ def test_submit_accounts_switch_and_keep_sessions_isolated(tmp_path: Path, monke
 
     SUB.switch_account("wangxue")
     assert SUB.load_credentials()["username"] == "wangxue"
-    SUB._write_secret_json(SUB.SESSION_FILE, {
+    SUB._write_secret_json(SUB.session_path("wangxue"), {
         "username": "wangxue",
         "cookies": [{"name": "solo_qa_session", "value": "cookie-a",
                      "domain": "example.test", "path": "/"}],
@@ -1567,6 +1568,13 @@ def test_submit_accounts_switch_and_keep_sessions_isolated(tmp_path: Path, monke
     assert len(list(SUB.session_from_disk("zouyonghong"))) == 0
     args = SUB.build_parser().parse_args(["accounts", "--use", "zouyonghong"])
     assert args.use == "zouyonghong"
+
+    try:
+        SUB.require_expected_user({"username": "wangxue"}, "zouyonghong", "会话校验")
+    except SUB.GsbSubmitError as exc:
+        assert "不一致" in str(exc)
+    else:
+        raise AssertionError("账号不一致时必须停止")
 
 
 def test_submit_settles_and_queues_repairs_at_the_end(tmp_path: Path, monkeypatch) -> None:

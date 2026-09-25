@@ -282,7 +282,8 @@ python3 scripts/gsb_preview.py stop --parent "$PARENT"      # 关掉预览服务
 平台给 pair-wise 数据单开了模块：页面 `/app/gsb/submit`，接口 `/api/v1/gsb/*`，
 字段是 A / B 两份轨迹、两份产物快照、两段录屏加一份 GSB 理由，没有五维打分。
 凭据与会话沿用旧标注项目的 `~/.codex/coding-agent-satisfaction/`。多个账号各自保存完整档案，
-当前账号写在 `solo-qa.json`，切换只改这个指针，不把密码写进 skill 或 git。
+当前账号写在 `solo-qa.json`，会话按账号独立存放；切换只改当前账号指针，不把密码写进
+skill 或 git，也不会复用另一账号的 cookie。
 
 ```bash
 python3 scripts/gsb_submit.py accounts                                 # 看已保存账号与当前账号
