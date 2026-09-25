@@ -287,7 +287,7 @@ skill 或 git，也不会复用另一账号的 cookie。
 
 ```bash
 python3 scripts/gsb_submit.py accounts                                 # 看已保存账号与当前账号
-python3 scripts/gsb_submit.py accounts --use wangxue                   # 切回旧账号
+python3 scripts/gsb_submit.py accounts --use <account-name>            # 切换账号，账号名从 accounts 列表里取
 python3 scripts/gsb_submit.py login                                    # 登录当前账号并保存会话
 python3 scripts/gsb_submit.py probe                                     # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台

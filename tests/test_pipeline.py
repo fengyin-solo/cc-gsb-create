@@ -1546,31 +1546,31 @@ def test_submit_accounts_switch_and_keep_sessions_isolated(tmp_path: Path, monke
     monkeypatch.setattr(SUB, "SESSION_DIR", tmp_path / "solo-qa-sessions")
     monkeypatch.setenv("SOLO_QA_ACCOUNT", "")
 
-    wangxue = {"base_url": "https://example.test", "username": "wangxue", "password": "secret-a"}
-    zouyonghong = {"base_url": "https://example.test", "username": "zouyonghong", "password": "secret-b"}
-    SUB.save_account_credentials(wangxue)
-    SUB.save_account_credentials(zouyonghong)
+    account_a = {"base_url": "https://example.test", "username": "account-a", "password": "secret-a"}
+    account_b = {"base_url": "https://example.test", "username": "account-b", "password": "secret-b"}
+    SUB.save_account_credentials(account_a)
+    SUB.save_account_credentials(account_b)
 
-    assert SUB.active_account_name() == "zouyonghong"
-    assert SUB.saved_account_names() == ["wangxue", "zouyonghong"]
-    assert SUB.load_credentials()["username"] == "zouyonghong"
-    assert SUB.load_credentials("wangxue")["password"] == "secret-a"
-    assert oct(SUB.account_path("wangxue").stat().st_mode & 0o777) == "0o600"
+    assert SUB.active_account_name() == "account-b"
+    assert SUB.saved_account_names() == ["account-a", "account-b"]
+    assert SUB.load_credentials()["username"] == "account-b"
+    assert SUB.load_credentials("account-a")["password"] == "secret-a"
+    assert oct(SUB.account_path("account-a").stat().st_mode & 0o777) == "0o600"
 
-    SUB.switch_account("wangxue")
-    assert SUB.load_credentials()["username"] == "wangxue"
-    SUB._write_secret_json(SUB.session_path("wangxue"), {
-        "username": "wangxue",
+    SUB.switch_account("account-a")
+    assert SUB.load_credentials()["username"] == "account-a"
+    SUB._write_secret_json(SUB.session_path("account-a"), {
+        "username": "account-a",
         "cookies": [{"name": "solo_qa_session", "value": "cookie-a",
                      "domain": "example.test", "path": "/"}],
     })
-    assert len(list(SUB.session_from_disk("wangxue"))) == 1
-    assert len(list(SUB.session_from_disk("zouyonghong"))) == 0
-    args = SUB.build_parser().parse_args(["accounts", "--use", "zouyonghong"])
-    assert args.use == "zouyonghong"
+    assert len(list(SUB.session_from_disk("account-a"))) == 1
+    assert len(list(SUB.session_from_disk("account-b"))) == 0
+    args = SUB.build_parser().parse_args(["accounts", "--use", "account-b"])
+    assert args.use == "account-b"
 
     try:
-        SUB.require_expected_user({"username": "wangxue"}, "zouyonghong", "会话校验")
+        SUB.require_expected_user({"username": "account-a"}, "account-b", "会话校验")
     except SUB.GsbSubmitError as exc:
         assert "不一致" in str(exc)
     else:

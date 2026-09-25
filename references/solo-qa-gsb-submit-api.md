@@ -232,7 +232,7 @@ cd ~/.codex/skills/cc-gsb-create
 PARENT="/path/to/<父目录>"
 
 python3 scripts/gsb_submit.py accounts                               # 看已保存账号与当前账号
-python3 scripts/gsb_submit.py accounts --use zouyonghong            # 切换当前账号
+python3 scripts/gsb_submit.py accounts --use <account-name>          # 切换当前账号
 python3 scripts/gsb_submit.py login                                  # 登录当前账号并保存会话
 python3 scripts/gsb_submit.py probe                                   # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5  # 组装 + 本地校验 + 列上传清单，不写平台
