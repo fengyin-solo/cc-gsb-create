@@ -826,22 +826,13 @@ def container_running(name: str) -> bool:
 
 
 def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> dict:
-    if container_exists(name):
-        if stale_container_image(name, image):
-            # 同名容器是从别的镜像起的（换镜像、机器上留着上一批的容器）：直接换掉。
-            # 复用的话会拿旧 harness 跑新轮，指纹却记着新 tag——那是最坏的一种"看起来对"。
-            remove_container(name)
-            reused = "recreated"
-        elif container_running(name):
-            return {"action": "already_running"}
-        else:
-            started = run_command([docker_binary(), "start", name], timeout=120)
-            if started.returncode != 0:
-                raise GsbError(
-                    f"启动已有容器 {name} 失败: {(started.stderr or started.stdout).strip()[:200]}")
-            return {"action": "started"}
-    else:
-        reused = ""
+    """创建一次性跑题容器；同名旧容器一律先销毁，绝不复用。
+
+    模型可能通过 Bash 留下 node、vite、数据库服务或其它后台进程。只杀 claude 再复用
+    容器会让这些旧进程继续持有上一轮的内存代码，下一轮可经端口探测拿到旧实现，形成
+    跨 attempt 的答案泄漏。所以每次启动都从容器边界重新开始。
+    """
+    previous = remove_container(name)
     command = [
         docker_binary(), "run", "-d",
         "--name", name,
@@ -859,7 +850,11 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
     result = run_command(command, timeout=900)
     if result.returncode != 0:
         raise GsbError(f"容器 {name} 启动失败: {(result.stderr or result.stdout).strip()[:300]}")
-    return {"action": reused or "created", "image": image}
+    return {
+        "action": "recreated" if previous.get("removed") else "created",
+        "previous": previous,
+        "image": image,
+    }
 
 
 def container_image_id(container: str) -> str:
@@ -868,7 +863,8 @@ def container_image_id(container: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-# 容器是按侧复用的（同名容器只在换镜像时重建），所以上一轮的运行现场会留在容器里：
+# 跑题容器现在每轮强制重建；下面仍保留一次起跑前清理作为双保险，防止外部脚本
+# 或异常路径意外复用同容器。旧实现按侧复用时会留下：
 # /home/node/.claude/projects/-workspace/ 下是上一轮的会话轨迹与 tool-results，
 # /tmp 下是模型自己写的临时脚本。下一轮虽然是全新会话（claude -p，没有
 # --resume/--continue，并且用 --settings 关了 autoMemory），但模型手里有 Bash 与 Read，
@@ -886,7 +882,7 @@ CONTAINER_RUN_ARTIFACT_DIRS = (
 
 
 def clear_container_run_artifacts(container: str) -> dict:
-    """起跑前清掉容器里上一轮的运行现场，返回清了哪些、还剩什么。
+    """起跑前清掉可能的运行现场；一次性容器上通常是空操作。
 
     残留不为空时（例如 /tmp 下有别的用户拥有、当前用户删不掉的目录）只告警不拦这一轮：
     起跑前拦下等于把整批钉住，而残留本身只是风险面，不是必然被读到。
@@ -927,9 +923,17 @@ def stale_container_image(name: str, image: str) -> bool:
     return bool(current and wanted and current != wanted)
 
 
-def remove_container(name: str) -> None:
+def remove_container(name: str) -> dict:
+    """强制移除同名容器；不存在也返回明确结果，便于记录每轮隔离动作。"""
+    if not container_exists(name):
+        return {"container": name, "removed": False, "action": "absent"}
+    result = run_command([docker_binary(), "rm", "-f", name], timeout=120)
+    if result.returncode != 0:
+        raise GsbError(
+            f"移除旧容器 {name} 失败: {(result.stderr or result.stdout).strip()[:300]}")
     if container_exists(name):
-        run_command([docker_binary(), "rm", "-f", name], timeout=120)
+        raise GsbError(f"旧容器 {name} 删除后仍然存在")
+    return {"container": name, "removed": True, "action": "removed"}
 
 
 def image_fingerprint(image: str) -> dict:

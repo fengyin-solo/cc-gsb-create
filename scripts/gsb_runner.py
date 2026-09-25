@@ -379,8 +379,8 @@ def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Pa
             stale.unlink()
 
     C.ensure_container(container, workspace, key_file, image)
-    # 容器是按侧复用的：起跑前先把上一轮留在容器里的会话现场清掉，
-    # 免得这一轮的模型用 Bash/Read 翻到上一轮的思路（那是条"先验知识"通道）。
+    # 一次性容器启动后再做一次现场检查：正常情况下应为空；这不是隔离的主机制，
+    # 容器重建才是。检查用于发现外部脚本绕过 runner 复用容器等异常情况。
     cleared = C.clear_container_run_artifacts(container)
     if not cleared.get("cleared"):
         print(f"[{folder}-{side}] 容器运行现场没能清理：{cleared.get('detail', '')[:160]}", flush=True)
@@ -1365,10 +1365,10 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     base_commit = manifest.get("base_commit", "")
     repo_url = _repo_url(manifest, folder)
 
-    # 只要桌上有上一轮的残留就先收干净再铺工作区：归档失败轮的 stream 是取证的一部分，
-    # 不能因为"这次算第几轮"就跳过（infra / throttle 的重排队以前就踩了这个坑）。
-    # 已经推送过的侧要重跑时，轨迹留在原位：结果表引用的是那条路径，
-    # 归档走会让表里的链接失效（新轨迹收下来时才会替换它）。
+    # 归档原始证据后，先销毁整只旧容器再铺工作区。旧容器里的 node/vite 等后台
+    # 子进程不会因杀 claude 而退出；保留容器再 rsync，会让旧进程继续持有上一轮
+    # 内存代码并监听端口，下一轮就能把它当参考实现，形成跨 attempt 答案泄漏。
+    # 因此隔离边界必须落在容器层，而不是单杀 claude 或清几个目录。
     pushed_before = load_side_state(parent, folder, side).get("status") == "pushed"
     settled, archived = {}, ""
     if has_leftover_evidence(side_paths(parent, folder, side)):
@@ -1377,12 +1377,19 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
             parent, folder, side,
             keys=("stream", "stderr", "exitcode", "session_id")
             if pushed_before else ("stream", "stderr", "exitcode", "session_id", "trace"))
+    container_reset = C.remove_container(C.container_name(folder, side))
     C.seed_workspace(paths[f"origin{side}"], paths[f"workspace{side}"], base_commit, repo_url)
     save_side_state(parent, folder, side, {
         "folder": folder, "side": side, "number": task["编号"], "status": "seeded",
         "seeded_at": C.now_iso(), "attempt": attempt,
     })
-    record: dict = {"attempt": attempt, "mode": "run", "archived": archived, "settled": settled}
+    record: dict = {
+        "attempt": attempt,
+        "mode": "run",
+        "archived": archived,
+        "settled": settled,
+        "container_reset": container_reset,
+    }
     hook = None
     if board:
         board.set(folder, side, {"attempt": attempt, "phase": "running", "started_at": C.now_iso(),

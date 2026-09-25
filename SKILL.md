@@ -1,6 +1,6 @@
 ---
 name: cc-gsb-create
-description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前清掉容器里上一轮的会话现场，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
+description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前强制销毁并重建容器，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
 ---
 
 # CC GSB Pair-wise 数据生产
@@ -300,8 +300,9 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
 就想开着看加 `--keep-preview`。停完要再看，重新跑 `gsb_preview.py run` 即可。
 
 1. **先提一条探路**：建单成功就说明链路是通的；首条失败直接停下报用户，后面的记录一条都不试。
-2. 探路通了就按 **5 秒一条**（`--interval`）把剩下的提完，**提交过程中不等质检结论**；
-   中间连续 3 条建不上才停下报用户。建单只发一次，只有明确回 429 才退避重投。
+2. 探路通了就按 **5 秒一条**（`--interval`）把剩下的提完；一批达到 10 条后，
+   **每多提 10 条跟进一次平台质检**，明确打回超过 50% 立即停止继续提交并输出
+   `质检预警`。中间连续 3 条建不上才停下报用户；建单只发一次，只有明确回 429 才退避重投。
 3. **整批提完再统一收口**（`submit` 在末尾自动做，事后也能用 `audit` 补）：
    1. **等结论**：`--settle-timeout`（默认 900 秒）内把这一批等出终态，回写 `提交状态`；
       不想等用 `--no-settle`，之后用 `sync-status` 或 `audit` 补。
@@ -378,7 +379,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
 | 同提示词 / 同 Harness | `gsb_runner.py` run、`gsb_result.py` validate | 提示词逐字取自工作簿同一行；跑题镜像 `adminfather/benzhi-claude-code2:20260919`（多架构，Intel 与 Apple 同一镜像名）与宿主机安装无关，网关 `https://llm2.jzxhnh.com`、模型与 Git 都在镜像里；起跑时记下镜像 tag／ID／摘要与容器里 `claude --version`，两侧任一对不上就拦，SessionID 必须不同 |
-| 容器现场干净 | `gsb_runner.py` launch | 容器按侧复用，上一轮的会话轨迹与临时文件会留下；每轮起跑前清掉 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp` 里的内容，只留 `/home/node/.claude.json` 等 harness 配置，免得这一轮的模型用 Bash 与 Read 翻到上一轮的思路 |
+| 容器现场干净 | `gsb_runner.py` run_attempt | 每次 attempt 先归档旧证据，再 `docker rm -f` 删除整只同侧容器，重铺工作区后新建容器；旧 `claude`、`node`、`vite`、端口监听与内存代码都不可能跨轮保留。起跑后仍检查 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp`，作为发现外部复用容器的双保险 |
 | 提交先于录屏 | `gsb_runner.py collect` | 先推产物快照再做装依赖与录屏，构建产物不许进 commit |
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
@@ -424,6 +425,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 完整性与结论不自相矛盾 | `gsb_integrity.py check` | 结论判 A 更好但 A 的完整性分低于 B、或判 Same 而两侧分差 >= 2，给提示要求核对 |
 | 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
+| 批量质检止损 | `gsb_submit.py submit` | 一批达到 10 条后，每多提 10 条跟进一次平台质检；已明确打回的记录超过本次检查条数 50% 时立即停止继续提交，顶层输出 `质检预警` 并冻结后续队列 |
 | 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，列出来等人工换题或重跑 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
 

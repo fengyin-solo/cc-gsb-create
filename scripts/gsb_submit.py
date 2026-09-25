@@ -18,7 +18,8 @@
 批量提交的节拍（平台对建单有并发限流）：
 
 1. 先提一条探路：建单成功就说明链路是通的，失败了直接停下报用户；
-2. 探路通了就按 --interval（默认 5 秒）一条条提完剩下的，提交过程中不等质检结论；
+2. 探路通了就按 --interval（默认 5 秒）一条条提剩下的；一批达到 10 条后，
+   每多提 10 条跟进一次平台质检，明确打回超过 50% 立即停止继续提交并告警；
 3. 整批提完再统一收口：等结论（--settle-timeout，默认 900 秒）→ 统一核查这一批
    （通过 / 可返修 / 不可返修 / 未出结论，写回 提交状态）→ 统一处理返修：
    可返修的自动走 fix，返修完再核查一遍；规则 A / C / P1 / P3 / T2 / T3 与已废弃的
@@ -79,7 +80,7 @@ COMMIT_RE = re.compile(r"^https://github\.com/[^/\s]+/[^/\s]+/commit/[0-9a-fA-F]
 ATTACHMENT_KEYS = ("a_trace_file", "b_trace_file")
 VIDEO_KEYS = ("a_screencast", "b_screencast")
 SNAPSHOT_KEYS = ("env_snapshot", "a_artifact_snapshot", "b_artifact_snapshot")
-LOCKED_ON_FIX = ("user_prompt", "harness", "harness_version", "os_platform", "a_session_id", "b_session_id")
+LOCKED_ON_FIX = ("user_prompt", "harness", "os_platform", "a_session_id", "b_session_id")
 REASON_MIN_CHARS = 60
 
 TERMINAL_STATUSES = {"QC_PASSED", "PENDING_FIX", "REJECTED", "REJECT", "QC_FAILED", "FAILED", "CANCELLED", "DISCARDED"}
@@ -103,6 +104,11 @@ MAX_ATTEMPTS = 5
 # 提交过程中不等质检结论，整批提完再统一等结论、统一处理返修。
 SUBMIT_INTERVAL = 5.0            # 两条建单之间的最小间隔（秒），用 --interval 调
 PROBE_FAILURES = 3               # 首条之后连续失败到这个数就停下报用户
+QC_FOLLOWUP_MIN = 10             # 一批达到这个条数后，提交中就开始跟进平台质检
+QC_FOLLOWUP_EVERY = 10           # 之后每多提这么多条再跟进一次
+QC_FOLLOWUP_TIMEOUT = 300.0      # 单次跟进最多等平台出结论的秒数
+QC_FOLLOWUP_INTERVAL = 20.0      # 单次跟进轮询间隔
+QC_REJECT_LIMIT = 0.5            # 打回超过这个比例立即停止继续提交并告警
 
 # 2026-09-21 实测：对象存储上传大约每几条就抖一次 599（SSL UNEXPECTED_EOF），
 # 一次失败就整批停的话，46 条要人工重试四轮。上传是幂等的（重传只会多一个对象），
@@ -339,7 +345,7 @@ def build_payload(row: dict, fields: list[dict]) -> tuple[dict, list[str], list[
     put("difficulty", row.get("任务难度"))
     put("languages", row.get("语言/框架"))
     put("harness", row.get("Harness"))
-    put("harness_version", row.get("Harness 版本"))
+    put("harness_version", R.normalize_harness_version(row.get("Harness 版本")))
     put("os_platform", row.get("操作系统"))
     put("repro_level", row.get("环境可复现等级"))
     put("user_prompt", row.get("User Prompt"))
@@ -883,15 +889,58 @@ def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
     return settled
 
 
+def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP_TIMEOUT,
+                interval: float = QC_FOLLOWUP_INTERVAL) -> dict:
+    """批量提交中的质检止损：按已建单记录核查打回比例。
+
+    平台质检有延迟，所以这里只按“已经明确打回的条数”判断，不把未出结论算作通过；
+    一旦打回数超过本次检查批次的 50%，立即返回 stop=true。
+    """
+    expected = len(submitted)
+    deadline = time.time() + max(float(timeout or 0), 0)
+    latest: dict[int, dict] = {}
+    while True:
+        records = {int(record["id"]): record for record in platform_records(api)
+                   if str(record.get("id", "")).isdigit()}
+        latest = {item["id"]: records.get(int(item["id"]), {}) for item in submitted if item.get("id")}
+        rejected = sum(1 for record in latest.values()
+                       if str(record.get("status") or "").upper() in FIXABLE_STATUSES | DISCARDED_STATUSES)
+        passed = sum(1 for record in latest.values()
+                     if str(record.get("status") or "").upper() in PASSED_STATUSES)
+        settled = rejected + passed
+        rate = rejected / expected if expected else 0.0
+        if rejected > expected * QC_REJECT_LIMIT:
+            return {
+                "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+                "打回比例": rate, "停止": True,
+                "警告": (f"批量提交质检预警：本次已检查 {expected} 条，明确打回 {rejected} 条"
+                         f"（{rate:.0%}），超过 {QC_REJECT_LIMIT:.0%}。已立即停止继续提交，"
+                         "请先整改并返修已有记录。"),
+            }
+        if settled >= expected:
+            return {
+                "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+                "打回比例": rate, "停止": False, "说明": "本批质检均已出结论，未超过打回阈值",
+            }
+        if time.time() >= deadline:
+            return {
+                "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+                "打回比例": rate, "停止": False,
+                "说明": f"跟进 {int(timeout)} 秒后已出结论 {settled} 条，未超过打回阈值",
+            }
+        time.sleep(max(float(interval or 0), 0))
+
+
 def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: str,
-                     queue: list[dict], args, results: list[dict]) -> tuple[list[dict], str]:
-    """首条探路 + 按节拍把剩下的提完，提交过程里不等质检结论。
+                     queue: list[dict], args, results: list[dict]) -> tuple[list[dict], str, dict | None]:
+    """首条探路 + 按节拍把剩下的提完，达到 10 条后分批跟进质检。
 
     首条建单成功就说明链路是通的，后面每条只保证建上、彼此间隔 5 秒；
+    每累计 10 条检查一次平台打回率，超过 50% 立刻停下并告警；
     首条失败（上传或建单）直接停下报用户，不再往下拿记录试。
     """
     if not queue:
-        return [], ""
+        return [], "", None
     require_review = not getattr(args, "skip_review", False)
     if not args.execute:
         for row in queue:
@@ -899,7 +948,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
                                 require_review=require_review)
             results.append(result)
             print(json.dumps(result, ensure_ascii=False), flush=True)
-        return [], ""
+        return [], "", None
 
     interval = max(float(getattr(args, "interval", SUBMIT_INTERVAL) or 0), 0)
     # --poll 退回旧口径：每条建单后等质检出结论再提下一条
@@ -928,10 +977,11 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     if not probe.get("ok"):
         return [], (f"首条探路失败（stage={probe.get('stage')}"
                     f"{'，传输抖动重试 ' + str(transport_retries) + ' 次仍失败' if transport_retries else ''}），"
-                    "已停下，后面的记录一条都没提")
+                    "已停下，后面的记录一条都没提"), None
     submitted.append(probe)
     last_create = time.monotonic()
     failures = 0
+    next_qc_check = QC_FOLLOWUP_MIN
     for row in queue[1:]:
         wait = interval - (time.monotonic() - last_create)
         if wait > 0:
@@ -945,11 +995,17 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
         if result.get("ok"):
             submitted.append(result)
             failures = 0
+            if len(submitted) >= next_qc_check:
+                warning = qc_followup(api, submitted)
+                print(json.dumps({"质检跟进": warning}, ensure_ascii=False), flush=True)
+                if warning.get("停止"):
+                    return submitted, warning["警告"], warning
+                next_qc_check += QC_FOLLOWUP_EVERY
             continue
         failures += 1
         if failures >= PROBE_FAILURES:
-            return submitted, f"连续 {failures} 条没建上，已停下报用户"
-    return submitted, ""
+            return submitted, f"连续 {failures} 条没建上，已停下报用户", None
+    return submitted, "", None
 
 
 def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
@@ -1102,10 +1158,17 @@ def cmd_submit(args) -> None:
                             "skipped": f"本地已记提交状态 {local_status(row)}"})
             continue
         queue.append(row)
-    submitted, stopped = run_submit_queue(api, parent, fields, fingerprint, queue, args, results)
-    # 统一收口在整批提交完之后：核查整批结论，再统一处理需要返修的那几条
-    settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args,
-                               rows=rows)
+    submitted, stopped, qc_warning = run_submit_queue(
+        api, parent, fields, fingerprint, queue, args, results)
+    # 打回率超过阈值时只报警并冻结队列，不再自动返修写入平台
+    if qc_warning and qc_warning.get("停止"):
+        settle = {"rows": [], "repair_queue": [], "repair_results": [], "repair_command": "",
+                  "核查": {"合计": len(submitted), "分类计数": {}, "明细": []},
+                  "需要人工处理": [], "本地废弃": [], "返修轮次": []}
+    else:
+        # 统一收口在整批提交完之后：核查整批结论，再统一处理需要返修的那几条
+        settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args,
+                                   rows=rows)
     probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
@@ -1116,6 +1179,7 @@ def cmd_submit(args) -> None:
                   "failed": [r for r in results if not r.get("ok")],
                   "probe": {k: probe.get(k) for k in ("编号", "ok", "id", "stage")} if probe else None,
                   "stopped": stopped,
+                  "质检预警": qc_warning,
                   "settle": settle["rows"],
                   "核查": settle["核查"],
                   "repair_queue": settle["repair_queue"],
@@ -1239,7 +1303,9 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
         record = by_key.get(key)
     if not record:
         return {"编号": number, "ok": False, "stage": "locate", "detail": "平台上找不到这条记录"}
-    if record.get("status") not in FIXABLE_STATUSES:
+    target_harness = R.normalize_harness_version(row.get("Harness 版本"))
+    harness_needs_fix = str(record.get("harness_version") or "").strip() != target_harness
+    if record.get("status") not in FIXABLE_STATUSES and not harness_needs_fix:
         return {"编号": number, "ok": True,
                 "skipped": f"平台状态是 {record.get('status_label') or record.get('status')}"}
     status, detail = api.request("GET", f"{COLLECTION_PATH}/{record['id']}")

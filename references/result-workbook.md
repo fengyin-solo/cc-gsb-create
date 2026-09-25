@@ -12,7 +12,7 @@
 | 任务难度 | 验收时逐条判定，只允许 `困难` / `地狱`；判定与依据写在 `verify/round-1.meta.json`，见下 |
 | 语言/框架 | `project_profile` 按项目判一次，全批复用 |
 | Harness | 固定 `Claude Code` |
-| Harness 版本 | 容器内 `claude --version` 取到的主版本号，A/B 必须一致 |
+| Harness 版本 | 容器内 `claude --version` 取到的主版本号，A/B 必须一致；只填纯版本号（如 `2.1.197`），不能带 `(Claude Code)` 等后缀 |
 | 操作系统 | 沿用旧口径，填 `MacOS/Linux` |
 | 环境可复现等级 | 按项目判一次全批复用；由 `gsb_result.py profile --detect` 从仓库实际内容判定，见下 |
 | 初始环境快照 | `https://github.com/<owner>/<repo>/commit/<base_commit>`，40 位完整 SHA |

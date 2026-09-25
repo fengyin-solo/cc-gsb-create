@@ -54,7 +54,7 @@
 | `difficulty` | 任务难度 | select | R | `任务难度`（只收 `困难` / `地狱`） |
 | `languages` | 语言/框架 | text | R | `语言/框架` |
 | `harness` | Harness | select | R L | `Harness`（固定 `Claude Code`） |
-| `harness_version` | Harness 版本 | text | R L | `Harness 版本`（如 `2.1.197`） |
+| `harness_version` | Harness 版本 | text | R L | `Harness 版本`（只填纯版本号，如 `2.1.197`；不能带 `(Claude Code)`） |
 | `os_platform` | 操作系统 | select | R L | `操作系统`（`MacOS/Linux` 或 `Windows`） |
 | `repro_level` | 环境可复现等级 | select | R | `环境可复现等级` |
 | `env_snapshot` | 初始环境快照 | url | R | `初始环境快照`（40 位 SHA permalink） |
@@ -127,8 +127,9 @@ fingerprint `954e9db2d25afeb4`，四个字段叫 `a_score_delivery` / `a_desc_de
   `verdict`、`git_state`（分支核验 `OK` / `FAILED` / `UNVERIFIED`）、`difficulty`、
   `needs_review`、`keyword`、`question_type`、日期区间。
 - 返修走 `PUT /api/v1/gsb/submissions/{id}`，整行覆盖 + 全列重新质检；
-  `user_prompt`、`harness`、`harness_version`、`os_platform`、`a_session_id`、`b_session_id`
-  六项锁定，必须原样回填。轨迹与录屏字段没锁，可以重传。
+  表单标了锁定的六项平时原样回填。2026-09-25 实测 `harness_version` 可以从
+  `2.1.197 (Claude Code)` 改为纯 `2.1.197` 并触发重新质检，所以本 skill 的 `fix`
+  单独允许修正这一项；其余五项仍保持原值。轨迹与录屏字段没锁，可以重传。
 - 连带废弃：平台有 `QC_CASCADE_DISCARD`（整题连带废弃），同一题被打废会带倒同一仓库的近似题。
 
 ### GSB 质检规则码（平台前端文案原文）
@@ -254,8 +255,10 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
       页面是渲染时的快照，一边写平台一边留着会误导；`--keep-preview` 可保留）。
    1. **先提一条探路**：传轨迹 → 传录屏 → 建单。首条建单成功就说明链路是通的；
       首条失败（上传或建单）直接停下报用户，后面的记录一条都不试。
-   2. 探路通了就**一条条提完剩下的**，每条之间至少隔 **5 秒**（`--interval` 调），
-      **不需要等出质检结论**再提下一条；中间连续 3 条建不上就停下报用户。
+   2. 探路通了就**一条条提完剩下的**，每条之间至少隔 **5 秒**（`--interval` 调）。
+      一批达到 **10 条**后，每多提 10 条跟进一次平台质检；已经明确打回的记录超过
+      本次检查条数 **50%** 时，立即停止继续提交，顶层输出 `质检预警`，不再自动返修；
+      未超过阈值才继续提。中间连续 3 条建不上就停下报用户。
       建单只发一次，只有平台明确回 429（限流）才退避 15/30/45 秒重投，重投不会产生重复记录。
       要退回提一条等一条的旧口径就加 `--poll`；`--delay` 是 `--interval` 的旧叫法，两者同义。
    3. **整批提完再统一收口**：这时才等质检结论（`--settle-timeout`，默认 900 秒）、

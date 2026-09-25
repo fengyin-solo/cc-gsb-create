@@ -502,9 +502,9 @@ def test_harness_fingerprint_parity_gate(tmp_path: Path) -> None:
     assert RES.validate_row(parent, row) == []
 
 
-def test_ensure_container_replaces_container_from_another_image(
+def test_ensure_container_always_recreates_for_attempt_isolation(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """换镜像后同名容器还在时，必须重建：复用旧容器等于拿上一版 harness 跑新轮。"""
+    """每次起跑都销毁同名容器：后台 node/vite 进程不能跨 attempt 存活。"""
     calls = {"removed": [], "commands": []}
 
     class Result:
@@ -513,24 +513,25 @@ def test_ensure_container_replaces_container_from_another_image(
         stderr = ""
 
     monkeypatch.setattr(C, "container_exists", lambda name: True)
-    monkeypatch.setattr(C, "container_running", lambda name: True)
-    monkeypatch.setattr(C, "remove_container", lambda name: calls["removed"].append(name))
-    monkeypatch.setattr(C, "image_fingerprint",
-                        lambda image: {"image": image, "id": "sha256:new", "digest": "new@d"})
+    monkeypatch.setattr(
+        C,
+        "remove_container",
+        lambda name: (calls["removed"].append(name)
+                      or {"container": name, "removed": True, "action": "removed"}),
+    )
     monkeypatch.setattr(C, "run_command",
                         lambda cmd, **kw: (calls["commands"].append(cmd) or Result()))
 
-    monkeypatch.setattr(C, "container_image_id", lambda name: "sha256:old")
     out = C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")
     assert out["action"] == "recreated"
     assert calls["removed"] == ["x-A"]
     assert any(cmd[:2] == ["docker", "run"] for cmd in calls["commands"])
 
-    # 同一个镜像起的容器照常复用，不重建
+    # 即便是同一个镜像，也必须再次删除重建
     calls["removed"].clear()
-    monkeypatch.setattr(C, "container_image_id", lambda name: "sha256:new")
-    assert C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")["action"] == "already_running"
-    assert calls["removed"] == []
+    assert C.ensure_container(
+        "x-A", tmp_path, tmp_path / "docker.env", "img:new")["action"] == "recreated"
+    assert calls["removed"] == ["x-A"]
 
 
 def test_clear_container_run_artifacts_wipes_previous_round(monkeypatch) -> None:
@@ -1482,8 +1483,8 @@ def test_submit_probe_first_then_paced_batch(tmp_path: Path, monkeypatch) -> Non
     parent, rows, clock = _submit_batch_env(tmp_path, monkeypatch)
     api = _FakeApi()
     results: list[dict] = []
-    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
-                                              _submit_args(), results)
+    submitted, stopped, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
+                                                 _submit_args(), results)
     assert stopped == ""
     assert [r["编号"] for r in submitted] == [1, 2, 3]
     assert results[0]["probe"] is True
@@ -1500,8 +1501,8 @@ def test_submit_stops_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
     parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
     api = _FakeApi(fail_creates_after=0)
     results: list[dict] = []
-    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
-                                              _submit_args(), results)
+    submitted, stopped, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows,
+                                                 _submit_args(), results)
     assert submitted == []
     assert "探路失败" in stopped
     assert len(api.creates) == 1
@@ -1514,7 +1515,7 @@ def test_submit_poll_flag_keeps_the_one_by_one_wait(tmp_path: Path, monkeypatch)
     api = _FakeApi(detail_status={3002: "PENDING_FIX"})
     results: list[dict] = []
     args = _submit_args(poll=True, poll_timeout=30.0)
-    submitted, stopped = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    submitted, stopped, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
     assert stopped == "" and len(submitted) == 3
     detail_reads = [path for _, path in api.calls if path.startswith(SUB.COLLECTION_PATH + "/")]
     assert len(detail_reads) == 3
@@ -1542,7 +1543,7 @@ def test_submit_settles_and_queues_repairs_at_the_end(tmp_path: Path, monkeypatc
     api = _FakeApi(detail_status={3002: "PENDING_FIX", 3003: "QC_PASSED"})
     results: list[dict] = []
     args = _submit_args(no_settle=False, settle_timeout=60.0)
-    submitted, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    submitted, _, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
     settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
     # 统一返修默认就做：可返修的第 2 条当场修掉，返修完再核查一遍
     assert [item["编号"] for item in settle["repair_results"]] == [2]
@@ -1560,13 +1561,28 @@ def test_submit_no_repair_only_audits(tmp_path: Path, monkeypatch) -> None:
     api = _FakeApi(detail_status={3002: "PENDING_FIX"})
     results: list[dict] = []
     args = _submit_args(no_settle=False, settle_timeout=60.0, no_repair=True)
-    submitted, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
+    submitted, _, _ = SUB.run_submit_queue(api, parent, GSB_FIELDS, "fp", rows, args, results)
     settle = SUB.settle_and_report(api, parent, GSB_FIELDS, "fp", rows, submitted, args)
     assert settle["repair_results"] == []
     assert [item["编号"] for item in settle["repair_queue"]] == [2]
     assert "--range 2" in settle["repair_command"]
     assert not any(method == "PUT" for method, _ in api.calls)
     assert settle["核查"]["分类计数"] == {"通过": 2, "可返修": 1}
+
+
+def test_qc_followup_stops_when_over_half_rejected(monkeypatch) -> None:
+    """10 条批量质检中明确打回 6 条时，立即止损。"""
+    monkeypatch.setattr(SUB.time, "sleep", lambda _seconds: None)
+    statuses = {3000 + index: ("PENDING_FIX" if index <= 6 else "QC_PASSED")
+                for index in range(1, 11)}
+    api = _FakeApi(detail_status=statuses)
+    api.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    submitted = [{"编号": index, "id": 3000 + index} for index in range(1, 11)]
+    out = SUB.qc_followup(api, submitted, timeout=0.0, interval=0.0)
+    assert out["停止"] is True
+    assert out["打回"] == 6
+    assert out["打回比例"] == 0.6
+    assert "立即停止继续提交" in out["警告"]
 
 
 def test_record_category_splits_fixable_and_not() -> None:

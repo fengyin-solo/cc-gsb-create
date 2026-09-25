@@ -6,24 +6,20 @@
   镜像，Intel 与 Apple 芯片用同一个镜像名、同一组命令，Docker 自己挑 `linux/amd64` 或
   `linux/arm64`；网关（`https://llm2.jzxhnh.com`）、模型（`auto_model/urm`）与 Git 都装在
   镜像里，宿主机不需要装 Claude Code 或 Git，也没有启动脚本要下。
-- 官方镜像自带的 `entrypoint.sh` 要求"一次任务一个全新容器"（会话标记 + 空轨迹目录），
-  跑的也是同一组 flags。本 skill 要按侧复用容器、跨轮归档现场，所以启动时用
-  `--entrypoint bash` 覆盖它，flags 与官方逐字一致（`C.CLAUDE_FLAGS` / `C.PRINT_FLAGS`），
-  等价于官方 `cc print` 那条路——本机两条路都实测跑通。
+- 官方镜像自带的 `entrypoint.sh` 要求"一次任务一个全新容器"（会话标记 + 空轨迹目录）。
+  本 skill 也遵守这个边界：每次 attempt 在铺工作区前调用 `docker rm -f` 删除同侧旧容器，
+  铺完工作区再新建容器；启动时用 `--entrypoint bash` 覆盖镜像 entrypoint，flags 与官方
+  逐字一致（`C.CLAUDE_FLAGS` / `C.PRINT_FLAGS`）。这样模型留下的后台服务、端口监听
+  与进程内存都不可能跨 attempt 存在。
 - 容器名 `<任务目录名>-A` / `<任务目录名>-B`，宿主 `workspaceA|B` 挂到容器 `/workspace`。
-- 同名容器如果是**别的镜像**起的（换镜像、机器上留着上一批的容器），先删掉重建：
-  复用旧容器等于拿上一版 harness 跑新轮，指纹却记着新 tag。本机实测换镜像后，
-  旧镜像的容器被识别成 stale 并换成了新镜像。
-- 容器是**按侧复用**的（同名容器只在换镜像时重建），所以上一轮的现场会留在容器里：
-  `/home/node/.claude/projects/-workspace/` 下是上一轮的会话 jsonl 与 tool-results，
-  `/tmp` 下是模型自己写的临时脚本。下一轮虽然是全新会话（`claude -p`，没有
-  `--resume` / `--continue`，并且用 `--settings` 关了 autoMemory），但模型手里有
-  `Bash` 与 `Read`，`ls /home/node/.claude/projects/-workspace` 就能翻到上一轮的思路，
-  这是实打实的"先验知识"通道。所以**每轮起跑前**由 `gsb_runner.py` 调
-  `C.clear_container_run_artifacts()` 清掉这几个目录的内容；只清运行期产物，
-  不动 `/home/node/.claude.json` 与 `.claude` 目录本身（harness 的 onboarding 状态与
-  `/workspace` 信任标记在那里）。2026-09-20 实测：跑过两轮的侧，容器里会留下上一轮的
-  会话文件（收轨迹时被整目录 `docker cp` 一起拷出来），清理后 `projects` 与 `/tmp` 归零。
+- 同名容器不论镜像是否相同都先删掉再建，不能从容器层穿过 attempt。仅杀 `claude`
+  不够：模型用 Bash 启动的 `node`、`npm`、`vite`、`esbuild` 会挂到 PID 1 下继续活着，
+  工作区重置后仍持有上一轮内存代码并监听端口，下一轮可通过 `EADDRINUSE` 或请求响应
+  探测到旧实现。2026-09-25 实测已出现一次：B 上轮失败后留下 `node server.js`，下一轮
+  把它当成参考实现，最终命中 T2 memory 作弊。
+- 新建容器后仍调 `clear_container_run_artifacts()` 清 `/home/node/.claude/projects`、
+  `shell-snapshots`、`todos` 与 `/tmp`；这从主隔离机制降为验证和双保险，防止外部脚本
+  在 `run_attempt` 之外提前复用容器。
 - 启动方式与旧项目一致：`docker run -d --init --cap-drop ALL --security-opt no-new-privileges
   --env-file <key> --mount type=bind,src=<workspace>,dst=/workspace --entrypoint bash <image> -lc <keepalive>`。
 - 跑题用 `docker exec -i -w /workspace -e HOME=/home/node <容器> claude <flags> -p < prompt`
@@ -92,13 +88,14 @@
 `runs/<侧>/round-1.exitcode` 写退出码，让新的一轮被误判成已经跑完
 （实测出现过旧轮把新轮进程 kill 掉、退出码写成 143 的情况）。
 
-所以每轮开跑前、以及超时判定之后都要显式清一次：
+所以每轮开跑前必须销毁整只旧容器并在工作区铺好之后重建：
 
-1. `docker exec <容器> pgrep -x claude` 看残留；
-2. 有就 `pkill -TERM -x claude`，10 秒不退再 `pkill -KILL -x claude`；
-3. 等旧进程把退出码落盘之后再归档、再铺工作区、再开新的一轮。
-4. 起跑前还要清掉容器里的运行现场（`/home/node/.claude/projects` 下的会话轨迹、
-   `shell-snapshots`、`todos` 与 `/tmp`），见上一节的 `clear_container_run_artifacts`。
+1. 先归档上一轮 stream / exitcode / session 等原始证据；
+2. `docker rm -f <容器>`，确认同名容器已经不存在；
+3. 重新铺工作区并校验 HEAD 与基准提交；
+4. `docker run` 新建一次性容器，再检查运行现场目录为空。
+
+`claude` 的 TERM/KILL 只用于当前轮超时后的即时止血，不再是下一轮隔离手段。
 
 `wait_side` 另外用启动时间戳挡一层：比本轮启动时间旧的 `round-1.exitcode` 一律不认。
 

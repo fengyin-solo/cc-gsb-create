@@ -35,8 +35,19 @@ COLUMNS = [
 ]
 
 SHA_RE = re.compile(r"/commit/([0-9a-f]{40})$")
+HARNESS_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+$")
+HARNESS_VERSION_FIND_RE = re.compile(r"\d+(?:\.\d+)+")
 
 PROFILE_NAME = "gsb-project-profile.json"
+
+
+def normalize_harness_version(value: object) -> str:
+    """平台只收纯版本号，例如 2.1.197；去掉 Claude Code 等后缀。"""
+    text = str(value or "").strip()
+    if HARNESS_VERSION_RE.fullmatch(text):
+        return text
+    match = HARNESS_VERSION_FIND_RE.search(text)
+    return match.group(0) if match else text
 
 
 def profile_path(parent: Path) -> Path:
@@ -129,7 +140,7 @@ def row_for(parent: Path, task: dict) -> dict:
         "任务难度": difficulty,
         "语言/框架": meta.get("语言/框架", ""),
         "Harness": meta.get("Harness", "Claude Code"),
-        "Harness 版本": meta.get("Harness 版本", ""),
+        "Harness 版本": normalize_harness_version(meta.get("Harness 版本", "")),
         "操作系统": meta.get("操作系统", "MacOS/Linux"),
         "环境可复现等级": env_level,
         "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
@@ -229,7 +240,8 @@ def cmd_profile(args) -> None:
         detected["repo"] = str(repo)
         env_level = detected["等级"]
     for key, value in (("语言/框架", args.language), ("环境可复现等级", env_level),
-                       ("Harness 版本", args.harness_version), ("Harness", args.harness),
+                       ("Harness 版本", normalize_harness_version(args.harness_version)),
+                       ("Harness", args.harness),
                        ("操作系统", args.os_name), ("任务难度", args.difficulty)):
         if value:
             profile[key] = value
@@ -452,6 +464,10 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
                    "GSB 结论", "GSB 理由"):
         if not str(row.get(column, "")).strip():
             problems.append(f"缺 {column}")
+    declared_harness = str(row.get("Harness 版本", "") or "").strip()
+    if declared_harness and not HARNESS_VERSION_RE.fullmatch(declared_harness):
+        problems.append(
+            f"Harness 版本只能是纯版本号（例如 2.1.197），不能带 Claude Code 等后缀：{declared_harness!r}")
     if row.get("GSB 结论") not in R.VERDICTS:
         problems.append(f"结论取值不合法: {row.get('GSB 结论')}")
     folder = str(row.get("子文件夹名称", "") or "")
@@ -548,11 +564,12 @@ def row_warnings(parent: Path, row: dict) -> list[str]:
     if hint:
         warnings.append(hint)
     # 结果表里的 Harness 版本是人填的档案值，和容器里实际跑出来的版本对不上要提醒一下
-    declared = str(row.get("Harness 版本") or "").strip()
+    declared = normalize_harness_version(row.get("Harness 版本"))
     if declared:
         for side in C.SIDES:
-            actual = str(side_harness(parent, folder, side).get("claude_version") or "").strip()
-            if actual and declared not in actual:
+            actual_raw = str(side_harness(parent, folder, side).get("claude_version") or "").strip()
+            actual = normalize_harness_version(actual_raw)
+            if actual and declared != actual:
                 warnings.append(f"{side} 实际跑的 claude 是 {actual}，结果表写的是 {declared}")
     return warnings
 
