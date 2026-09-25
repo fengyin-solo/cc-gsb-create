@@ -3789,7 +3789,7 @@ def test_supervise_reason_gate_reports_unbound(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- 交付完整性
 
 B_INTEGRITY_TEXT = (
-    "顶部导航入口这一条需求已经交付：Header.tsx 里加入口并在 router.ts 注册了路由，"
+    "顶部导航入口现在能用了：Header.tsx 里加入口并在 router.ts 注册了路由，"
     "切换页面再回来入口仍然可用，窄屏下会收进折叠菜单里。"
     "缺口在权限这一层：router.ts 只按路由名判，换个角色进来同一个入口仍然可点，点进去是一片空白。"
 )
@@ -4073,6 +4073,27 @@ def test_acceptance_audit_splits_prompt_points(tmp_path: Path) -> None:
     assert list(hits) == ["src/App.vue"], hits
 
 
+def test_integrity_blocks_meta_opening_and_cross_machine() -> None:
+    """不许把「这条」当主语、不许用拟人比喻、不许写跨机器场景（甲方 2026-09-25）。"""
+    meta = ("海报设计器这条给调好的效果找了个落脚处：Sidebar.tsx 里能存下整组参数，"
+            "点一下就把图案与主题套回画面，重新打开页面列表还在。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=4, 描述=meta), reason_text="")
+    assert any("当成了主语" in item for item in problems), problems
+    assert any("拟人化的比喻" in item for item in problems), problems
+
+    cross = ("整组作品参数都编进了地址，复制出去的链接拿到别的机器上打开，"
+             "看到的还是同一张作品，编解码收在 src/share.ts，重新打开页面也一样。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=4, 描述=cross), reason_text="")
+    assert any("跨机器的场景" in item for item in problems), problems
+
+    plain = ("调好的效果现在存得住：Sidebar.tsx 里把整组参数收成卡片，点一下就把图案与主题套回画面，"
+             "重新打开页面列表还在。缺口在 store/design.ts：缩略图是保存那一刻定格的，"
+             "方案攒多以后占的地方跟着涨。")
+    problems, _ = INTEG.side_problems("A", _integrity_side(打分=4, 描述=plain), reason_text="")
+    assert not any(("当成了主语" in item or "拟人化的比喻" in item or "跨机器的场景" in item)
+                   for item in problems), problems
+
+
 def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     """结果表要能带上这四列，且缺完整性时 validate 会拦。"""
     parent = _build_fake_parent(tmp_path)
@@ -4090,7 +4111,7 @@ def test_integrity_write_row_and_validate(tmp_path: Path) -> None:
     assert row["B-完整性打分"] == 4
     RES.write_rows(parent, [row])
     rows = RES.load_rows(parent)
-    assert rows and rows[0]["B-完整性描述"].startswith("顶部导航入口这一条需求")
+    assert rows and rows[0]["B-完整性描述"].startswith("顶部导航入口现在能用了")
 
     # 把 A 侧描述换成与理由重复的写法，validate 必须报出来
     bad = _integrity_side(描述=GOOD_REASON)

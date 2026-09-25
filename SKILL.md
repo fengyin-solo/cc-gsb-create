@@ -407,6 +407,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧 / 这一侧 / 那一侧」这类内部核对格式，直接拦 |
 | 完整性描述不露验收方式 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「代码 / 源码 / 静态分析 / 读代码 / 无头浏览器 / 起了服务 / 模拟点击 / 点了一遍 / 走了一遍」这类词直接拦：描述只写产品事实，不写我们是怎么查出来的 |
 | 完整性描述不许 AI 腔 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「首先 / 其次 / 此外 / 与此同时 / 综上所述 / 整体来看 / 可以看出 / 值得注意 / 旨在 / 极大地 / 显著提升 / 很好地 / 流畅 / 完善 / 丰富 / 良好 / 不仅」这类词直接拦，换成人话 |
+| 完整性描述不把「这条」当主语 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「这条 / 这一版 / 这份交付 / 这一条」当主语，或拟人化比喻（落脚处、找到归宿）直接拦；写成「调好的效果现在存得住：侧栏把整组参数收成卡片」 |
+| 完整性描述不写跨机器场景 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「别人电脑 / 别的机器 / 换台机器 / 发给同事 / 同行打开」直接拦：我们只验过这条链接在本机重新打开的结果，写成「重新打开那条链接，看到的还是同一张作品」 |
 | 完整性验收代码优先 | `gsb_acceptance.py audit`、`gsb_acceptance.py accept` | 先按提示词逐条对代码，代码层能定论的不起服务；看不出问题的才起服务、用无头浏览器按点验；每侧推完就做这一侧，不等另一侧 |
 | 完整性描述不抄探针脚本 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现探针的动作原文（清掉浏览器存储再进页面这类）直接拦；换成用户视角的结果——「重新打开后目录照常展开」 |
 | 完整性描述不写核对清单 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「端口正常监听 / 返回码 / 连点两次 / 空态触发检测 / 探针 / 复测」这些我们探针的检查项，或者把核对场景列成一串（刷新重进、重复操作、空态……），直接拦；场景要写成「在什么条件下、用户看到什么」 |

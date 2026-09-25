@@ -153,6 +153,21 @@ AI_PHRASES = [
     "可以看出", "值得注意的是", "值得一提", "旨在", "极大地", "显著提升", "很好地", "流畅",
     "完善", "丰富", "良好", "充分体现", "不仅", "与之相对", "总体而言", "总的来说",
 ]
+# 元叙述开头（甲方 2026-09-25）：不要把「这条 / 这一版 / 这份交付」当主语去写，
+# 「海报设计器这条给调好的效果找了个落脚处」这种读起来就是机器写的。
+# 注意「这条链接 / 这条记录」是正常说法，不能一起拦，所以「这条」只按句型拦。
+META_OPENING_PHRASES = ["这一版", "这份交付", "这个交付", "这一条", "该条", "这条需求",
+                        "这条任务", "这条题"]
+META_OPENING_RE = re.compile(
+    r"[\u4e00-\u9fff]{2,10}这条(?=给|把|要|能|会|做|是|成|带来|让|负责|解决|改成|从)")
+# 拟人化的比喻（甲方 2026-09-25）：落脚处、安家这类写法不要
+FIGURE_PHRASES = ["落脚处", "找个落脚", "找到落脚", "安了家", "找到了归宿", "找到归宿"]
+# 跨机器描述（甲方 2026-09-25）：链接在「别人电脑上打开」这种说法我们没法验，也不许写
+CROSS_MACHINE_PHRASES = [
+    "别人电脑", "别人的电脑", "别人机器", "别人的机器", "别的机器", "其它机器", "其他机器",
+    "其他电脑", "其它电脑", "换台机器", "换一台电脑", "换台电脑", "换一台机器", "另一台电脑",
+    "另一台机器", "同行打开", "发给同事", "发给同行", "同事打开", "他人打开", "同行复看",
+]
 # 问题句里出现这些词，就必须同时点名文件、命令或报错原文（甲方样例都是这么写的）
 GAP_MARKER_PHRASES = [
     "问题出在", "问题是", "缺口", "没做到", "没做成", "没实现", "没有落点", "欠缺", "遗漏",
@@ -362,6 +377,23 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
         problems.append(
             f"{tag}完整性描述里有像 AI 写的词（{'、'.join(ai)}）："
             "换成正常人说话的口吻，别用首先/此外/整体来看这类作文词与空评价词")
+    meta = [phrase for phrase in META_OPENING_PHRASES if phrase in text]
+    if META_OPENING_RE.search(text):
+        meta.append(META_OPENING_RE.search(text).group(0)[-8:])
+    if meta:
+        problems.append(
+            f"{tag}完整性描述把「这条 / 这一版」当成了主语（{'、'.join(meta)}）："
+            "直接写产品本身做了什么，例如「调好的效果现在存得住：侧栏把整组参数收成卡片」")
+    figure = [phrase for phrase in FIGURE_PHRASES if phrase in text]
+    if figure:
+        problems.append(
+            f"{tag}完整性描述里有拟人化的比喻（{'、'.join(figure)}）：写成事实，"
+            "别写「给…找了个落脚处」这类说法")
+    cross = [phrase for phrase in CROSS_MACHINE_PHRASES if phrase in text]
+    if cross:
+        problems.append(
+            f"{tag}完整性描述里写了跨机器的场景（{'、'.join(cross)}）："
+            "我们只验过这条链接在本机重新打开的结果，改成「重新打开那条链接，看到的天区与选中的那颗都对得上」")
     # 打分与描述要自洽（甲方 2026-09-24 定稿）：
     #   5 分 = 挑不出毛病，描述里不许出现任何瑕疵与缺口；
     #   非 5 分必须在描述里点出那一处，读的人才知道为什么扣分。
@@ -636,6 +668,17 @@ def review_rules(text: str, *, other_side_text: str, reason_text: str) -> list[d
         ai = [phrase for phrase in AI_PHRASES if phrase in sentence]
         if ai:
             reasons.append("像 AI 写的词: " + "、".join(ai))
+        meta = [phrase for phrase in META_OPENING_PHRASES if phrase in sentence]
+        if META_OPENING_RE.search(sentence):
+            meta.append(META_OPENING_RE.search(sentence).group(0)[-8:])
+        if meta:
+            reasons.append("把这条/这一版当主语: " + "、".join(meta))
+        figure = [phrase for phrase in FIGURE_PHRASES if phrase in sentence]
+        if figure:
+            reasons.append("拟人化的比喻: " + "、".join(figure))
+        cross = [phrase for phrase in CROSS_MACHINE_PHRASES if phrase in sentence]
+        if cross:
+            reasons.append("跨机器的场景: " + "、".join(cross) + "，改成「重新打开这条链接」")
         if CHECKLIST_LIST_RE.search(sentence):
             reasons.append("把核对场景列成了一串，改成用户看到的结果")
         # 问题句必须落到具体对象上：甲方样例里，
