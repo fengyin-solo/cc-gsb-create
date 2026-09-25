@@ -112,6 +112,8 @@ QC_FOLLOWUP_MIN = 10             # 一批达到这个条数后，提交中就开
 QC_FOLLOWUP_EVERY = 10           # 之后每多提这么多条再跟进一次
 QC_FOLLOWUP_TIMEOUT = 300.0      # 单次跟进最多等平台出结论的秒数
 QC_FOLLOWUP_INTERVAL = 20.0      # 单次跟进轮询间隔
+QC_FIRST_BATCH = 10              # 第一批固定只提交 10 条，等结论后再继续
+QC_FIRST_REJECT_LIMIT = 5        # 第一批超过 5 条打回就停止
 QC_REJECT_LIMIT = 0.5            # 打回超过这个比例立即停止继续提交并告警
 
 # 2026-09-21 实测：对象存储上传大约每几条就抖一次 599（SSL UNEXPECTED_EOF），
@@ -1023,7 +1025,7 @@ def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
 
 
 def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP_TIMEOUT,
-                interval: float = QC_FOLLOWUP_INTERVAL) -> dict:
+                interval: float = QC_FOLLOWUP_INTERVAL, first_batch: bool = False) -> dict:
     """批量提交中的质检止损：按已建单记录核查打回比例。
 
     平台质检有延迟，所以这里只按“已经明确打回的条数”判断，不把未出结论算作通过；
@@ -1042,12 +1044,21 @@ def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP
                      if str(record.get("status") or "").upper() in PASSED_STATUSES)
         settled = rejected + passed
         rate = rejected / expected if expected else 0.0
-        if rejected > expected * QC_REJECT_LIMIT:
+        blocked = (
+            rejected > QC_FIRST_REJECT_LIMIT
+            if first_batch
+            else rejected > expected * QC_REJECT_LIMIT
+        )
+        if blocked:
+            limit_text = (
+                f"超过首批上限 {QC_FIRST_REJECT_LIMIT} 条"
+                if first_batch else f"超过 {QC_REJECT_LIMIT:.0%}"
+            )
             return {
                 "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
                 "打回比例": rate, "停止": True,
                 "警告": (f"批量提交质检预警：本次已检查 {expected} 条，明确打回 {rejected} 条"
-                         f"（{rate:.0%}），超过 {QC_REJECT_LIMIT:.0%}。已立即停止继续提交，"
+                         f"（{rate:.0%}），{limit_text}。已立即停止继续提交，"
                          "请先整改并返修已有记录。"),
             }
         if settled >= expected:
@@ -1056,6 +1067,14 @@ def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP
                 "打回比例": rate, "停止": False, "说明": "本批质检均已出结论，未超过打回阈值",
             }
         if time.time() >= deadline:
+            if first_batch:
+                return {
+                    "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+                    "打回比例": rate, "停止": True,
+                    "警告": (f"首批 {expected} 条在 {int(timeout)} 秒内只出结论 {settled} 条，"
+                             "无法确认打回率。为避免继续生成大批问题数据，已停止提交，"
+                             "请等结论出来后先核查再继续。"),
+                }
             return {
                 "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
                 "打回比例": rate, "停止": False,
@@ -1129,7 +1148,8 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
             submitted.append(result)
             failures = 0
             if len(submitted) >= next_qc_check:
-                warning = qc_followup(api, submitted)
+                warning = qc_followup(api, submitted,
+                                      first_batch=len(submitted) == QC_FOLLOWUP_MIN)
                 print(json.dumps({"质检跟进": warning}, ensure_ascii=False), flush=True)
                 if warning.get("停止"):
                     return submitted, warning["警告"], warning

@@ -291,6 +291,17 @@ def test_cross_record_dedup_flags_shared_opening() -> None:
     assert problems
 
 
+def test_cross_record_dedup_flags_platform_style_long_fragment() -> None:
+    """平台 G10 实测约 10% 相似度也会打回，公共长片段要本地先拦。"""
+    shared = "主要覆盖重复操作不留下旧结果和页面回读保持最新"
+    items = [
+        {"folder": "task-a", "理由": "A 的列表和详情能同步。" + shared + "。结尾说明 A 更好。"},
+        {"folder": "task-b", "理由": "B 的列表和详情能同步。" + shared + "。结尾说明 B 更好。"},
+    ]
+    problems = R.cross_record_problems(items)
+    assert any("跨记录公共长片段" in item for item in problems), problems
+
+
 def test_probe_and_concat_720p(tmp_path: Path) -> None:
     ffmpeg = C.ffmpeg_path()
     source = tmp_path / "raw.mov"
@@ -1623,6 +1634,42 @@ def test_qc_followup_stops_when_over_half_rejected(monkeypatch) -> None:
     assert out["打回"] == 6
     assert out["打回比例"] == 0.6
     assert "立即停止继续提交" in out["警告"]
+
+
+def test_qc_first_batch_requires_complete_results_before_continuing(monkeypatch) -> None:
+    """首批 10 条只允许 5 条打回；超过 5 条或未全部出结论都必须停。"""
+    monkeypatch.setattr(SUB.time, "sleep", lambda _seconds: None)
+    submitted = [{"编号": index, "id": 3000 + index} for index in range(1, 11)]
+
+    exactly_five = _FakeApi(detail_status={
+        3000 + index: ("PENDING_FIX" if index <= 5 else "QC_PASSED")
+        for index in range(1, 11)
+    })
+    exactly_five.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    out = SUB.qc_followup(exactly_five, submitted, timeout=0.0, interval=0.0,
+                          first_batch=True)
+    assert out["停止"] is False and out["打回"] == 5
+
+    six_rejected = _FakeApi(detail_status={
+        3000 + index: ("PENDING_FIX" if index <= 6 else "QC_PASSED")
+        for index in range(1, 11)
+    })
+    six_rejected.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    out = SUB.qc_followup(six_rejected, submitted, timeout=0.0, interval=0.0,
+                          first_batch=True)
+    assert out["停止"] is True and out["打回"] == 6
+    assert "首批上限" in out["警告"]
+
+    incomplete = _FakeApi(detail_status={
+        3000 + index: ("PENDING_FIX" if index <= 4 else "QC_PASSED")
+        for index in range(1, 10)
+    })
+    incomplete.detail_status[3010] = "QC_WAITING"
+    incomplete.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    out = SUB.qc_followup(incomplete, submitted, timeout=0.0, interval=0.0,
+                          first_batch=True)
+    assert out["停止"] is True
+    assert "无法确认打回率" in out["警告"]
 
 
 def test_record_category_splits_fixable_and_not() -> None:

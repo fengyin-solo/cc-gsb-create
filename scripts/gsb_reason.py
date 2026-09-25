@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,9 @@ import gsb_common as C  # noqa: E402
 VERDICTS = {"A 更好", "Same", "B 更好"}
 MIN_HAN, MAX_HAN = 200, 500
 HAN_WARN = 470
+CROSS_RECORD_BLOCK = 16
+CROSS_RECORD_BLOCK_HAN = 8
+CROSS_RECORD_RATIO = 0.10
 FORBIDDEN = "“”‘’《》〈〉（）【】〔〕「」『』——……*`"
 AI_PHRASES = ["首先", "其次", "综上所述", "整体而言", "值得注意的是", "总的来说",
               "无疑", "显著提升", "在整体上", "不难看出", "从整体上看"]
@@ -164,7 +168,7 @@ ACTION_CLAIMS = [
 FILE_EVIDENCE_RE = re.compile(
     # 长的后缀要排在前面，否则 package-lock.json 会被 .js 先截走，
     # 再去产物 diff 里找 frontend/package-lock.js 就找不到了。
-    r"[\w./\-]+\.(?:json|tsx|jsx|js|ts|vue|py|go|java|md|css|scss|html|sh|sql|yml|yaml)"
+    r"[\w./\-]+\.(?:json|tsx|jsx|js|ts|vue|py|go|java|php|md|css|scss|html|sh|sql|yml|yaml)"
     r"(?![A-Za-z0-9])")
 
 FILE_COUNT_RE = re.compile(r"(\d+|[一二三四五六七八九十两]+)\s*个\s*(?:文件|源文件)")
@@ -229,7 +233,7 @@ def template_phrase_problems(text: str) -> list[str]:
 
 
 FILE_IN_SENTENCE_RE = re.compile(
-    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml|mjs)")
+    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|php|json|md|css|scss|html|sh|sql|yml|yaml|mjs)")
 
 
 def process_skeleton(sentence: str) -> str:
@@ -281,8 +285,8 @@ EN_TERM_HINTS = [
     (_word("reload"), "刷新"),
 ]
 EVIDENCE_PATTERNS = [
-    re.compile(r"[A-Za-z0-9_\-/]+\.(tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml)\b"),
-    re.compile(r"\b(npm|pnpm|yarn|go|cargo|python3?|pytest|vite|docker)\s+[a-z\-]+"),
+    re.compile(r"[A-Za-z0-9_\-/]+\.(tsx?|jsx?|vue|py|go|java|php|json|md|css|scss|html|sh|sql|yml|yaml)\b"),
+    re.compile(r"\b(npm|pnpm|yarn|go|cargo|python3?|php|pytest|vite|docker)\s+[a-z\-]+"),
     re.compile(r"(Error|error|Exception|failed|Traceback|exit code|EADDRINUSE|ModuleNotFound)"),
 ]
 
@@ -435,7 +439,7 @@ def check_reason(parent: Path, folder: str, text: str, verdict: str, declared=No
 EDIT_EVENT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "str_replace_editor",
                     "apply_patch"}
 FILE_TOKEN_RE = re.compile(
-    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|json|md|css|scss|html|sh|sql|yml|yaml|"
+    r"[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|vue|py|go|java|php|json|md|css|scss|html|sh|sql|yml|yaml|"
     r"mjs|cjs|conf|toml|ini)\b")
 
 
@@ -1931,6 +1935,25 @@ def cross_record_problems(items: list[dict]) -> list[str]:
         if len(folders) > 1:
             problems.append("过程句骨架雷同（换汤不换药，只是换了文件名）: "
                             f"{folders} 都用了「{skeleton[:60]}」")
+    # 平台 G10 实测会在整体相似度约 10% 时按公共长片段打回。
+    # 本地提前按同一口径两两比对，公共块还要有足够中文，避免误伤文件名和命令。
+    for index, left in enumerate(items):
+        for right in items[index + 1:]:
+            a, b = str(left["理由"]), str(right["理由"])
+            match = SequenceMatcher(None, a, b).find_longest_match()
+            block = a[match.a:match.a + match.size]
+            block_han = han_count(block)
+            ratio = SequenceMatcher(None, a, b).ratio()
+            if match.size >= CROSS_RECORD_BLOCK and block_han >= CROSS_RECORD_BLOCK_HAN:
+                problems.append(
+                    f"跨记录公共长片段（{match.size} 字，整体相似度 {ratio:.0%}）："
+                    f"{left['folder']} 与 {right['folder']} 都用了「{block[:36]}」"
+                )
+            elif ratio >= CROSS_RECORD_RATIO and block_han >= CROSS_RECORD_BLOCK_HAN:
+                problems.append(
+                    f"跨记录相似度达到 {ratio:.0%}（公共块「{block[:24]}」）："
+                    f"{left['folder']} 与 {right['folder']} 要各自重写"
+                )
     return problems
 
 
