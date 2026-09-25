@@ -323,8 +323,26 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
     # 与 GSB 理由同一套风格闸：禁用符号、模板词、黑话、录屏/验收现场、harness 词、
     # 版本控制口径、机械统计、依赖与网络现场（环境问题不算交付缺陷）
     problems.extend(R.forbidden_style_problems(text, for_reason=True))
-    if not any(pattern.search(text) for pattern in EVIDENCE_PATTERNS):
-        problems.append(f"{tag}完整性描述没有任何具体文件名、命令或报错原文")
+    # 2026-09-25 甲方定稿：做到的需求点只写用户看到的结果，**不必点文件**；
+    # 只有没做到/做偏的那一处才要点名文件、命令、报错原文或实测数值。
+    # 所以锚点要求按打分分两路：
+    #   5 分没有「问题句」可挂靠，整段至少要有实测数值（或文件/命令）撑着；
+    #   非 5 分只看那一处问题句——问题句里没有具体对象，读的人没法复查。
+    has_evidence = any(pattern.search(text) for pattern in EVIDENCE_PATTERNS)
+    gap_sentences = [part for part in re.split(r"[。\n]", text)
+                     if any(phrase in part for phrase in GAP_MARKER_PHRASES)]
+    gap_has_evidence = any(
+        any(pattern.search(part) for pattern in EVIDENCE_PATTERNS)
+        for part in gap_sentences)
+    if isinstance(score, int) and not isinstance(score, bool) and score == SCORE_MAX:
+        if not has_evidence:
+            problems.append(
+                f"{tag}完整性描述没有任何实测数值、文件名或命令："
+                "这条给了满分又没有问题句，至少要写出跑出来的具体值，读的人才有得核")
+    elif not gap_has_evidence:
+        problems.append(
+            f"{tag}完整性描述里那一处问题没有点名文件、命令、报错原文或实测数值，"
+            "说不清缺口出在哪（做到的点不必点文件，只有这一处要）")
     hits = [phrase for phrase in MACHINE_PHRASES if phrase in text]
     if hits:
         problems.append(

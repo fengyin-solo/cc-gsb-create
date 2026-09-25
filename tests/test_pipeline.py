@@ -3831,10 +3831,19 @@ def test_integrity_description_length_and_evidence() -> None:
     long_text = GOOD_INTEGRITY_TEXT * 8
     problems, _ = INTEG.side_problems("A", _integrity_side(描述=long_text), reason_text="")
     assert any("超过" in item for item in problems)
+    # 2026-09-25 甲方定稿：做到的点不必点文件，只有那一处问题句要点名具体对象。
     problems, _ = INTEG.side_problems(
-        "A", _integrity_side(描述="这一版把侧栏看板做完了，页面刷新后结果还在，也没发现别的问题。"),
+        "A", _integrity_side(描述="侧栏看板做下来了，页面刷新后结果还在，空态下给一句引导。"
+                                  "问题出在排序这一处，选过分类之后没有重新排。"),
         reason_text="")
-    assert any("没有任何具体文件名" in item for item in problems)
+    assert any("那一处问题没有点名文件" in item for item in problems)
+    # 5 分没有问题句可挂靠：整段至少要有一个实测数值或文件名。
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=5, 描述="侧栏看板做下来了，页面刷新后结果还在，"
+                                        "空态下给一句引导，元件多到两屏时列表跟着滚动。",
+                            核对依据=["对过看板与刷新两条需求", "空态下看过引导文案"]),
+        reason_text="")
+    assert any("没有任何实测数值" in item for item in problems)
 
 
 def test_integrity_five_needs_counter_examples_and_grounds() -> None:
@@ -4186,9 +4195,12 @@ def test_integrity_docs_and_gate_wiring() -> None:
     assert "integrity-samples.md" in skill and "integrity-samples.md" in rubric
     assert "store/eeg.ts" in samples and "stores/iot.ts" in samples
     assert "5 分表示这份交付挑不出毛病" in rubric
-    # 通顺：因果衔接、文件写进叙述、问题句的顺序（甲方 2026-09-24 补的第 5 条）
+    # 通顺：因果衔接、问题句的顺序（甲方 2026-09-24 补的第 5 条）
     assert "前后要连得上" in rubric and "先说在哪、再说为什么" in rubric
-    assert "不要当脚注堆在句尾" in rubric
+    # 甲方 2026-09-25 定稿：做到的点不必点文件，只有问题处才点名具体对象
+    assert "文件位置只跟问题走" in rubric
+    assert "做到的点不必点文件" in skill
+    assert "只有那一处问题才要点名文件" in skill
     assert "这一侧" in INTEG.MACHINE_PHRASES
     assert "清掉浏览器存储" in INTEG.PROBE_STEP_PHRASES
     assert "这一条按" in INTEG.VERDICT_PHRASES
