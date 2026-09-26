@@ -64,7 +64,9 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   报错或未监听端口和用户后果。否则 `gsb_integrity.py check` 直接拦。
   **构建失败或服务起不来必须写进对应侧的完整性描述正文**：模型最后留下的代码如果
   构建/编译不通过，或服务无法启动、页面空白，不能只在打分里降档；描述必须明确写出
-  “构建/编译失败”或“服务启动失败/端口未监听/页面打不开”，以及用户因此无法完成什么。
+  “构建/编译失败、没有编译成功”或“服务启动失败、无法正常启动、端口未监听、页面打不开”，
+  以及用户因此无法完成什么。这些失败句本身就是缺口句，不会再被通用“非 5 分要写缺口”
+  规则二次误伤。
   `gsb_integrity.py check` 会按对应侧的事实卡逐条核，漏写直接拦。
   **5 分只留给挑不出毛病的交付**：默认给 4 分并写清那一处小问题；反例里有报错、没变化、
   超时这类不好的证据就别给 5 分。反过来，给了 5 分那格就不许出现缺口，描述里写着缺口
@@ -306,6 +308,10 @@ python3 scripts/gsb_submit.py dedup-index --refresh                     # 刷新
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21   # dry-run，看要传哪几个文件
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 \
   --execute --confirm SUBMIT                                            # 真正提交（探路 + 账号级 QC 背压）
+python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 \
+  --mode drain --no-settle --no-repair --execute --confirm SUBMIT       # 平台 QC 积压时：只建单，异步看结论
+python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
+                                                                        # 只读平台状态并回写本地，不建单、不返修
 python3 scripts/gsb_submit.py qc-status                                 # 看在途质检、滚动窗口与停滞情况
 python3 scripts/gsb_submit.py resume-qc --parent "$PARENT" --execute    # 只跟进已有待质检，不重复建单
 python3 scripts/gsb_submit.py audit  --parent "$PARENT"                 # 统一核查：通过/可返修/不可返修
@@ -315,22 +321,36 @@ python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
 
-平台对建单和质检都有限流。`submit` / `fix` / `audit` 现在共用账号级 QC 调度：
-同时在途质检默认最多 5 条，最近 300 秒最多启动 10 条，达到上限就暂停建单，
-等在途降到 2 条以内再继续；单条无状态变化 600 秒，或待质检超过 1800 秒，
-直接停止新增并报出卡住的平台 ID。不要并行猛提，也不要一条条等判词：
+`submit` 现在有三种模式：
+
+- `strict`：保留原来的账号级 QC 背压。在途 5 条、窗口 10 条、超龄 1800 秒或
+  停滞 600 秒都会阻塞建单，适合平台质检稳定时。
+- `drain`：只负责上传和建单。平台待质检、超龄或停滞只记为积压，不阻止继续建单；
+  第一条只确认建单成功，不等质检。建单仍然有 10 秒间隔，429 会退避，鉴权、
+  schema、上传和本地闸门仍会停止。
+- `guarded`：与 `drain` 一样先建单；只有已经出终态的样本至少 10 条且打回率超过
+  50% 时才停止继续建单。
+
+平台确实积压时应使用：
+
+```bash
+python3 scripts/gsb_submit.py submit --parent "$PARENT" --range 1-21 \
+  --mode drain --no-settle --no-repair --execute --confirm SUBMIT
+python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
+```
+
+`watch` 只读平台并回写本地 `提交状态`，不会建单或返修。等平台结论积累后再跑
+`sync-status`、`audit` 或 `fix`。
 
 `submit` / `fix` / `audit` 加 `--execute` 时会**先停掉这一批的数据预览服务**（页面上那份
 是渲染当时的快照，留在一边既占端口又容易对着旧数据核对），停在输出里的 `预览服务` 字段；
 就想开着看加 `--keep-preview`。停完要再看，重新跑 `gsb_preview.py run` 即可。
 
-1. **先提一条探路**：建单成功说明链路通了，再等它离开在途质检；首条失败或长时间不推进，
-   直接停下报用户，后面的记录一条都不试。
-2. 每条建单前重新拉全账号 QC 状态。达到在途或滚动时间窗上限时，暂停建单并轮询；
-   达到在途上限后必须降到低水位 2 条以内才恢复。探路之后的建单最小间隔默认 10 秒
-   （`--interval`）。首批 10 条仍要求全部出结论且打回不超过 5 条才继续；后续每累计 10 条
-   再跟进，打回超过 50% 同样停止。中间连续 3 条建不上才停下报用户；建单只发一次，
-   只有明确回 429 才退避重投。
+1. **先提一条探路**：`strict` 下等它离开在途质检；`drain` / `guarded` 下只确认建单成功，
+   不等质检结论。首条建单失败或连续 3 条建不上才停下报用户。
+2. 每条建单前按模式判断是否等待。`strict` 拉全账号 QC 状态并在在途、时间窗、停滞时
+   暂停；`drain` / `guarded` 忽略这些在建单阶段，只保留建单接口限流和本地质量闸门。
+   建单最小间隔默认 10 秒（`--interval`），明确回 429 时退避重投。
 3. **整批提完再统一收口**（`submit` 在末尾自动做，事后也能用 `audit` 补）：
    1. **等结论**：`--settle-timeout`（默认 900 秒）内把这一批等出终态，回写 `提交状态`；
       不想等用 `--no-settle`，之后用 `sync-status` 或 `audit` 补。
@@ -420,7 +440,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器默认 6，`--auto-parallel` 连续稳定后每次 +1、最高 8；撞限流或网关压力每次 -1。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
+| 并发与预算 | `gsb_runner.py run` | claude 容器默认 6，`--auto-parallel` 连续稳定后每次 +1、最高 8；撞限流或网关压力每次 -1。整机共享政策是硬上限，政策低于 6 时从政策值起跑、最高也不会超过政策。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发按 `PRESSURE_STEPS` 降一档（base×1.0/0.67/0.5/0.34，如 6→4→3→2）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |

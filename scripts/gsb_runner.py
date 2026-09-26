@@ -1924,17 +1924,17 @@ class GatewayPressure:
         self.cli_base = max(1, int(parallel or 1))
         self.auto_parallel = bool(auto_parallel)
         self.auto_floor = 1
+        if machine_parallel:
+            C.write_machine_parallel(int(machine_parallel), note="由 --machine-parallel 写入")
+        policy = C.read_machine_parallel()
+        self.policy_parallel = policy
         requested_ceiling = int(parallel_ceiling or 0) or AUTO_PARALLEL_CEILING
         self.auto_ceiling = min(
             GATEWAY_CONCURRENCY_CEILING,
             AUTO_PARALLEL_CEILING,
             requested_ceiling,
-            int(machine_parallel or GATEWAY_CONCURRENCY_CEILING),
+            int(machine_parallel or policy or GATEWAY_CONCURRENCY_CEILING),
         ) if self.auto_parallel else self.cli_base
-        if machine_parallel:
-            C.write_machine_parallel(int(machine_parallel), note="由 --machine-parallel 写入")
-        policy = C.read_machine_parallel()
-        self.policy_parallel = policy
         if machine_parallel:
             self.base = max(1, int(machine_parallel))
         elif policy:
@@ -1994,9 +1994,18 @@ class GatewayPressure:
     def save(self) -> None:
         policy = C.read_machine_parallel()
         self.policy_parallel = policy
-        if policy and not self.auto_parallel:
-            # 每次都按整机政策对齐，免得一个持有旧内存值的进程把整机口径写回去
-            self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
+        if policy:
+            if self.auto_parallel:
+                # 整机政策是硬上限：auto 可以继续升，但不能突破共享额度。
+                self.auto_ceiling = min(
+                    self.auto_ceiling,
+                    int(policy),
+                    GATEWAY_CONCURRENCY_CEILING,
+                )
+                self.base = max(1, min(self.base, self.auto_ceiling))
+            else:
+                # 每次都按整机政策对齐，免得一个持有旧内存值的进程把整机口径写回去
+                self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
         payload = self.snapshot()
         # 整机共享的是权威档位：换个项目、换个进程读到的都是同一份
         try:

@@ -1151,6 +1151,20 @@ def test_auto_parallel_ignores_stale_low_snapshot(tmp_path: Path) -> None:
     assert pressure.base == 6 and pressure.parallel == 6
 
 
+def test_auto_parallel_respects_shared_machine_policy(tmp_path: Path) -> None:
+    """auto 不能突破整机共享政策：政策 4 时从 4 起，最高也只能是 4。"""
+    C.write_machine_parallel(4, note="测试")
+
+    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True)
+    pressure.last_throttle = 0
+    pressure.last_ramp = 0
+    for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
+        pressure.note_success()
+
+    assert pressure.auto_ceiling == 4
+    assert pressure.base == 4 and pressure.parallel == 4
+
+
 def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
     """网关自己吐的 5xx 与 429 同类：降并发重排，而不是暂停+探活。
 
@@ -1592,7 +1606,7 @@ def _submit_args(**override) -> types.SimpleNamespace:
                 qc_stall_timeout=SUB.QC_STALL_TIMEOUT,
                 qc_max_pending_age=SUB.QC_MAX_PENDING_AGE,
                 qc_probe_wait=SUB.QC_PROBE_WAIT, legacy_fast_submit=False,
-                no_repair=False, repair_rounds=1)
+                no_repair=False, repair_rounds=1, submit_mode="strict")
     base.update(override)
     return types.SimpleNamespace(**base)
 
@@ -1625,6 +1639,82 @@ def test_qc_policy_backpressures_on_cap_and_window() -> None:
     assert policy["stop"] is True and policy["reason"] == "stalled"
 
 
+def test_drain_mode_ignores_qc_backlog_for_creation() -> None:
+    """drain 不把平台待质检积压当建单阻塞，只记录积压量。"""
+    active = [{"id": 1, "submitted_at": 100.0, "last_changed_at": 100.0}]
+    snapshot = {"active": active, "recent": active, "stale": active, "stalled": active}
+    policy = SUB.qc_policy(snapshot, _submit_args(submit_mode="drain"))
+    assert policy["stop"] is False and policy["blocked"] is False
+    assert policy["reason"] == "qc_backlog" and policy["backlog"] == 1
+
+    args = SUB.build_parser().parse_args(["submit", "--parent", "x", "--mode", "drain"])
+    assert args.submit_mode == "drain"
+
+
+def test_drain_followup_does_not_block_on_unsettled_qc(monkeypatch) -> None:
+    """已有待质检结论时 drain 继续建单，不因没有终态而停批。"""
+    monkeypatch.setattr(SUB.time, "sleep", lambda _seconds: None)
+    submitted = [{"编号": index, "id": 3000 + index} for index in range(1, 11)]
+    api = _FakeApi(detail_status={3000 + index: "QC_WAITING"
+                                  for index in range(1, 11)})
+    api.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+
+    out = SUB.qc_followup(api, submitted, timeout=0.0, interval=0.0, mode="drain")
+
+    assert out["停止"] is False and out["已出结论"] == 0
+    assert "不等待质检结论" in out["说明"]
+
+
+def test_zero_settle_timeout_does_not_enter_retry_wait(tmp_path: Path, monkeypatch) -> None:
+    """drain 明确 timeout=0 时，不能又在收口阶段偷偷多等三轮。"""
+    parent, _rows, clock = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(detail_status={3001: "QC_WAITING"})
+    api.creates = [("sid-a1", "sid-b1")]
+    submitted = [{"编号": 1, "id": 3001}]
+
+    settled = SUB.settle_submissions(api, parent, submitted, timeout=0.0, interval=0.0)
+
+    assert settled[0]["status"] == "NOT_SETTLED"
+    assert not any(seconds == SUB.SETTLE_RETRY_INTERVAL for seconds in clock.sleeps)
+
+
+def test_watch_command_updates_local_status_without_creating(
+        tmp_path: Path, monkeypatch, capsys) -> None:
+    """watch 只轮询平台并回写本地，不创建、不返修。"""
+    parent, _rows, _clock = _submit_batch_env(tmp_path, monkeypatch)
+    api = _FakeApi(detail_status={3001: "QC_WAITING", 3002: "QC_PASSED"})
+    api.creates = [("sid-a1", "sid-b1"), ("sid-a2", "sid-b2"), ("sid-a3", "sid-b3")]
+    monkeypatch.setattr(SUB, "connect", lambda: (api, {}))
+    args = types.SimpleNamespace(parent=str(parent), range="", execute=True,
+                                 interval=300.0, timeout=0.0)
+
+    SUB.cmd_watch(args)
+
+    statuses = {row["编号"]: row["提交状态"] for row in RES.load_rows(parent)}
+    assert statuses[1].endswith("（质检中）")
+    assert statuses[2].endswith("（质检通过）")
+    assert not any(method == "POST" for method, _ in api.calls)
+
+
+def test_guarded_followup_only_stops_after_enough_settled_rejections(monkeypatch) -> None:
+    """guarded 至少 10 条终态且打回过半才停止建单。"""
+    monkeypatch.setattr(SUB.time, "sleep", lambda _seconds: None)
+    submitted = [{"编号": index, "id": 3000 + index} for index in range(1, 11)]
+    waiting = _FakeApi(detail_status={3000 + index: "QC_WAITING"
+                                      for index in range(1, 11)})
+    waiting.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    out = SUB.qc_followup(waiting, submitted, timeout=0.0, interval=0.0, mode="guarded")
+    assert out["停止"] is False
+
+    rejected = _FakeApi(detail_status={
+        3000 + index: ("PENDING_FIX" if index <= 6 else "QC_PASSED")
+        for index in range(1, 11)
+    })
+    rejected.creates = [(f"a{index}", f"b{index}") for index in range(1, 11)]
+    out = SUB.qc_followup(rejected, submitted, timeout=0.0, interval=0.0, mode="guarded")
+    assert out["停止"] is True and out["打回"] == 6
+
+
 def test_submit_account_lock_is_exclusive(tmp_path: Path, monkeypatch) -> None:
     """同一账号的提交调度器不能同时写平台。"""
     monkeypatch.setattr(SUB, "HOME", tmp_path)
@@ -1641,10 +1731,15 @@ def test_submit_account_lock_is_exclusive(tmp_path: Path, monkeypatch) -> None:
 def test_qc_scheduler_cli_defaults_and_resume_command() -> None:
     args = SUB.build_parser().parse_args(["submit", "--parent", "x"])
     assert args.interval == 10.0
+    assert args.submit_mode == "strict"
     assert args.qc_max_active == 5 and args.qc_window_limit == 10
     assert args.qc_stall_timeout == 600 and args.qc_max_pending_age == 1800
+    drain = SUB.build_parser().parse_args(["submit", "--parent", "x", "--mode", "drain"])
+    assert drain.submit_mode == "drain"
     status = SUB.build_parser().parse_args(["qc-status"])
     assert status.command == "qc-status" and status.qc_max_active == 5
+    watch = SUB.build_parser().parse_args(["watch", "--parent", "x", "--interval", "300"])
+    assert watch.command == "watch" and watch.interval == 300
     resume = SUB.build_parser().parse_args(["resume-qc", "--parent", "x", "--execute"])
     assert resume.command == "resume-qc" and resume.timeout == 1800
 
@@ -4236,7 +4331,7 @@ def test_integrity_runtime_failure_must_be_described() -> None:
     assert any("服务无法启动" in item for item in missing_start)
     written_start = INTEG.runtime_failure_description_problems(
         "A",
-        "这一轮没有形成可用结果：服务启动失败，5103 端口没有监听，用户打不开页面。",
+        "这一轮没有形成可用结果：服务无法正常启动，5103 端口没有监听，用户打不开页面。",
         startup_facts,
     )
     assert written_start == []
@@ -4256,10 +4351,24 @@ def test_integrity_runtime_failure_must_be_described() -> None:
         build_facts,
     )
     assert written_build == []
+    assert INTEG.runtime_failure_description_problems(
+        "A",
+        "最终没有编译成功：npm run build 在 Vite 阶段报错，用户拿不到可运行的产物。",
+        build_facts,
+    ) == []
 
     problems, _ = INTEG.side_problems(
         "A", _integrity_side(打分=3), reason_text="", facts=build_facts)
     assert any("完整性描述没有写出来" in item for item in problems), problems
+
+    complete = {
+        **_integrity_side(打分=3),
+        "描述": GOOD_INTEGRITY_TEXT
+        + "最终没有编译成功：npm run build 在 Vite 阶段报错，用户拿不到可运行的产物。",
+    }
+    problems, _ = INTEG.side_problems("A", complete, reason_text="", facts=build_facts)
+    assert not any("不是 5 分" in item for item in problems), problems
+    assert not any("那一处问题没有点名" in item for item in problems), problems
 
     build_reason = "A 的构建没有通过，用户拿不到可运行结果；B 保留了现有入口。整体上 B 更好。"
     assert R.build_failure_claim_problems(build_reason, build_facts) == []

@@ -12,10 +12,19 @@
   python3 scripts/gsb_submit.py preview --parent <P> --range 1-5
   python3 scripts/gsb_submit.py submit  --parent <P> --range 1-5
   python3 scripts/gsb_submit.py submit  --parent <P> --range 1-5 --execute --confirm SUBMIT
+  python3 scripts/gsb_submit.py submit  --parent <P> --range 1-5 \
+      --mode drain --no-settle --no-repair --execute --confirm SUBMIT
+  python3 scripts/gsb_submit.py watch --parent <P> --interval 300 --execute
   python3 scripts/gsb_submit.py sync-status --parent <P> --execute
   python3 scripts/gsb_submit.py fix --parent <P> --range 3 --execute --confirm FIX
 
-批量提交的节拍（平台对建单有并发限流）：
+提交模式：
+
+- strict：保留账号级 QC 背压；
+- drain：只完成建单，平台待质检/超龄/停滞不阻塞后续建单，QC 由 watch/audit 异步跟进；
+- guarded：先建单，终态样本达到 10 条且打回率超过 50% 才停。
+
+strict 的批量节拍（平台对建单有并发限流）：
 
 1. 账号级调度：同时在途质检默认最多 5 条，最近 300 秒最多启动 10 条；
 2. 先提一条探路，等它离开在途质检；探路失败或长时间不推进就直接停下；
@@ -136,6 +145,9 @@ QC_POLL_INTERVAL = 20.0          # 被背压挡住时的平台状态轮询间隔
 QC_STALL_TIMEOUT = 600.0         # 单条状态超过这么久没变化就停止新增
 QC_MAX_PENDING_AGE = 1800.0      # 单条待质检超过这么久仍未终态就报平台阻塞
 QC_PROBE_WAIT = 300.0            # 探路记录等待离开在途质检的上限
+SUBMIT_MODES = ("strict", "drain", "guarded")
+QC_GUARD_MIN_SETTLED = 10        # guarded：至少这么多条终态后才判断打回率
+QC_GUARD_REJECT_LIMIT = 0.5      # guarded：终态样本打回超过一半才停
 QC_LOCK_WAIT = 0.0               # 账号提交锁默认不等待，占用时直接报给用户
 
 # 2026-09-21 实测：对象存储上传大约每几条就抖一次 599（SSL UNEXPECTED_EOF），
@@ -316,9 +328,27 @@ def account_submit_lock(username: str, *, wait: float = 0.0):
         handle.close()
 
 
+@contextlib.contextmanager
+def result_workbook_lock(parent: Path):
+    """结果表本地写锁：允许 submit 与 watch 同时运行而不互相覆盖状态列。"""
+    path = Path(parent) / "runs" / "result-workbook.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def qc_value(args, name: str, default):
     value = getattr(args, name, default)
     return default if value is None else value
+
+
+def submit_mode(args, override: str = "") -> str:
+    mode = str(override or getattr(args, "submit_mode", "strict") or "strict").strip().lower()
+    return mode if mode in SUBMIT_MODES else "strict"
 
 
 def _record_time(record: dict, *keys: str) -> float:
@@ -416,8 +446,10 @@ def set_qc_limits(state: dict, args) -> dict:
     return state
 
 
-def qc_policy(snapshot: dict, args, *, waiting_for_slot: bool = False) -> dict:
+def qc_policy(snapshot: dict, args, *, waiting_for_slot: bool = False,
+              mode: str = "") -> dict:
     """判断现在能不能建单；stop 表示用户侧/平台侧阻塞，blocked 表示只需等待。"""
+    mode = submit_mode(args, mode)
     limits = {
         "window_seconds": float(qc_value(args, "qc_window", QC_WINDOW_SECONDS)),
         "window_limit": int(qc_value(args, "qc_window_limit", QC_WINDOW_LIMIT)),
@@ -431,6 +463,16 @@ def qc_policy(snapshot: dict, args, *, waiting_for_slot: bool = False) -> dict:
     stalled = list(snapshot.get("stalled") or [])
     recent = list(snapshot.get("recent") or [])
     snapshot["limits"] = limits
+    if mode in ("drain", "guarded"):
+        return {
+            "stop": False,
+            "blocked": False,
+            "reason": "qc_backlog",
+            "limits": limits,
+            "backlog": max(len(active), len(stale), len(stalled)),
+            "message": f"{mode} 模式继续建单：在途 {len(active)} 条、"
+                       f"超龄 {len(stale)} 条、停滞 {len(stalled)} 条，QC 异步跟进",
+        }
     if stale:
         sample = ", ".join(f"#{item.get('id')}" for item in stale[:5])
         return {"stop": True, "blocked": True, "reason": "stale", "limits": limits,
@@ -461,12 +503,21 @@ def qc_policy(snapshot: dict, args, *, waiting_for_slot: bool = False) -> dict:
 
 
 def wait_for_qc_capacity(api: Api, username: str, state: dict, args,
-                         *, phase: str = "submit") -> dict:
+                         *, phase: str = "submit", mode: str = "") -> dict:
     """等到账号级 QC 有额度；发现 stale/stalled 时返回 stop，不继续建单。"""
+    mode = submit_mode(args, mode)
+    if mode in ("drain", "guarded"):
+        return {
+            "stop": False,
+            "blocked": False,
+            "reason": "qc_backlog",
+            "message": f"{mode} 模式跳过逐条 QC 查询，建单接口会直接反馈 429/5xx",
+            "snapshot": None,
+        }
     waiting_for_slot = False
     while True:
         snapshot = refresh_qc_snapshot(api, username, state=state)
-        policy = qc_policy(snapshot, args, waiting_for_slot=waiting_for_slot)
+        policy = qc_policy(snapshot, args, waiting_for_slot=waiting_for_slot, mode=mode)
         if policy.get("reason") == "active_cap":
             waiting_for_slot = True
         if policy.get("stop") or not policy.get("blocked"):
@@ -478,8 +529,13 @@ def wait_for_qc_capacity(api: Api, username: str, state: dict, args,
         time.sleep(float(qc_value(args, "qc_poll_interval", QC_POLL_INTERVAL)))
 
 
-def wait_for_probe(api: Api, username: str, state: dict, args, record_id: int) -> dict:
+def wait_for_probe(api: Api, username: str, state: dict, args, record_id: int,
+                   mode: str = "") -> dict:
     """探路记录先离开在途质检；平台已明显阻塞时直接停止后续建单。"""
+    mode = submit_mode(args, mode)
+    if mode in ("drain", "guarded"):
+        return {"stop": False, "blocked": False, "reason": "probe_created",
+                "message": f"{mode} 模式只验证建单成功，不等质检结论"}
     limit = float(qc_value(args, "qc_probe_wait", QC_PROBE_WAIT))
     deadline = time.monotonic() + max(limit, 0.0)
     while True:
@@ -659,36 +715,38 @@ def ensure_status_column(parent: Path) -> None:
     """提交状态是本地列：第一次提交时补在表头最右侧，不动已有列顺序。"""
     import openpyxl
 
-    path = Path(parent) / C.RESULT_NAME
-    if not path.exists():
-        raise GsbSubmitError(f"找不到结果表 {path}，先跑 gsb_result.py append")
-    workbook = openpyxl.load_workbook(path)
-    sheet = workbook[C.RESULT_SHEET] if C.RESULT_SHEET in workbook.sheetnames else workbook.worksheets[0]
-    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
-    if STATUS_COLUMN in header:
-        return
-    sheet.cell(row=1, column=len(header) + 1, value=STATUS_COLUMN)
-    workbook.save(path)
+    with result_workbook_lock(parent):
+        path = Path(parent) / C.RESULT_NAME
+        if not path.exists():
+            raise GsbSubmitError(f"找不到结果表 {path}，先跑 gsb_result.py append")
+        workbook = openpyxl.load_workbook(path)
+        sheet = workbook[C.RESULT_SHEET] if C.RESULT_SHEET in workbook.sheetnames else workbook.worksheets[0]
+        header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+        if STATUS_COLUMN in header:
+            return
+        sheet.cell(row=1, column=len(header) + 1, value=STATUS_COLUMN)
+        workbook.save(path)
 
 
 def set_status(parent: Path, number, value: str) -> None:
     import openpyxl
 
-    path = Path(parent) / C.RESULT_NAME
-    workbook = openpyxl.load_workbook(path)
-    sheet = workbook[C.RESULT_SHEET] if C.RESULT_SHEET in workbook.sheetnames else workbook.worksheets[0]
-    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
-    if STATUS_COLUMN not in header:
-        sheet.cell(row=1, column=len(header) + 1, value=STATUS_COLUMN)
-        header.append(STATUS_COLUMN)
-    number_col = header.index("编号") + 1
-    status_col = header.index(STATUS_COLUMN) + 1
-    for row in range(2, sheet.max_row + 1):
-        if str(sheet.cell(row=row, column=number_col).value).strip() == str(number).strip():
-            sheet.cell(row=row, column=status_col, value=value)
-            workbook.save(path)
-            return
-    raise GsbSubmitError(f"结果表里找不到编号 {number}")
+    with result_workbook_lock(parent):
+        path = Path(parent) / C.RESULT_NAME
+        workbook = openpyxl.load_workbook(path)
+        sheet = workbook[C.RESULT_SHEET] if C.RESULT_SHEET in workbook.sheetnames else workbook.worksheets[0]
+        header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+        if STATUS_COLUMN not in header:
+            sheet.cell(row=1, column=len(header) + 1, value=STATUS_COLUMN)
+            header.append(STATUS_COLUMN)
+        number_col = header.index("编号") + 1
+        status_col = header.index(STATUS_COLUMN) + 1
+        for row in range(2, sheet.max_row + 1):
+            if str(sheet.cell(row=row, column=number_col).value).strip() == str(number).strip():
+                sheet.cell(row=row, column=status_col, value=value)
+                workbook.save(path)
+                return
+        raise GsbSubmitError(f"结果表里找不到编号 {number}")
 
 
 def rows_for(parent: Path, numbers: list[int]) -> list[dict]:
@@ -1444,30 +1502,60 @@ def settle_submissions(api: Api, parent: Path, submitted: list[dict], *,
         if not pending or time.time() >= deadline:
             break
         time.sleep(interval)
-    # 还没出结论的多等几轮：平台那边 AI 打分偶尔会漏一轮（实测出现过"模型返回的维度结构不完整"），
-    # 隔一分钟再看一次比直接甩给人工 sync-status 省事。
-    for round_index in range(1, max(0, SETTLE_RETRY_ROUNDS) + 1):
-        if not pending:
-            break
-        print(f"[submit] 还有 {len(pending)} 条没出结论，{int(SETTLE_RETRY_INTERVAL)} 秒后"
-              f"再收一轮（{round_index}/{SETTLE_RETRY_ROUNDS}）", flush=True)
-        time.sleep(SETTLE_RETRY_INTERVAL)
-        poll_once()
+    # 还没出结论的多等几轮：平台那边 AI 打分偶尔会漏一轮（实测出现过"模型返回的维度结构
+    # 不完整"）。timeout=0 表示调用方明确不想等，比如 drain，不要再偷偷多等三分钟。
+    if timeout > 0:
+        for round_index in range(1, max(0, SETTLE_RETRY_ROUNDS) + 1):
+            if not pending:
+                break
+            print(f"[submit] 还有 {len(pending)} 条没出结论，{int(SETTLE_RETRY_INTERVAL)} 秒后"
+                  f"再收一轮（{round_index}/{SETTLE_RETRY_ROUNDS}）", flush=True)
+            time.sleep(SETTLE_RETRY_INTERVAL)
+            poll_once()
     settled.extend({"编号": item["编号"], "id": item["id"], "status": "NOT_SETTLED",
                     "status_label": "质检还没出结论"} for item in pending.values())
     return settled
 
 
 def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP_TIMEOUT,
-                interval: float = QC_FOLLOWUP_INTERVAL, first_batch: bool = False) -> dict:
+                interval: float = QC_FOLLOWUP_INTERVAL, first_batch: bool = False,
+                mode: str = "strict") -> dict:
     """批量提交中的质检止损：按已建单记录核查打回比例。
 
     平台质检有延迟，所以这里只按“已经明确打回的条数”判断，不把未出结论算作通过；
     一旦打回数超过本次检查批次的 50%，立即返回 stop=true。
     """
+    mode = mode if mode in SUBMIT_MODES else "strict"
     expected = len(submitted)
     deadline = time.time() + max(float(timeout or 0), 0)
     latest: dict[int, dict] = {}
+    if mode in ("drain", "guarded"):
+        records = {int(record["id"]): record for record in platform_records(api)
+                   if str(record.get("id", "")).isdigit()}
+        latest = {item["id"]: records.get(int(item["id"]), {})
+                  for item in submitted if item.get("id")}
+        rejected = sum(1 for record in latest.values()
+                       if str(record.get("status") or "").upper()
+                       in FIXABLE_STATUSES | DISCARDED_STATUSES)
+        passed = sum(1 for record in latest.values()
+                     if str(record.get("status") or "").upper() in PASSED_STATUSES)
+        settled = rejected + passed
+        rate = rejected / expected if expected else 0.0
+        if (mode == "guarded"
+                and settled >= QC_GUARD_MIN_SETTLED
+                and rate > QC_GUARD_REJECT_LIMIT):
+            return {
+                "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+                "打回比例": rate, "停止": True,
+                "警告": (f"guarded 模式：已有 {settled} 条终态，明确打回 {rejected} 条"
+                         f"（{rate:.0%}），超过 {QC_GUARD_REJECT_LIMIT:.0%}，停止继续建单。"),
+            }
+        return {
+            "检查条数": expected, "已出结论": settled, "通过": passed, "打回": rejected,
+            "打回比例": rate, "停止": False,
+            "说明": f"{mode} 模式不等待质检结论；已出终态 {settled} 条，"
+                    f"待质检 {expected - settled} 条由 watch/audit 异步跟进",
+        }
     while True:
         records = {int(record["id"]): record for record in platform_records(api)
                    if str(record.get("id", "")).isdigit()}
@@ -1539,6 +1627,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
         return [], "", None
 
     interval = max(float(getattr(args, "interval", SUBMIT_INTERVAL) or 0), 0)
+    mode = submit_mode(args)
     scheduler = bool(args.execute) and not bool(getattr(args, "legacy_fast_submit", False))
     state = queue_state if queue_state is not None else (
         load_queue_state(account) if account else {"records": {}})
@@ -1548,7 +1637,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     poll_timeout = float(getattr(args, "poll_timeout", SETTLE_TIMEOUT) or SETTLE_TIMEOUT)
     submitted: list[dict] = []
     if scheduler:
-        capacity = wait_for_qc_capacity(api, account, state, args, phase="probe")
+        capacity = wait_for_qc_capacity(api, account, state, args, phase="probe", mode=mode)
         if capacity.get("stop"):
             return [], capacity.get("message") or "QC 调度发现平台阻塞，停止提交", {
                 "停止": True, "QC调度": capacity}
@@ -1577,7 +1666,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
                     "已停下，后面的记录一条都没提"), None
     submitted.append(probe)
     if scheduler and probe.get("id") and not per_row_poll:
-        probe_wait = wait_for_probe(api, account, state, args, int(probe["id"]))
+        probe_wait = wait_for_probe(api, account, state, args, int(probe["id"]), mode=mode)
         if probe_wait.get("stop"):
             return submitted, probe_wait.get("message") or "探路记录未通过质检，停止提交", {
                 "停止": True, "QC调度": probe_wait}
@@ -1586,7 +1675,8 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     next_qc_check = QC_FOLLOWUP_MIN
     for row in queue[1:]:
         if scheduler:
-            capacity = wait_for_qc_capacity(api, account, state, args, phase="submit")
+            capacity = wait_for_qc_capacity(api, account, state, args,
+                                            phase="submit", mode=mode)
             if capacity.get("stop"):
                 return submitted, capacity.get("message") or "QC 调度发现平台阻塞，停止提交", {
                     "停止": True, "QC调度": capacity}
@@ -1604,7 +1694,8 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
             failures = 0
             if len(submitted) >= next_qc_check:
                 warning = qc_followup(api, submitted,
-                                      first_batch=len(submitted) == QC_FIRST_BATCH)
+                                      first_batch=len(submitted) == QC_FIRST_BATCH,
+                                      mode=mode)
                 print(json.dumps({"质检跟进": warning}, ensure_ascii=False), flush=True)
                 if warning.get("停止"):
                     return submitted, warning["警告"], warning
@@ -1634,6 +1725,7 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
     outcomes: list[dict] = []
     history: list[dict] = []
     scheduler = bool(args.execute) and not bool(getattr(args, "legacy_fast_submit", False))
+    mode = submit_mode(args)
     state = queue_state if queue_state is not None else (
         load_queue_state(account) if account else {"records": {}})
     set_qc_limits(state, args)
@@ -1650,7 +1742,8 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
             if row.get("编号") not in numbers:
                 continue
             if scheduler:
-                capacity = wait_for_qc_capacity(api, account, state, args, phase="repair")
+                capacity = wait_for_qc_capacity(api, account, state, args,
+                                                phase="repair", mode=mode)
                 if capacity.get("stop"):
                     outcomes.append({"编号": row.get("编号"), "ok": False,
                                      "stage": "qc-backpressure",
@@ -1737,6 +1830,11 @@ def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: s
 
 def _cmd_submit(args, account: str) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    mode = submit_mode(args)
+    if mode in ("drain", "guarded"):
+        # 这两个模式先完成建单；质检由 watch / sync-status / audit 异步跟进。
+        args.no_settle = True
+        args.no_repair = True
     queue_state = load_queue_state(account) if account else {"records": {}}
     set_qc_limits(queue_state, args)
     api, _ = connect()
@@ -1811,6 +1909,7 @@ def _cmd_submit(args, account: str) -> None:
                                    rows=rows, account=account, queue_state=queue_state)
     probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "提交模式": mode,
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
                   "预览服务": preview_stop,
                   "平台索引": platform_index_meta,
@@ -1861,6 +1960,53 @@ def cmd_sync_status(args) -> None:
                              for item in report["分类"]["可返修"]],
                   "不可返修": report["分类"]["不可返修"],
                   "未出结论": [item["编号"] for item in report["分类"]["未出结论"]]})
+
+
+def cmd_watch(args) -> None:
+    """只读轮询平台状态；建单与 QC 解耦后的异步跟进入口。"""
+    parent = Path(args.parent).expanduser().resolve()
+    api, _ = connect()
+    rows = select_rows(parent, args)
+    deadline = time.time() + max(float(args.timeout or 0), 0.0)
+    sweeps: list[dict] = []
+    while True:
+        records = platform_records(api)
+        by_key = {record_key(record): record for record in records if any(record_key(record))}
+        counts: dict[str, int] = {}
+        active: list[dict] = []
+        updates: list[dict] = []
+        if args.execute:
+            ensure_status_column(parent)
+        for row in rows:
+            key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+            record = by_key.get(key)
+            if not record:
+                counts["不在平台上"] = counts.get("不在平台上", 0) + 1
+                continue
+            status = str(record.get("status") or "")
+            counts[status or "未知"] = counts.get(status or "未知", 0) + 1
+            if status in QC_ACTIVE_STATUSES:
+                active.append({
+                    "编号": row.get("编号"),
+                    "id": record.get("id"),
+                    "状态": record.get("status_label") or status,
+                })
+            text = status_text(record)
+            if local_status(row) != text:
+                if args.execute:
+                    set_status(parent, row.get("编号"), text)
+                updates.append({"编号": row.get("编号"), "提交状态": text})
+        snapshot = {"轮次": len(sweeps) + 1, "状态计数": counts,
+                    "仍在质检": len(active), "在途示例": active[:8],
+                    "本地回写": len(updates)}
+        sweeps.append(snapshot)
+        print(json.dumps({"watch": snapshot}, ensure_ascii=False), flush=True)
+        if not active or (deadline and time.time() >= deadline):
+            break
+        time.sleep(max(float(args.interval or 0), 1.0))
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "interval": args.interval, "sweeps": sweeps[-20:],
+                  "说明": "只读平台质检状态并可选回写本地提交状态，不建单、不返修"})
 
 
 def stop_preview_before_submit(parent: Path, *, keep: bool = False) -> dict:
@@ -2231,6 +2377,15 @@ def build_parser() -> argparse.ArgumentParser:
     accounts.add_argument("--use", default="", help="切换到已保存的账号")
     qc_status = sub.add_parser("qc-status")
     add_qc_args(qc_status)
+    watch = sub.add_parser("watch")
+    watch.add_argument("--parent", required=True)
+    watch.add_argument("--range", default="")
+    watch.add_argument("--execute", action="store_true",
+                       help="把平台状态回写本地提交状态；不写平台")
+    watch.add_argument("--interval", type=float, default=300.0,
+                       help="平台状态轮询间隔秒数，默认 300")
+    watch.add_argument("--timeout", type=float, default=1800.0,
+                       help="本轮 watcher 最长运行秒数，默认 1800")
     resume_qc = sub.add_parser("resume-qc")
     resume_qc.add_argument("--parent", required=True)
     resume_qc.add_argument("--range", default="")
@@ -2274,6 +2429,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--repair-rounds", type=int, default=1,
                            help="统一返修最多走几轮（每轮返修完再核查一遍），默认 1")
         if name == "submit":
+            p.add_argument("--mode", dest="submit_mode", choices=SUBMIT_MODES, default="strict",
+                           help="strict=原 QC 背压；drain=只建单、QC 异步；"
+                                "guarded=建单但终态打回过半时停")
             p.add_argument("--no-settle", action="store_true",
                            help="提交完不等质检结论，直接结束，之后用 sync-status 回写")
             p.add_argument("--repair", action="store_true",
@@ -2294,6 +2452,7 @@ def main() -> None:
         handlers = {"login": cmd_login, "probe": cmd_probe, "accounts": cmd_accounts,
                     "dedup-index": cmd_dedup_index,
                     "preview": cmd_preview, "qc-status": cmd_qc_status,
+                    "watch": cmd_watch,
                     "resume-qc": cmd_resume_qc,
                     "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix,
                     "audit": cmd_audit}

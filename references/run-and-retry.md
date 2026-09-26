@@ -266,7 +266,8 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 默认并发是 6（`gsb_common.DEFAULT_PARALLEL`）。auto 模式连续 6 个侧成功、且 10 分钟
 没有限流后，才允许把基准 +1，最多到 8；任何限流都会清空连续成功计数并 -1。
 要固定并发用 `--no-auto-parallel`；多项目共享时 `--parallel-ceiling` 会限制到
-本项目拿到的份额，避免一个项目探满整机额度。
+本项目拿到的份额，避免一个项目探满整机额度。`machine-parallel.json` 里的整机政策
+始终是硬上限：政策若低于 6，本批次就从政策值起跑，auto 也不会再升过政策。
 
 另外两点：**非流式长生成必在 5 秒被切断**，任何探针都得走流式；
 降档梯子是事后兜底（要等一整侧被判死才动，而且 5 秒掐断这类失败在分类里归 infra，

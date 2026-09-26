@@ -1,5 +1,24 @@
 # 变更记录
 
+## 2026-09-26 提交增加 drain / guarded，QC 改为异步跟进
+
+- `submit --mode` 新增三档：`strict` 保留原 QC 背压；`drain` 只完成上传与建单，
+  平台 `SUBMITTED / QC_WAITING / QC_RUNNING` 积压不再阻止后续建单；`guarded` 先建单，
+  只有终态样本至少 10 条且打回率超过 50% 才停。
+- `drain` / `guarded` 下探路只验证建单成功，不等 `--qc-probe-wait`；首批 10 条也不再
+  因结论未齐而停止。建单接口 429、鉴权、schema、上传和本地闸门仍保留原有保护。
+- 新增 `watch --parent <P> --interval 300 --execute`：只读轮询平台并回写本地
+  `提交状态`，不建单、不返修，适合所有数据先提交后异步核查。
+- `SKILL.md` 与 `references/solo-qa-gsb-submit-api.md` 补充三种模式、推荐命令和适用场景。
+
+## 2026-09-26 修复运行失败描述误伤和 auto 超共享额度
+
+- 完整性描述里“构建/编译失败、没有编译成功、服务启动失败、无法正常启动、端口未监听、
+  页面打不开或空白”现在本身就是缺口句，不再被“非 5 分没有点出那一处”的通用规则二次打回。
+- 运行失败句仍要带具体对象：构建命令、报错原文、端口或实测值；只说“构建失败”仍会被拦。
+- auto 并发把 `machine-parallel.json` 的整机共享政策当硬上限。政策低于 6 时从政策值起跑，
+  政策高于 6 时才按 6 起步并最高升到 8。
+
 ## 2026-09-26 并发从 6 起步，auto 最高升到 8
 
 - `DEFAULT_PARALLEL` 改为 6，`GATEWAY_CONCURRENCY_CEILING` 与 auto 上限改为 8。

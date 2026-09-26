@@ -197,6 +197,20 @@ STARTUP_COMPLETION_CLAIM_PATTERNS = (
     re.compile(r"仍(?:然)?(?:可用|可使用|能使用|可以打开)"),
     re.compile(r"页面(?:能|可以)打开"),
 )
+STARTUP_FAILURE_DESC_PATTERN = re.compile(
+    r"(?:(?:服务|应用|页面|入口)[^。；\n]{0,16}"
+    r"(?:启动失败|启动不了|没起来|起不来|打不开|进不去|无法打开|无法进入|"
+    r"无法正常启动|页面空白|没有内容))"
+    r"|(?:(?:启动|服务)[^。；\n]{0,16}"
+    r"(?:失败|启动不了|没起来|起不来|没有监听|未监听|无法正常启动))"
+    r"|(?:(?:端口|入口)[^。；\n]{0,12}(?:没有监听|未监听))"
+)
+BUILD_FAILURE_DESC_PATTERN = re.compile(
+    r"(?:(?:构建|编译|打包|\bbuild\b)[^。；\n]{0,24}"
+    r"(?:失败|报错|不通过|没通过|没有通过|无法完成|无法生成|中断|没有成功|未成功))"
+    r"|(?:(?:失败|不通过|没通过|没有通过)[^。；\n]{0,12}(?:构建|编译|打包))",
+    re.IGNORECASE,
+)
 # 把核对场景列成一串（刷新重进、重复操作、空态…）也算清单式写法
 SCENARIO_WORDS = ("刷新重进", "刷新后重进", "重复操作", "重复挑", "连点", "空态", "边界输入",
                   "超范围输入", "越界输入", "切走再回来", "刷新后再进")
@@ -230,6 +244,8 @@ EXTRA_EVIDENCE_PATTERNS = [
     re.compile(r"\d+(?:\.\d+)?\s*(?:颗|个|条|项|档|级|次|组|秒|帧|等)"),
     re.compile(r"\d+(?:\.\d+)?\s*[%°]"),
     re.compile(r"(?:LST|GMT|UTC)\s*[:+]?\s*\d"),
+    re.compile(r"(?:\b\d{2,5}\s*(?:端口|port)\b)|(?:(?:端口|port)\s*\d{2,5})",
+               re.IGNORECASE),
 ]
 EVIDENCE_PATTERNS = tuple(R.EVIDENCE_PATTERNS) + tuple(EXTRA_EVIDENCE_PATTERNS)
 
@@ -408,6 +424,30 @@ def runtime_failure_reasons(side: str, facts: dict) -> list[str]:
     return reasons
 
 
+def runtime_failure_sentences(side: str, text: str, facts: dict) -> list[str]:
+    """返回完整性描述里明确交代构建/启动失败的句子。"""
+    if not facts:
+        return []
+    startup = ((facts.get(side) or {}).get("startup") or {})
+    startup_failed = any(
+        str(startup.get(key) or "").strip() for key in STARTUP_FAILURE_FIELDS
+    ) or startup.get("listening") is False
+    build_failed = build_failure(facts, side).get("failed", False)
+    if not startup_failed and not build_failed:
+        return []
+    rows: list[str] = []
+    for sentence in re.split(r"[。\n]", str(text or "")):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if startup_failed and STARTUP_FAILURE_DESC_PATTERN.search(sentence):
+            rows.append(sentence)
+            continue
+        if build_failed and BUILD_FAILURE_DESC_PATTERN.search(sentence):
+            rows.append(sentence)
+    return rows
+
+
 def runtime_failure_description_problems(side: str, text: str, facts: dict) -> list[str]:
     """构建或启动失败必须在对应侧完整性描述正文里明确写出来。"""
     if not facts:
@@ -417,30 +457,19 @@ def runtime_failure_description_problems(side: str, text: str, facts: dict) -> l
     startup_failed = any(
         str(startup.get(key) or "").strip() for key in STARTUP_FAILURE_FIELDS
     ) or startup.get("listening") is False
-    if startup_failed:
-        start_pattern = re.compile(
-            r"(?:(?:服务|应用|页面|入口)[^。；\n]{0,16}"
-            r"(?:启动失败|没起来|起不来|打不开|进不去|无法打开|无法进入|空白|没有内容))"
-            r"|(?:(?:启动|服务)[^。；\n]{0,16}(?:失败|没起来|起不来|没有监听|未监听))"
-            r"|(?:(?:端口|入口)[^。；\n]{0,12}(?:没有监听|未监听))"
+    marked = runtime_failure_sentences(side, text, facts)
+    if startup_failed and not any(STARTUP_FAILURE_DESC_PATTERN.search(row) for row in marked):
+        problems.append(
+            f"{side} 侧服务无法启动或页面空白，但完整性描述没有写出来："
+            "明确写启动失败、未监听、页面打不开或空白，以及用户无法使用该结果"
         )
-        if not start_pattern.search(text):
-            problems.append(
-                f"{side} 侧服务无法启动或页面空白，但完整性描述没有写出来："
-                "明确写启动失败、未监听、页面打不开或空白，以及用户无法使用该结果"
-            )
     build = build_failure(facts, side)
-    if build.get("failed"):
-        build_pattern = re.compile(
-            r"(?:构建|编译|打包|\bbuild\b)[^。；\n]{0,24}"
-            r"(?:失败|报错|不通过|没通过|无法完成|无法生成|中断)",
-            re.IGNORECASE,
+    if build.get("failed") and not any(
+            BUILD_FAILURE_DESC_PATTERN.search(row) for row in marked):
+        problems.append(
+            f"{side} 侧最终构建没有通过，但完整性描述没有写出来："
+            "明确写构建或编译失败，以及用户的可用结果受到什么影响"
         )
-        if not build_pattern.search(text):
-            problems.append(
-                f"{side} 侧最终构建没有通过，但完整性描述没有写出来："
-                "明确写构建或编译失败，以及用户的可用结果受到什么影响"
-            )
     return problems
 
 
@@ -530,8 +559,11 @@ def side_problems(side: str, data: dict | None, *, reason_text: str,
     #   5 分没有「问题句」可挂靠，整段至少要有实测数值（或文件/命令）撑着；
     #   非 5 分只看那一处问题句——问题句里没有具体对象，读的人没法复查。
     has_evidence = any(pattern.search(text) for pattern in EVIDENCE_PATTERNS)
+    runtime_reasons = runtime_failure_reasons(side, facts or {})
+    runtime_sentences = runtime_failure_sentences(side, text, facts or {})
     gap_sentences = [part for part in re.split(r"[。\n]", text)
                      if any(phrase in part for phrase in GAP_MARKER_PHRASES)]
+    gap_sentences.extend(part for part in runtime_sentences if part not in gap_sentences)
     gap_has_evidence = any(
         any(pattern.search(part) for pattern in EVIDENCE_PATTERNS)
         for part in gap_sentences)
@@ -540,7 +572,13 @@ def side_problems(side: str, data: dict | None, *, reason_text: str,
             problems.append(
                 f"{tag}完整性描述没有任何实测数值、文件名或命令："
                 "这条给了满分又没有问题句，至少要写出跑出来的具体值，读的人才有得核")
-    elif not gap_has_evidence:
+    elif runtime_reasons and runtime_sentences:
+        if not gap_has_evidence:
+            problems.append(
+                f"{tag}完整性描述已经写了运行失败，但没有点名命令、报错原文、"
+                "未监听端口或实测数值，读的人没法复查"
+            )
+    elif not runtime_reasons and not gap_has_evidence:
         problems.append(
             f"{tag}完整性描述里那一处问题没有点名文件、命令、报错原文或实测数值，"
             "说不清缺口出在哪（做到的点不必点文件，只有这一处要）")
@@ -623,7 +661,8 @@ def side_problems(side: str, data: dict | None, *, reason_text: str,
                 f"{tag}完整性打了 5 分，描述里却写着缺口（{'、'.join(gap_hits)}）："
                 "5 分表示这份交付挑不出毛病，描述里不能出现任何瑕疵；"
                 "确实有这一处缺口就按档位表往下调到 4 分或更低")
-        if score < SCORE_MAX and not any(phrase in text for phrase in NON_FIVE_GAP_PHRASES):
+        if (score < SCORE_MAX and not any(phrase in text for phrase in NON_FIVE_GAP_PHRASES)
+                and not runtime_reasons):
             problems.append(
                 f"{tag}完整性不是 5 分，描述里却没有点出那一处："
                 "把哪次改动 / 哪个文件出的问题、什么条件下出现、用户会看到什么写进去，"
