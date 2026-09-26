@@ -1288,6 +1288,34 @@ def process_issue_omission_problems(text: str, facts: dict) -> list[str]:
     return problems
 
 
+def build_failure_claim_problems(text: str, facts: dict) -> list[str]:
+    """最终构建失败时，GSB 理由也要写到这项严重结果。"""
+    problems: list[str] = []
+    if not facts:
+        return problems
+    try:
+        import gsb_integrity as INTEG
+    except Exception:  # noqa: BLE001 - 独立运行时也别把主检查带崩
+        return problems
+    for side in C.SIDES:
+        build = INTEG.build_failure(facts, side)
+        if not build.get("failed"):
+            continue
+        clauses = _side_process_clauses(text, side)
+        mentioned = any(
+            re.search(r"构建|编译|打包|\bbuild\b", clause, re.IGNORECASE)
+            and re.search(r"失败|报错|不通过|没通过|没有通过|无法", clause)
+            for clause in clauses
+        )
+        if not mentioned:
+            problems.append(
+                f"{side} 侧最终构建没有通过，GSB 理由必须把这件事写出来："
+                "写清构建或编译失败，以及这项结果对交付判断有什么影响，"
+                "不要暴露成从运行记录分析得出"
+            )
+    return problems
+
+
 def _claim_sides(sentence: str) -> set[str]:
     if SIDE_BOTH_RE.search(sentence):
         return set(C.SIDES)
@@ -1923,6 +1951,7 @@ def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[
     problems.extend(anchor_problems(parent, folder, text, reason.get("依据")))
     problems.extend(consistency_problems(text, facts))
     problems.extend(process_issue_omission_problems(text, facts))
+    problems.extend(build_failure_claim_problems(text, facts))
     problems.extend(_process_event_problems(parent, folder, text, reason))
     numeric_problems, evidence = numeric_claims(text, facts)
     problems.extend(numeric_problems)

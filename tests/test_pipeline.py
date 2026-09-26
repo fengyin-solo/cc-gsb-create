@@ -4208,6 +4208,48 @@ def test_integrity_runtime_failure_caps_score_at_three() -> None:
     assert INTEG.build_failure(chained_unknown, "A")["failed"] is False
 
 
+def test_integrity_runtime_failure_must_be_described() -> None:
+    """构建或启动失败不能只在打分里体现，正文必须明确写出严重结果。"""
+    startup_facts = {"A": {"startup": {
+        "startup_failed": "启动命令结束，5103 端口没有监听",
+        "listening": False,
+    }}}
+    missing_start = INTEG.runtime_failure_description_problems(
+        "A", GOOD_INTEGRITY_TEXT, startup_facts)
+    assert any("服务无法启动" in item for item in missing_start)
+    written_start = INTEG.runtime_failure_description_problems(
+        "A",
+        "这一轮没有形成可用结果：服务启动失败，5103 端口没有监听，用户打不开页面。",
+        startup_facts,
+    )
+    assert written_start == []
+
+    build_facts = {"A": {"trace_summary": {
+        "commands": [{"tool_use_id": "build-1", "kind": "build",
+                      "command": "npm run build", "is_error": True, "exit_code": 1}],
+        "failures": [{"tool_use_id": "build-1",
+                      "error": "vite build\nCannot find native binding"}],
+    }}}
+    missing_build = INTEG.runtime_failure_description_problems(
+        "A", GOOD_INTEGRITY_TEXT, build_facts)
+    assert any("最终构建没有通过" in item for item in missing_build)
+    written_build = INTEG.runtime_failure_description_problems(
+        "A",
+        "最终构建没有通过：npm run build 在 Vite 阶段报错，用户拿不到可运行的产物。",
+        build_facts,
+    )
+    assert written_build == []
+
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=3), reason_text="", facts=build_facts)
+    assert any("完整性描述没有写出来" in item for item in problems), problems
+
+    build_reason = "A 的构建没有通过，用户拿不到可运行结果；B 保留了现有入口。整体上 B 更好。"
+    assert R.build_failure_claim_problems(build_reason, build_facts) == []
+    assert any("GSB 理由必须把这件事写出来" in item for item in
+               R.build_failure_claim_problems(GOOD_REASON, build_facts))
+
+
 def test_integrity_build_uses_last_npm_prefix_attempt() -> None:
     """根目录裸 npm run build 失败后，最终在前端目录构建通过不应判失败。"""
     facts = {"A": {"trace_summary": {

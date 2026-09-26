@@ -408,6 +408,42 @@ def runtime_failure_reasons(side: str, facts: dict) -> list[str]:
     return reasons
 
 
+def runtime_failure_description_problems(side: str, text: str, facts: dict) -> list[str]:
+    """构建或启动失败必须在对应侧完整性描述正文里明确写出来。"""
+    if not facts:
+        return []
+    problems: list[str] = []
+    startup = ((facts.get(side) or {}).get("startup") or {})
+    startup_failed = any(
+        str(startup.get(key) or "").strip() for key in STARTUP_FAILURE_FIELDS
+    ) or startup.get("listening") is False
+    if startup_failed:
+        start_pattern = re.compile(
+            r"(?:(?:服务|应用|页面|入口)[^。；\n]{0,16}"
+            r"(?:启动失败|没起来|起不来|打不开|进不去|无法打开|无法进入|空白|没有内容))"
+            r"|(?:(?:启动|服务)[^。；\n]{0,16}(?:失败|没起来|起不来|没有监听|未监听))"
+            r"|(?:(?:端口|入口)[^。；\n]{0,12}(?:没有监听|未监听))"
+        )
+        if not start_pattern.search(text):
+            problems.append(
+                f"{side} 侧服务无法启动或页面空白，但完整性描述没有写出来："
+                "明确写启动失败、未监听、页面打不开或空白，以及用户无法使用该结果"
+            )
+    build = build_failure(facts, side)
+    if build.get("failed"):
+        build_pattern = re.compile(
+            r"(?:构建|编译|打包|\bbuild\b)[^。；\n]{0,24}"
+            r"(?:失败|报错|不通过|没通过|无法完成|无法生成|中断)",
+            re.IGNORECASE,
+        )
+        if not build_pattern.search(text):
+            problems.append(
+                f"{side} 侧最终构建没有通过，但完整性描述没有写出来："
+                "明确写构建或编译失败，以及用户的可用结果受到什么影响"
+            )
+    return problems
+
+
 def declared_missing_requirements(data: dict) -> list[str]:
     value = data.get("未实现需求") or data.get("需求缺口") or []
     if isinstance(value, str):
@@ -630,6 +666,7 @@ def side_problems(side: str, data: dict | None, *, reason_text: str,
         elif length >= REASON_OVERLAP_HINT and block_han(block) >= MIN_BLOCK_HAN:
             warnings.append(f"{tag}完整性描述与 GSB 理由有 {length} 字相同片段（{block[:16]}），"
                             "看着主要是命令名，核对一下写法是否太像")
+    problems.extend(runtime_failure_description_problems(side, text, facts or {}))
     return problems, warnings
 
 
@@ -971,6 +1008,10 @@ def cmd_brief(args) -> None:
                 "产物里改过的文件": files,
                 "轨迹里落过笔的文件": sorted(edited),
                 "打分": (integrity.get(side) or {}).get("打分", ""),
+                "运行失败": runtime_failure_reasons(side, facts),
+                "启动复核": {k: v for k, v in (data.get("startup") or {}).items()
+                             if k in ("listening", "ready_seconds", "startup_failed",
+                                      "page_error", "failed_reason")},
                 "构建复核": build_failure(facts, side),
                 "未实现需求": declared_missing_requirements(integrity.get(side) or {}),
                 "代码核对未命中": audit_missing_requirements(parent, folder, side),
@@ -998,7 +1039,8 @@ def cmd_brief(args) -> None:
             "5 分默认不给：需求逐条对得上、边界也没留下问题才给，且要在核对依据里写清对过什么。"
             "一列里 5 分超过四成，回头逐条重看。",
             "启动失败、页面空白或最终构建不通过时，完整性不得超过 3 分；"
-            "没有形成可用结果时优先打 2 分。",
+            "没有形成可用结果时优先打 2 分。这些运行失败必须在对应侧描述正文里写出来，"
+            "只说功能缺口而不提启动或构建失败会被硬拦。",
             "提示词里有明确要求没有实现时，不得超过 3 分。确认缺项后写入 round-1.integrity.json "
             "对应侧的「未实现需求」，每条写清楚题面里的原始要求。",
         ],

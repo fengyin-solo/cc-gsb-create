@@ -62,6 +62,10 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   `startup_failed` 或 `page_error`，描述前半句就不能写“已经可用、已经接入、可以看到、
   能正常使用”这类完成态；先说明这次交付没有形成可用结果，再在问题句里点明失败入口、
   报错或未监听端口和用户后果。否则 `gsb_integrity.py check` 直接拦。
+  **构建失败或服务起不来必须写进对应侧的完整性描述正文**：模型最后留下的代码如果
+  构建/编译不通过，或服务无法启动、页面空白，不能只在打分里降档；描述必须明确写出
+  “构建/编译失败”或“服务启动失败/端口未监听/页面打不开”，以及用户因此无法完成什么。
+  `gsb_integrity.py check` 会按对应侧的事实卡逐条核，漏写直接拦。
   **5 分只留给挑不出毛病的交付**：默认给 4 分并写清那一处小问题；反例里有报错、没变化、
   超时这类不好的证据就别给 5 分。反过来，给了 5 分那格就不许出现缺口，描述里写着缺口
   `gsb_integrity.py check` 直接拦。判虚假成功要写清宣称改了什么与实际改了什么。
@@ -445,7 +449,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 80 到 260 汉字、非 5 分那一处问题没点名文件/命令/报错原文/实测数值、5 分整段没有任何实测数值或文件名、出现录屏与验收现场口径，都拦 |
-| 完整性评分硬上限 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | 界面起不来、页面空白或最终构建不通过，最高 3 分，没有可用主流程时优先 2 分；提示词明确要求没有实现，最高 3 分。缺项要写进同侧 `未实现需求`；验收代码核对有“没有命中”时也会提示确认并降分 |
+| 完整性评分硬上限 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | 界面起不来、页面空白或最终构建不通过，最高 3 分，没有可用主流程时优先 2 分，并必须在对应侧描述正文里写明失败；提示词明确要求没有实现，最高 3 分。缺项要写进同侧 `未实现需求`；验收代码核对有“没有命中”时也会提示确认并降分 |
+| 运行失败必须写入理由 | `gsb_reason.py check`、`gsb_integrity.py check` | 最终构建失败时，对应侧 GSB 理由要写出构建/编译失败对比较的影响；启动失败或页面空白本来就必须写。两处都不许暴露成“从轨迹/日志分析得出” |
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧 / 这一侧 / 那一侧」这类内部核对格式，直接拦 |
 | 完整性描述不露验收方式 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「代码 / 源码 / 静态分析 / 读代码 / 无头浏览器 / 起了服务 / 模拟点击 / 点了一遍 / 走了一遍」这类词直接拦：描述只写产品事实，不写我们是怎么查出来的 |
 | 完整性描述不许 AI 腔 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「首先 / 其次 / 此外 / 与此同时 / 综上所述 / 整体来看 / 可以看出 / 值得注意 / 旨在 / 极大地 / 显著提升 / 很好地 / 流畅 / 完善 / 丰富 / 良好 / 不仅」这类词直接拦，换成人话 |
