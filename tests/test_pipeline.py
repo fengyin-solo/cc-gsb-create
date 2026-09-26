@@ -1484,9 +1484,67 @@ def _submit_args(**override) -> types.SimpleNamespace:
     base = dict(execute=True, interval=SUB.SUBMIT_INTERVAL, skip_review=True,
                 settle_timeout=0.0, settle_interval=0.0, no_settle=True, repair=False,
                 poll=False, no_poll=False, poll_timeout=900.0,
+                qc_window=SUB.QC_WINDOW_SECONDS, qc_window_limit=SUB.QC_WINDOW_LIMIT,
+                qc_max_active=SUB.QC_MAX_ACTIVE, qc_low_watermark=SUB.QC_LOW_WATERMARK,
+                qc_poll_interval=SUB.QC_POLL_INTERVAL,
+                qc_stall_timeout=SUB.QC_STALL_TIMEOUT,
+                qc_max_pending_age=SUB.QC_MAX_PENDING_AGE,
+                qc_probe_wait=SUB.QC_PROBE_WAIT, legacy_fast_submit=False,
                 no_repair=False, repair_rounds=1)
     base.update(override)
     return types.SimpleNamespace(**base)
+
+
+def test_qc_policy_backpressures_on_cap_and_window() -> None:
+    """在途达到上限或滚动时间窗用完时只等待；停滞/超龄时停止新建。"""
+    active = [{"id": index, "submitted_at": 100.0, "last_changed_at": 100.0}
+              for index in range(1, 6)]
+    snapshot = {"active": active, "recent": active[:5], "stale": [], "stalled": []}
+    policy = SUB.qc_policy(snapshot, _submit_args())
+    assert policy["blocked"] is True and policy["reason"] == "active_cap"
+
+    snapshot = {"active": active[:4], "recent": active[:4], "stale": [], "stalled": []}
+    policy = SUB.qc_policy(snapshot, _submit_args(), waiting_for_slot=True)
+    assert policy["blocked"] is True and policy["reason"] == "active_low_watermark"
+    snapshot = {"active": active[:2], "recent": active[:2], "stale": [], "stalled": []}
+    policy = SUB.qc_policy(snapshot, _submit_args(), waiting_for_slot=True)
+    assert policy["blocked"] is False
+
+    snapshot = {"active": [], "recent": list(range(10)), "stale": [], "stalled": []}
+    policy = SUB.qc_policy(snapshot, _submit_args())
+    assert policy["blocked"] is True and policy["reason"] == "window_cap"
+
+    snapshot = {"active": [active[0]], "recent": [], "stale": [active[0]], "stalled": []}
+    policy = SUB.qc_policy(snapshot, _submit_args())
+    assert policy["stop"] is True and policy["reason"] == "stale"
+
+    snapshot = {"active": [active[0]], "recent": [], "stale": [], "stalled": [active[0]]}
+    policy = SUB.qc_policy(snapshot, _submit_args())
+    assert policy["stop"] is True and policy["reason"] == "stalled"
+
+
+def test_submit_account_lock_is_exclusive(tmp_path: Path, monkeypatch) -> None:
+    """同一账号的提交调度器不能同时写平台。"""
+    monkeypatch.setattr(SUB, "HOME", tmp_path)
+    with SUB.account_submit_lock("account-a"):
+        try:
+            with SUB.account_submit_lock("account-a"):
+                raise AssertionError("第二个调度器不应拿到同一把锁")
+        except SUB.GsbSubmitError as exc:
+            assert "已有提交调度器" in str(exc)
+    with SUB.account_submit_lock("account-a"):
+        pass
+
+
+def test_qc_scheduler_cli_defaults_and_resume_command() -> None:
+    args = SUB.build_parser().parse_args(["submit", "--parent", "x"])
+    assert args.interval == 10.0
+    assert args.qc_max_active == 5 and args.qc_window_limit == 10
+    assert args.qc_stall_timeout == 600 and args.qc_max_pending_age == 1800
+    status = SUB.build_parser().parse_args(["qc-status"])
+    assert status.command == "qc-status" and status.qc_max_active == 5
+    resume = SUB.build_parser().parse_args(["resume-qc", "--parent", "x", "--execute"])
+    assert resume.command == "resume-qc" and resume.timeout == 1800
 
 
 def test_submit_probe_first_then_paced_batch(tmp_path: Path, monkeypatch) -> None:
@@ -1518,6 +1576,27 @@ def test_submit_stops_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
     assert "探路失败" in stopped
     assert len(api.creates) == 1
     assert not any(path.startswith(SUB.COLLECTION_PATH + "/") for _, path in api.calls)
+
+
+def test_submit_scheduler_stops_on_stale_pending_qc(tmp_path: Path, monkeypatch) -> None:
+    """账号里已有超龄待质检时，不再新建记录，先报平台阻塞。"""
+    parent, rows, _ = _submit_batch_env(tmp_path, monkeypatch)
+
+    class _StaleApi:
+        def request(self, method, path, *, json_body=None, multipart=None, tries=None):
+            if method == "GET" and path.startswith(SUB.COLLECTION_PATH):
+                return 200, {"items": [{
+                    "id": 9001, "status": "QC_WAITING", "status_label": "质检中",
+                    "submitted_at": "2020-01-01T00:00:00",
+                }], "meta": {"page": 1, "total_pages": 1}}
+            raise AssertionError(f"不应发起写请求: {method} {path}")
+
+    results: list[dict] = []
+    submitted, stopped, warning = SUB.run_submit_queue(
+        _StaleApi(), parent, GSB_FIELDS, "fp", rows, _submit_args(), results)
+    assert submitted == []
+    assert "超过" in stopped and "停止新建记录" in stopped
+    assert warning and warning["QC调度"]["reason"] == "stale"
 
 
 def test_submit_poll_flag_keeps_the_one_by_one_wait(tmp_path: Path, monkeypatch) -> None:

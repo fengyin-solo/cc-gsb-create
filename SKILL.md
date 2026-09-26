@@ -293,7 +293,9 @@ python3 scripts/gsb_submit.py probe                                     # 只读
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21   # dry-run，看要传哪几个文件
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 \
-  --execute --confirm SUBMIT                                            # 真正提交（先探路，再 5 秒一条）
+  --execute --confirm SUBMIT                                            # 真正提交（探路 + 账号级 QC 背压）
+python3 scripts/gsb_submit.py qc-status                                 # 看在途质检、滚动窗口与停滞情况
+python3 scripts/gsb_submit.py resume-qc --parent "$PARENT" --execute    # 只跟进已有待质检，不重复建单
 python3 scripts/gsb_submit.py audit  --parent "$PARENT"                 # 统一核查：通过/可返修/不可返修
 python3 scripts/gsb_submit.py audit  --parent "$PARENT" \
   --execute --confirm AUDIT                                             # 核查 + 统一处理返修
@@ -301,18 +303,22 @@ python3 scripts/gsb_submit.py sync-status --parent "$PARENT" --execute  # 回写
 python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confirm FIX
 ```
 
-平台对建单有并发限流，批量提交按这个节拍，不要并行猛提、也不要一条条等判词：
+平台对建单和质检都有限流。`submit` / `fix` / `audit` 现在共用账号级 QC 调度：
+同时在途质检默认最多 5 条，最近 300 秒最多启动 10 条，达到上限就暂停建单，
+等在途降到 2 条以内再继续；单条无状态变化 600 秒，或待质检超过 1800 秒，
+直接停止新增并报出卡住的平台 ID。不要并行猛提，也不要一条条等判词：
 
 `submit` / `fix` / `audit` 加 `--execute` 时会**先停掉这一批的数据预览服务**（页面上那份
 是渲染当时的快照，留在一边既占端口又容易对着旧数据核对），停在输出里的 `预览服务` 字段；
 就想开着看加 `--keep-preview`。停完要再看，重新跑 `gsb_preview.py run` 即可。
 
-1. **先提一条探路**：建单成功就说明链路是通的；首条失败直接停下报用户，后面的记录一条都不试。
-2. 探路通了先按 **5 秒一条**（`--interval`）提到 **10 条**，随后暂停队列等待首批结论。
-   首批打回 **6 条及以上**，或者到超时仍有记录没出结论，立即停止并输出 `质检预警`；
-   只有首批全部出结论且打回不超过 5 条，才继续提交后面的记录。后续每累计 10 条再跟进，
-   打回超过 50% 同样停止。中间连续 3 条建不上才停下报用户；建单只发一次，只有明确回 429
-   才退避重投。
+1. **先提一条探路**：建单成功说明链路通了，再等它离开在途质检；首条失败或长时间不推进，
+   直接停下报用户，后面的记录一条都不试。
+2. 每条建单前重新拉全账号 QC 状态。达到在途或滚动时间窗上限时，暂停建单并轮询；
+   达到在途上限后必须降到低水位 2 条以内才恢复。探路之后的建单最小间隔默认 10 秒
+   （`--interval`）。首批 10 条仍要求全部出结论且打回不超过 5 条才继续；后续每累计 10 条
+   再跟进，打回超过 50% 同样停止。中间连续 3 条建不上才停下报用户；建单只发一次，
+   只有明确回 429 才退避重投。
 3. **整批提完再统一收口**（`submit` 在末尾自动做，事后也能用 `audit` 补）：
    1. **等结论**：`--settle-timeout`（默认 900 秒）内把这一批等出终态，回写 `提交状态`；
       不想等用 `--no-settle`，之后用 `sync-status` 或 `audit` 补。
@@ -325,9 +331,15 @@ python3 scripts/gsb_submit.py fix --parent "$PARENT" --range 3 --execute --confi
       在报告里列出来等人工决定换题还是重跑——改哪几列都过不了。
    4. 报告里还会给出可直接执行的 `fix --range <编号,...>` 命令，用于人工改完本地内容后重提。
 
+账号级提交锁保证同一个平台账号同一时间只有一个调度器。几个常用调整项：
+`--qc-max-active`、`--qc-window`、`--qc-window-limit`、`--qc-poll-interval`、
+`--qc-stall-timeout`、`--qc-max-pending-age`；要退回旧的固定间隔全速提交才加
+`--legacy-fast-submit`，不推荐。`qc-status` 只读看全局队列，`resume-qc` 只轮询已有待质检，
+不会重复建单。
+
 默认全部 dry-run。`数据状态` 标了「废弃」的记录永不提交；轨迹（≤27MB）与录屏（≤500MB）
 在建单前先上传，录屏拿到对象存储链接再写进 `a_screencast` / `b_screencast`。
-`--delay` 是 `--interval` 的旧叫法，两者同义（默认 5 秒）；要退回提一条等一条的旧行为加 `--poll`
+`--delay` 是 `--interval` 的旧叫法，两者同义（默认 10 秒）；要退回提一条等一条的旧行为加 `--poll`
 （`--poll-timeout` 是单条等待上限）。整批提完脚本自己等结论、核查并处理返修，平台结论晚到
 再用 `audit --execute --confirm AUDIT`（或 `sync-status --execute`）补一遍。
 备注只在本地结果表留档，建单不带 `remark` 字段，别把备注里的内容送上平台。
@@ -437,6 +449,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 完整性与结论不自相矛盾 | `gsb_integrity.py check` | 结论判 A 更好但 A 的完整性分低于 B、或判 Same 而两侧分差 >= 2，给提示要求核对 |
 | 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
+| 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |
 | 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，列出来等人工换题或重跑 |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |

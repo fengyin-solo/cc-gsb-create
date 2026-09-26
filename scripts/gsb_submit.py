@@ -17,19 +17,27 @@
 
 批量提交的节拍（平台对建单有并发限流）：
 
-1. 先提一条探路：建单成功就说明链路是通的，失败了直接停下报用户；
-2. 探路通了就按 --interval（默认 5 秒）一条条提剩下的；一批达到 10 条后，
-   每多提 10 条跟进一次平台质检，明确打回超过 50% 立即停止继续提交并告警；
-3. 整批提完再统一收口：等结论（--settle-timeout，默认 900 秒）→ 统一核查这一批
+1. 账号级调度：同时在途质检默认最多 5 条，最近 300 秒最多启动 10 条；
+2. 先提一条探路，等它离开在途质检；探路失败或长时间不推进就直接停下；
+3. 每提交一条前重新检查全账号 QC 状态；达到在途或时间窗上限时停止建单，
+   等在途降到 2 条以内再继续。单条无状态变化 600 秒或待质检超过 1800 秒就停止新增；
+4. 每累计 10 条仍跟进一次平台质检，明确打回超过 50% 立即停止并告警；
+5. 整批提完再统一收口：等结论（--settle-timeout，默认 900 秒）→ 统一核查这一批
    （通过 / 可返修 / 不可返修 / 未出结论，写回 提交状态）→ 统一处理返修：
    可返修的自动走 fix，返修完再核查一遍；规则 A / C / P1 / P3 / T2 / T3 与已废弃的
    不可返修，只报出来等人工。不想自动返修加 --no-repair，多轮返修用 --repair-rounds。
    只有这一批还没提完就退出来时，事后用 `audit` 再补一次核查与返修。
+
+待质检恢复只跟进已有记录，不再建单：
+  python3 scripts/gsb_submit.py qc-status
+  python3 scripts/gsb_submit.py resume-qc --parent <P> --execute
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import http.cookiejar
 import json
 import os
@@ -39,6 +47,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -104,9 +113,9 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # 建单这类 POST 仍然只发一次，靠本地 提交状态 与平台已有记录续跑。
 MAX_ATTEMPTS = 5
 
-# 平台对建单有并发限流，批量提交按这个节拍走：首条探路打通链路，后面每条间隔 5 秒，
-# 提交过程中不等质检结论，整批提完再统一等结论、统一处理返修。
-SUBMIT_INTERVAL = 5.0            # 两条建单之间的最小间隔（秒），用 --interval 调
+# 平台对建单和质检都有并发/窗口限流。首条探路打通链路；后续改为账号级 QC 背压，
+# 建单最小间隔只是第二道保护，不再靠固定间隔把整批一次性推完。
+SUBMIT_INTERVAL = 10.0           # 两条建单之间的最小间隔（秒），用 --interval 调
 PROBE_FAILURES = 3               # 首条之后连续失败到这个数就停下报用户
 QC_FOLLOWUP_MIN = 10             # 一批达到这个条数后，提交中就开始跟进平台质检
 QC_FOLLOWUP_EVERY = 10           # 之后每多提这么多条再跟进一次
@@ -115,6 +124,18 @@ QC_FOLLOWUP_INTERVAL = 20.0      # 单次跟进轮询间隔
 QC_FIRST_BATCH = 10              # 第一批固定只提交 10 条，等结论后再继续
 QC_FIRST_REJECT_LIMIT = 5        # 第一批超过 5 条打回就停止
 QC_REJECT_LIMIT = 0.5            # 打回超过这个比例立即停止继续提交并告警
+
+# 账号级 QC 背压：平台存在在途质检数量和时间窗配额，不能只靠建单间隔。
+QC_ACTIVE_STATUSES = {"SUBMITTED", "QC_WAITING", "QC_RUNNING"}
+QC_WINDOW_SECONDS = 300.0        # 滚动时间窗
+QC_WINDOW_LIMIT = 10             # 时间窗内最多启动多少条质检
+QC_MAX_ACTIVE = 5                # 账号级在途质检上限
+QC_LOW_WATERMARK = 2             # 在途降到这个值以下才恢复建单
+QC_POLL_INTERVAL = 20.0          # 被背压挡住时的平台状态轮询间隔
+QC_STALL_TIMEOUT = 600.0         # 单条状态超过这么久没变化就停止新增
+QC_MAX_PENDING_AGE = 1800.0      # 单条待质检超过这么久仍未终态就报平台阻塞
+QC_PROBE_WAIT = 300.0            # 探路记录等待离开在途质检的上限
+QC_LOCK_WAIT = 0.0               # 账号提交锁默认不等待，占用时直接报给用户
 
 # 2026-09-21 实测：对象存储上传大约每几条就抖一次 599（SSL UNEXPECTED_EOF），
 # 一次失败就整批停的话，46 条要人工重试四轮。上传是幂等的（重传只会多一个对象），
@@ -228,6 +249,255 @@ def switch_account(username: str) -> dict:
         {"active": str(cred["username"]), "accounts": saved_account_names()},
     )
     return cred
+
+
+def submit_runtime_dir() -> Path:
+    return HOME / "runtime" / "gsb-submit"
+
+
+def queue_state_path(username: str) -> Path:
+    return submit_runtime_dir() / f"{username}.json"
+
+
+def account_lock_path(username: str) -> Path:
+    return submit_runtime_dir() / f"{username}.lock"
+
+
+def load_queue_state(username: str) -> dict:
+    if not username:
+        return {"records": {}}
+    data = C.read_json(queue_state_path(username), {}) or {}
+    data.setdefault("account", username)
+    data.setdefault("records", {})
+    return data
+
+
+def save_queue_state(username: str, state: dict) -> None:
+    if not username:
+        return
+    path = queue_state_path(username)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    C.write_json(path, state)
+
+
+@contextlib.contextmanager
+def account_submit_lock(username: str, *, wait: float = 0.0):
+    """账号级提交锁：同一账号同一时间只允许一个提交/返修调度器写平台。"""
+    if not username:
+        yield
+        return
+    path = account_lock_path(username)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    deadline = time.monotonic() + max(float(wait or 0), 0.0)
+    try:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise GsbSubmitError(
+                        f"账号 {username} 已有提交调度器在运行；等待 {int(wait)} 秒后仍未释放"
+                    ) from exc
+                time.sleep(0.5)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(json.dumps({"pid": os.getpid(), "started_at": C.now_iso()},
+                                ensure_ascii=False))
+        handle.flush()
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
+def qc_value(args, name: str, default):
+    value = getattr(args, name, default)
+    return default if value is None else value
+
+
+def _record_time(record: dict, *keys: str) -> float:
+    for key in keys:
+        text = str(record.get(key) or "").strip()
+        if not text:
+            continue
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return parsed.timestamp()
+    return 0.0
+
+
+def _record_stage(record: dict) -> str:
+    return str(record.get("stage") or record.get("status") or "").strip().upper()
+
+
+def refresh_qc_snapshot(api: Api, username: str = "", *, state: dict | None = None) -> dict:
+    """刷新账号级 QC 状态；状态文件只用于判断“多久没有变化”。"""
+    records = platform_records(api)
+    now = time.time()
+    state = state if state is not None else load_queue_state(username)
+    tracked = state.setdefault("records", {})
+    for record in records:
+        record_id = str(record.get("id") or "").strip()
+        if not record_id:
+            continue
+        stage = _record_stage(record)
+        status = str(record.get("status") or "").strip().upper()
+        marker = f"{status}|{stage}|{record.get('status_label') or ''}"
+        item = tracked.setdefault(record_id, {})
+        submitted_at = _record_time(record, "submitted_at") or float(item.get("first_seen_at") or now)
+        item.update({
+            "id": int(record["id"]) if str(record.get("id") or "").isdigit() else record_id,
+            "a_session_id": record.get("a_session_id"),
+            "b_session_id": record.get("b_session_id"),
+            "repo_id": record.get("repo_id"),
+            "status": status,
+            "stage": stage,
+            "status_label": record.get("status_label"),
+            "submitted_at": submitted_at,
+            "first_seen_at": float(item.get("first_seen_at") or now),
+            "last_poll_at": now,
+            "poll_count": int(item.get("poll_count") or 0) + 1,
+        })
+        if item.get("state_marker") != marker:
+            item["state_marker"] = marker
+            item["last_changed_at"] = now
+    state["updated_at"] = C.now_iso()
+    if username:
+        save_queue_state(username, state)
+    active = [item for item in tracked.values() if str(item.get("status") or "") in QC_ACTIVE_STATUSES]
+    now_window = now - max(float(qc_value_from_state(state, "window_seconds", QC_WINDOW_SECONDS)), 0.0)
+    recent = [item for item in tracked.values()
+              if float(item.get("submitted_at") or 0) >= now_window]
+    stale = [item for item in active
+             if now - float(item.get("submitted_at") or now) >= qc_value_from_state(
+                 state, "max_pending_age", QC_MAX_PENDING_AGE)]
+    stalled = [item for item in active
+               if now - float(item.get("last_changed_at") or now) >= qc_value_from_state(
+                   state, "stall_timeout", QC_STALL_TIMEOUT)]
+    return {
+        "records": tracked,
+        "active": active,
+        "recent": recent,
+        "stale": stale,
+        "stalled": stalled,
+        "checked_at": now,
+    }
+
+
+def qc_value_from_state(state: dict, key: str, default):
+    value = (state.get("limits") or {}).get(key)
+    return default if value is None else value
+
+
+def set_qc_limits(state: dict, args) -> dict:
+    max_active = max(1, int(qc_value(args, "qc_max_active", QC_MAX_ACTIVE)))
+    low_watermark = max(0, int(qc_value(args, "qc_low_watermark", QC_LOW_WATERMARK)))
+    if low_watermark >= max_active:
+        low_watermark = max(0, max_active - 1)
+    state["limits"] = {
+        "window_seconds": max(1.0, float(qc_value(args, "qc_window", QC_WINDOW_SECONDS))),
+        "window_limit": max(0, int(qc_value(args, "qc_window_limit", QC_WINDOW_LIMIT))),
+        "max_active": max_active,
+        "low_watermark": low_watermark,
+        "poll_interval": max(0.1, float(qc_value(args, "qc_poll_interval", QC_POLL_INTERVAL))),
+        "stall_timeout": max(0.1, float(qc_value(args, "qc_stall_timeout", QC_STALL_TIMEOUT))),
+        "max_pending_age": max(0.1, float(qc_value(args, "qc_max_pending_age", QC_MAX_PENDING_AGE))),
+    }
+    return state
+
+
+def qc_policy(snapshot: dict, args, *, waiting_for_slot: bool = False) -> dict:
+    """判断现在能不能建单；stop 表示用户侧/平台侧阻塞，blocked 表示只需等待。"""
+    limits = {
+        "window_seconds": float(qc_value(args, "qc_window", QC_WINDOW_SECONDS)),
+        "window_limit": int(qc_value(args, "qc_window_limit", QC_WINDOW_LIMIT)),
+        "max_active": int(qc_value(args, "qc_max_active", QC_MAX_ACTIVE)),
+        "low_watermark": int(qc_value(args, "qc_low_watermark", QC_LOW_WATERMARK)),
+        "stall_timeout": float(qc_value(args, "qc_stall_timeout", QC_STALL_TIMEOUT)),
+        "max_pending_age": float(qc_value(args, "qc_max_pending_age", QC_MAX_PENDING_AGE)),
+    }
+    active = list(snapshot.get("active") or [])
+    stale = list(snapshot.get("stale") or [])
+    stalled = list(snapshot.get("stalled") or [])
+    recent = list(snapshot.get("recent") or [])
+    snapshot["limits"] = limits
+    if stale:
+        sample = ", ".join(f"#{item.get('id')}" for item in stale[:5])
+        return {"stop": True, "blocked": True, "reason": "stale", "limits": limits,
+                "message": f"账号下有 {len(stale)} 条待质检超过 "
+                           f"{int(limits['max_pending_age'])} 秒仍未终态（{sample}），"
+                           "停止新建记录，先处理平台阻塞"}
+    if stalled:
+        sample = ", ".join(f"#{item.get('id')}" for item in stalled[:5])
+        return {"stop": True, "blocked": True, "reason": "stalled", "limits": limits,
+                "message": f"账号下有 {len(stalled)} 条待质检连续 "
+                           f"{int(limits['stall_timeout'])} 秒没有状态变化（{sample}），"
+                           "停止新建记录"}
+    if len(active) >= limits["max_active"]:
+        return {"stop": False, "blocked": True, "reason": "active_cap", "limits": limits,
+                "message": f"在途质检 {len(active)}/{limits['max_active']}，等待降到 "
+                           f"{limits['low_watermark']} 条以内"}
+    if waiting_for_slot and len(active) > limits["low_watermark"]:
+        return {"stop": False, "blocked": True, "reason": "active_low_watermark", "limits": limits,
+                "message": f"在途质检 {len(active)}/{limits['max_active']}，等待降到 "
+                           f"{limits['low_watermark']} 条以内"}
+    if limits["window_limit"] > 0 and len(recent) >= limits["window_limit"]:
+        return {"stop": False, "blocked": True, "reason": "window_cap", "limits": limits,
+                "message": f"最近 {int(limits['window_seconds'])} 秒已启动 "
+                           f"{len(recent)}/{limits['window_limit']} 条质检，等待时间窗释放"}
+    return {"stop": False, "blocked": False, "reason": "ok", "limits": limits,
+            "message": f"在途质检 {len(active)}/{limits['max_active']}，"
+                       f"时间窗 {len(recent)}/{limits['window_limit']}"}
+
+
+def wait_for_qc_capacity(api: Api, username: str, state: dict, args,
+                         *, phase: str = "submit") -> dict:
+    """等到账号级 QC 有额度；发现 stale/stalled 时返回 stop，不继续建单。"""
+    waiting_for_slot = False
+    while True:
+        snapshot = refresh_qc_snapshot(api, username, state=state)
+        policy = qc_policy(snapshot, args, waiting_for_slot=waiting_for_slot)
+        if policy.get("reason") == "active_cap":
+            waiting_for_slot = True
+        if policy.get("stop") or not policy.get("blocked"):
+            policy["snapshot"] = snapshot
+            return policy
+        print(json.dumps({"QC背压": {"阶段": phase, **{
+            k: policy[k] for k in ("reason", "message") if k in policy
+        }}}, ensure_ascii=False), flush=True)
+        time.sleep(float(qc_value(args, "qc_poll_interval", QC_POLL_INTERVAL)))
+
+
+def wait_for_probe(api: Api, username: str, state: dict, args, record_id: int) -> dict:
+    """探路记录先离开在途质检；平台已明显阻塞时直接停止后续建单。"""
+    limit = float(qc_value(args, "qc_probe_wait", QC_PROBE_WAIT))
+    deadline = time.monotonic() + max(limit, 0.0)
+    while True:
+        snapshot = refresh_qc_snapshot(api, username, state=state)
+        policy = qc_policy(snapshot, args)
+        if policy.get("stop"):
+            policy["snapshot"] = snapshot
+            return policy
+        active_ids = {int(item.get("id")) for item in snapshot.get("active") or []
+                      if str(item.get("id") or "").isdigit()}
+        if record_id not in active_ids:
+            return {"stop": False, "blocked": False, "reason": "probe_settled",
+                    "snapshot": snapshot}
+        if time.monotonic() >= deadline:
+            return {"stop": True, "blocked": True, "reason": "probe_timeout",
+                    "message": f"探路记录 #{record_id} 在 {int(limit)} 秒内仍未离开待质检，"
+                               "停止后续建单",
+                    "snapshot": snapshot}
+        time.sleep(float(qc_value(args, "qc_poll_interval", QC_POLL_INTERVAL)))
 
 
 def session_from_disk(username: str = "") -> http.cookiejar.CookieJar:
@@ -1090,11 +1360,13 @@ def qc_followup(api: Api, submitted: list[dict], *, timeout: float = QC_FOLLOWUP
 
 
 def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: str,
-                     queue: list[dict], args, results: list[dict]) -> tuple[list[dict], str, dict | None]:
-    """首条探路 + 按节拍把剩下的提完，达到 10 条后分批跟进质检。
+                     queue: list[dict], args, results: list[dict],
+                     *, account: str = "",
+                     queue_state: dict | None = None) -> tuple[list[dict], str, dict | None]:
+    """首条探路 + 账号级 QC 背压调度，达到 10 条后分批跟进质检。
 
-    首条建单成功就说明链路是通的，后面每条只保证建上、彼此间隔 5 秒；
-    每累计 10 条检查一次平台打回率，超过 50% 立刻停下并告警；
+    首条建单成功就说明链路是通的；在途质检接近上限或滚动时间窗配额用完时，
+    暂停建单等待平台消化。每累计 10 条检查一次平台打回率，超过 50% 立刻停下并告警；
     首条失败（上传或建单）直接停下报用户，不再往下拿记录试。
     """
     if not queue:
@@ -1109,10 +1381,19 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
         return [], "", None
 
     interval = max(float(getattr(args, "interval", SUBMIT_INTERVAL) or 0), 0)
+    scheduler = bool(args.execute) and not bool(getattr(args, "legacy_fast_submit", False))
+    state = queue_state if queue_state is not None else (
+        load_queue_state(account) if account else {"records": {}})
+    set_qc_limits(state, args)
     # --poll 退回旧口径：每条建单后等质检出结论再提下一条
     per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
     poll_timeout = float(getattr(args, "poll_timeout", SETTLE_TIMEOUT) or SETTLE_TIMEOUT)
     submitted: list[dict] = []
+    if scheduler:
+        capacity = wait_for_qc_capacity(api, account, state, args, phase="probe")
+        if capacity.get("stop"):
+            return [], capacity.get("message") or "QC 调度发现平台阻塞，停止提交", {
+                "停止": True, "QC调度": capacity}
     probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
                        poll=per_row_poll, poll_timeout=poll_timeout, require_review=require_review)
     # 599 是传输层抖动，不是平台拒绝：重试几次再决定要不要停批
@@ -1137,10 +1418,20 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
                     f"{'，传输抖动重试 ' + str(transport_retries) + ' 次仍失败' if transport_retries else ''}），"
                     "已停下，后面的记录一条都没提"), None
     submitted.append(probe)
+    if scheduler and probe.get("id") and not per_row_poll:
+        probe_wait = wait_for_probe(api, account, state, args, int(probe["id"]))
+        if probe_wait.get("stop"):
+            return submitted, probe_wait.get("message") or "探路记录未通过质检，停止提交", {
+                "停止": True, "QC调度": probe_wait}
     last_create = time.monotonic()
     failures = 0
     next_qc_check = QC_FOLLOWUP_MIN
     for row in queue[1:]:
+        if scheduler:
+            capacity = wait_for_qc_capacity(api, account, state, args, phase="submit")
+            if capacity.get("stop"):
+                return submitted, capacity.get("message") or "QC 调度发现平台阻塞，停止提交", {
+                    "停止": True, "QC调度": capacity}
         wait = interval - (time.monotonic() - last_create)
         if wait > 0:
             time.sleep(wait)
@@ -1168,7 +1459,8 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
 
 
 def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
-                  rows: list[dict], report: dict, args) -> tuple[list[dict], list[dict]]:
+                  rows: list[dict], report: dict, args, *, account: str = "",
+                  queue_state: dict | None = None) -> tuple[list[dict], list[dict]]:
     """统一处理返修：可返修的走一遍 fix，返修完再核查一遍，还打回就再来一轮。
 
     不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）不试 fix，原样留给人处理。
@@ -1183,6 +1475,10 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
     require_review = not getattr(args, "skip_review", False)
     outcomes: list[dict] = []
     history: list[dict] = []
+    scheduler = bool(args.execute) and not bool(getattr(args, "legacy_fast_submit", False))
+    state = queue_state if queue_state is not None else (
+        load_queue_state(account) if account else {"records": {}})
+    set_qc_limits(state, args)
     for round_no in range(1, rounds + 1):
         queue = report["分类"]["可返修"]
         if not queue:
@@ -1191,9 +1487,20 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
         by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
         print(json.dumps({"返修轮次": round_no, "返修编号": sorted(numbers)}, ensure_ascii=False),
               flush=True)
+        blocked = False
         for row in rows:
             if row.get("编号") not in numbers:
                 continue
+            if scheduler:
+                capacity = wait_for_qc_capacity(api, account, state, args, phase="repair")
+                if capacity.get("stop"):
+                    outcomes.append({"编号": row.get("编号"), "ok": False,
+                                     "stage": "qc-backpressure",
+                                     "返修方式": {"方式": "暂停",
+                                                  "原因": capacity.get("message", "")},
+                                     "轮次": round_no})
+                    blocked = True
+                    break
             key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
             outcome = fix_one(api, parent, row, fields, fingerprint, execute=True,
                               poll_timeout=poll_timeout, require_review=require_review,
@@ -1202,6 +1509,8 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
             outcome["轮次"] = round_no
             outcomes.append(outcome)
             print(json.dumps(outcome, ensure_ascii=False), flush=True)
+        if blocked:
+            break
         # 返修是写操作，一轮整批走完再核查，不在两轮中间穿插
         by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
         report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
@@ -1211,7 +1520,8 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
 
 def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: str,
                       queue: list[dict], submitted: list[dict], args, *,
-                      rows: list[dict] | None = None) -> dict:
+                      rows: list[dict] | None = None, account: str = "",
+                      queue_state: dict | None = None) -> dict:
     """整批提交完的统一收口：等结论 → 统一核查 → 统一处理返修 → 再核查。
 
     核查范围是这一批的全部记录（`rows`），不只是这次刚建的单：结论晚到的、
@@ -1244,7 +1554,9 @@ def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: s
     report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
     outcomes, history = [], []
     if not getattr(args, "no_repair", False):
-        outcomes, history = repair_rounds(api, parent, fields, fingerprint, rows, report, args)
+        outcomes, history = repair_rounds(
+            api, parent, fields, fingerprint, rows, report, args,
+            account=account, queue_state=queue_state)
         if outcomes:
             by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
             report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
@@ -1265,8 +1577,10 @@ def settle_and_report(api: Api, parent: Path, fields: list[dict], fingerprint: s
             "返修轮次": history}
 
 
-def cmd_submit(args) -> None:
+def _cmd_submit(args, account: str) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    queue_state = load_queue_state(account) if account else {"records": {}}
+    set_qc_limits(queue_state, args)
     api, _ = connect()
     schema = form_schema(api)
     fields = schema.get("fields", [])
@@ -1318,7 +1632,8 @@ def cmd_submit(args) -> None:
             continue
         queue.append(row)
     submitted, stopped, qc_warning = run_submit_queue(
-        api, parent, fields, fingerprint, queue, args, results)
+        api, parent, fields, fingerprint, queue, args, results,
+        account=account, queue_state=queue_state)
     # 打回率超过阈值时只报警并冻结队列，不再自动返修写入平台
     if qc_warning and qc_warning.get("停止"):
         settle = {"rows": [], "repair_queue": [], "repair_results": [], "repair_command": "",
@@ -1327,7 +1642,7 @@ def cmd_submit(args) -> None:
     else:
         # 统一收口在整批提交完之后：核查整批结论，再统一处理需要返修的那几条
         settle = settle_and_report(api, parent, fields, fingerprint, queue, submitted, args,
-                                   rows=rows)
+                                   rows=rows, account=account, queue_state=queue_state)
     probe = next((r for r in results if r.get("probe")), None)
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
@@ -1400,7 +1715,7 @@ def stop_preview_before_submit(parent: Path, *, keep: bool = False) -> dict:
     return {"stopped": False, "note": info.get("note") or "没有记录在跑的预览服务"}
 
 
-def cmd_audit(args) -> None:
+def _cmd_audit(args, account: str) -> None:
     """统一核查并处理这一批需要返修的数据。
 
     整批提交完之后跑一次（`submit` 也会在末尾自动走同一套）：把平台结论收下来分成
@@ -1409,6 +1724,8 @@ def cmd_audit(args) -> None:
     默认 dry-run，加 --execute --confirm AUDIT 才写平台与本地 提交状态。
     """
     parent = Path(args.parent).expanduser().resolve()
+    queue_state = load_queue_state(account) if account else {"records": {}}
+    set_qc_limits(queue_state, args)
     api, _ = connect()
     # 要往平台写就先停掉这一批的预览服务（页面上是旧快照，留着既占端口又误导）
     preview_stop = stop_preview_before_submit(parent, keep=getattr(args, "keep_preview", False)) \
@@ -1428,7 +1745,8 @@ def cmd_audit(args) -> None:
         fingerprint = schema.get("fingerprint")
         # 返修只在未废弃的记录里走：废弃的是人已经判过要换的，不再动平台上的那份
         outcomes, history = repair_rounds(api, parent, fields, fingerprint, fixable_rows,
-                                          report, args)
+                                          report, args, account=account,
+                                          queue_state=queue_state)
         if outcomes:
             by_key = {record_key(r): r for r in platform_records(api) if any(record_key(r))}
             report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
@@ -1575,8 +1893,10 @@ def sync_row_from_reason(parent: Path, row: dict) -> dict:
             "说明": "表里原来是旧文案，已按 reason.json 覆盖"}
 
 
-def cmd_fix(args) -> None:
+def _cmd_fix(args, account: str) -> None:
     parent = Path(args.parent).expanduser().resolve()
+    queue_state = load_queue_state(account) if account else {"records": {}}
+    set_qc_limits(queue_state, args)
     api, _ = connect()
     # 返修也是往平台写：先把预览服务停掉
     preview_stop = stop_preview_before_submit(parent, keep=getattr(args, "keep_preview", False)) \
@@ -1589,8 +1909,16 @@ def cmd_fix(args) -> None:
     interval = max(float(getattr(args, "interval", 0.0) or 0.0), 0.0)
     rows = list(select_rows(parent, args))
     results = []
+    scheduler = bool(args.execute) and not bool(getattr(args, "legacy_fast_submit", False))
     for index, row in enumerate(rows):
         key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+        if scheduler:
+            capacity = wait_for_qc_capacity(api, account, queue_state, args, phase="fix")
+            if capacity.get("stop"):
+                results.append({"编号": row.get("编号"), "ok": False,
+                                "stage": "qc-backpressure",
+                                "detail": capacity.get("message", "")})
+                break
         result = fix_one(api, parent, row, fields, fingerprint, execute=args.execute,
                          poll_timeout=poll_timeout, reupload=getattr(args, "reupload", False),
                          require_review=not getattr(args, "skip_review", False),
@@ -1604,16 +1932,143 @@ def cmd_fix(args) -> None:
                   "预览服务": preview_stop, "results": results})
 
 
+def _run_account_locked(args, runner) -> None:
+    account = active_account_name()
+    enabled = bool(getattr(args, "execute", False)) and not bool(
+        getattr(args, "no_account_lock", False))
+    cm = account_submit_lock(
+        account, wait=float(getattr(args, "lock_wait", QC_LOCK_WAIT) or 0)
+    ) if enabled else contextlib.nullcontext()
+    with cm:
+        runner(args, account)
+
+
+def cmd_submit(args) -> None:
+    _run_account_locked(args, _cmd_submit)
+
+
+def cmd_fix(args) -> None:
+    _run_account_locked(args, _cmd_fix)
+
+
+def cmd_audit(args) -> None:
+    _run_account_locked(args, _cmd_audit)
+
+
+def cmd_qc_status(args) -> None:
+    api, _ = connect()
+    account = active_account_name()
+    state = load_queue_state(account) if account else {"records": {}}
+    set_qc_limits(state, args)
+    snapshot = refresh_qc_snapshot(api, account, state=state)
+    policy = qc_policy(snapshot, args)
+    now = float(snapshot.get("checked_at") or time.time())
+    active = sorted(snapshot.get("active") or [],
+                    key=lambda item: float(item.get("submitted_at") or now))
+    C.print_json({
+        "account": account,
+        "在途质检": len(active),
+        "在途上限": policy["limits"]["max_active"],
+        "低水位": policy["limits"]["low_watermark"],
+        "最近时间窗": int(policy["limits"]["window_seconds"]),
+        "时间窗已启动": len(snapshot.get("recent") or []),
+        "时间窗上限": policy["limits"]["window_limit"],
+        "最老在途秒数": round(now - float(active[0].get("submitted_at") or now), 1)
+                         if active else 0.0,
+        "当前调度": policy,
+        "在途明细": [{
+            "id": item.get("id"), "status": item.get("status"),
+            "status_label": item.get("status_label"),
+            "repo_id": item.get("repo_id"),
+            "age_seconds": round(now - float(item.get("submitted_at") or now), 1),
+            "idle_seconds": round(now - float(item.get("last_changed_at") or now), 1),
+        } for item in active[:50]],
+    })
+
+
+def cmd_resume_qc(args) -> None:
+    """只跟进已存在的待质检记录；绝不重复建单。"""
+    parent = Path(args.parent).expanduser().resolve()
+    api, _ = connect()
+    rows = select_rows(parent, args)
+    by_key = {record_key(record): record for record in platform_records(api)
+              if any(record_key(record))}
+    pending = []
+    for row in rows:
+        key = (str(row.get("A-SessionID") or ""), str(row.get("B-SessionID") or ""))
+        record = by_key.get(key)
+        if not record:
+            continue
+        if _record_stage(record) in QC_ACTIVE_STATUSES:
+            pending.append({"编号": row.get("编号"), "id": record.get("id"),
+                            "status": record.get("status"),
+                            "status_label": record.get("status_label")})
+    if not args.execute:
+        C.print_json({"parent": str(parent), "execute": False,
+                      "待跟进": pending, "说明": "dry-run 只列出待质检记录，不写平台也不改状态"})
+        return
+    if not pending:
+        C.print_json({"parent": str(parent), "execute": True,
+                      "待跟进": [], "说明": "这一批没有待质检记录"})
+        return
+    settled = settle_submissions(
+        api, parent, pending, timeout=float(args.timeout or 0),
+        interval=float(args.interval or SETTLE_INTERVAL))
+    by_key = {record_key(record): record for record in platform_records(api)
+              if any(record_key(record))}
+    report = audit_report(by_key, rows, write_status=True, parent=parent, api=api)
+    C.print_json({
+        "parent": str(parent), "execute": True, "待跟进": pending,
+        "跟进结果": settled, "分类计数": report["分类计数"],
+        "未出结论": [item["编号"] for item in report["分类"]["未出结论"]],
+        "说明": "本轮只跟进平台状态，没有新建或重复提交记录",
+    })
+
+
 # ---------------------------------------------------------------- CLI
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="SOLO-QA GSB 提交（默认 dry-run）")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    def add_qc_args(p) -> None:
+        p.add_argument("--qc-window", type=float, default=QC_WINDOW_SECONDS,
+                       help=f"账号级 QC 滚动时间窗秒数，默认 {int(QC_WINDOW_SECONDS)}")
+        p.add_argument("--qc-window-limit", type=int, default=QC_WINDOW_LIMIT,
+                       help=f"时间窗内最多启动多少条质检，默认 {QC_WINDOW_LIMIT}")
+        p.add_argument("--qc-max-active", type=int, default=QC_MAX_ACTIVE,
+                       help=f"账号级同时在途质检上限，默认 {QC_MAX_ACTIVE}")
+        p.add_argument("--qc-low-watermark", type=int, default=QC_LOW_WATERMARK,
+                       help=f"在途降到多少条以内恢复建单，默认 {QC_LOW_WATERMARK}")
+        p.add_argument("--qc-poll-interval", type=float, default=QC_POLL_INTERVAL,
+                       help=f"QC 背压轮询间隔秒数，默认 {int(QC_POLL_INTERVAL)}")
+        p.add_argument("--qc-stall-timeout", type=float, default=QC_STALL_TIMEOUT,
+                       help=f"待质检多久无状态变化就停止新增，默认 {int(QC_STALL_TIMEOUT)} 秒")
+        p.add_argument("--qc-max-pending-age", type=float, default=QC_MAX_PENDING_AGE,
+                       help=f"待质检超过多久仍未终态就报平台阻塞，默认 {int(QC_MAX_PENDING_AGE)} 秒")
+        p.add_argument("--qc-probe-wait", type=float, default=QC_PROBE_WAIT,
+                       help=f"探路记录等待离开在途质检的上限，默认 {int(QC_PROBE_WAIT)} 秒")
+        p.add_argument("--legacy-fast-submit", action="store_true",
+                       help="退回旧的固定间隔提交；不推荐，可能再次堆积待质检")
+        p.add_argument("--no-account-lock", action="store_true",
+                       help="不获取账号级提交锁；多个调度器并行会互相抢平台额度")
+        p.add_argument("--lock-wait", type=float, default=QC_LOCK_WAIT,
+                       help=f"账号提交锁等待秒数，默认 {int(QC_LOCK_WAIT)}")
+
     sub.add_parser("login")
     sub.add_parser("probe")
     accounts = sub.add_parser("accounts")
     accounts.add_argument("--use", default="", help="切换到已保存的账号")
+    qc_status = sub.add_parser("qc-status")
+    add_qc_args(qc_status)
+    resume_qc = sub.add_parser("resume-qc")
+    resume_qc.add_argument("--parent", required=True)
+    resume_qc.add_argument("--range", default="")
+    resume_qc.add_argument("--execute", action="store_true")
+    resume_qc.add_argument("--timeout", type=float, default=1800.0,
+                           help="本轮最多跟进多少秒，默认 1800")
+    resume_qc.add_argument("--interval", type=float, default=SETTLE_INTERVAL,
+                           help=f"状态轮询间隔秒数，默认 {int(SETTLE_INTERVAL)}")
 
     for name in ("preview", "submit", "sync-status", "fix", "audit"):
         p = sub.add_parser(name)
@@ -1623,7 +2078,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--confirm", default="")
         p.add_argument("--poll-timeout", type=float, default=900)
         p.add_argument("--interval", "--delay", dest="interval", type=float, default=SUBMIT_INTERVAL,
-                       help="两条建单之间的最小间隔秒数，默认 5 秒（平台有建单并发限流，--delay 是旧叫法）")
+                       help=f"两条建单之间的最小间隔秒数，默认 {int(SUBMIT_INTERVAL)} 秒"
+                            "（--delay 是旧叫法）")
         p.add_argument("--poll", action="store_true",
                        help="退回提一条等一条：每条建单后等平台质检出结论再提下一条；默认不等，整批提完统一收口")
         p.add_argument("--no-poll", action="store_true",
@@ -1635,6 +2091,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
                            help="整批提完后等质检结论的上限秒数，默认 900")
         if name in ("submit", "fix", "audit"):
+            add_qc_args(p)
             p.add_argument("--keep-preview", action="store_true",
                            help="往平台写之前不停掉数据预览服务（默认会停：页面上是旧快照）")
             p.add_argument("--settle-interval", type=float, default=SETTLE_INTERVAL,
@@ -1662,7 +2119,8 @@ def main() -> None:
             C.die(f"{args.command} --execute 需要 --confirm {expect}")
     try:
         handlers = {"login": cmd_login, "probe": cmd_probe, "accounts": cmd_accounts,
-                    "preview": cmd_preview,
+                    "preview": cmd_preview, "qc-status": cmd_qc_status,
+                    "resume-qc": cmd_resume_qc,
                     "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix,
                     "audit": cmd_audit}
         handlers[args.command](args)
