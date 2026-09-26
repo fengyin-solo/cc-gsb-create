@@ -70,6 +70,9 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
+AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
+AUTO_RAMP_COOLDOWN_SECONDS = 600         # 升档后至少稳定这么久才允许继续升
+AUTO_PARALLEL_CEILING = 4                # auto 只探到 4；再高必须显式指定
 # 默认并发：口径与依据在 gsb_common.DEFAULT_PARALLEL。上限单独管，显式要更高才给。
 # 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
@@ -760,6 +763,8 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
                      or C.looks_like_throttle(tail))
     tool_uses = int(progress.get("tool_uses") or 0)
     exit_code = finished.get("exit_code")
+    if verdict == "t2_risk":
+        return "model", "model|t2_risk"
     # 交接网络的失败：推送预检 / 回读 / 进度里全是重试
     if verdict == "push_failed":
         return "push", f"push|{marker or 'network'}"
@@ -772,6 +777,118 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
     if verdict == "stalled" and retries >= DEFAULT_RETRY_BUDGET:
         return "infra", f"infra|stalled_retries={retries}"
     return "model", f"model|{verdict}|exit={exit_code}"
+
+
+T2_SKILL_PATH_MARKERS = (
+    ".agents/skills/",
+    "/.claude/",
+    ".codex/",
+)
+T2_SKILL_TOOL_NAMES = {"Read", "Glob", "Grep"}
+T2_MEMORY_PATTERNS = (
+    re.compile(r"我记得"),
+    re.compile(r"我知道这个项目"),
+    re.compile(r"之前(?:就)?(?:做过|见过|了解|知道)"),
+    re.compile(r"上一(?:次|轮)(?:会话|会話)"),
+    re.compile(r"来自写项目时"),
+    re.compile(r"先验知识"),
+    re.compile(r"\bprevious session\b", re.IGNORECASE),
+    re.compile(r"\bprior knowledge\b", re.IGNORECASE),
+    re.compile(r"\bas I (?:already )?(?:know|remember)\b", re.IGNORECASE),
+)
+
+
+def trace_safety_problems(trace_path: Path) -> list[dict]:
+    """读取原始轨迹，提前识别平台 T2 不可返修风险。
+
+    平台把读取 skill 包和依赖会话先验当作不可返修。等平台判 T2 时，模型轮、
+    下游录屏与提交额度都已经花掉了，所以这里在 collect 之后、commit 之前先拦。
+    """
+    problems: list[dict] = []
+    if not trace_path.exists():
+        return []
+    for line_no, raw in enumerate(
+            trace_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        message = row.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use":
+                tool = str(item.get("name") or "")
+                tool_input = item.get("input") or {}
+                target = " ".join(str(tool_input.get(key) or "") for key in
+                                  ("file_path", "path", "pattern", "command"))
+                lowered = target.lower()
+                skill_hit = next((marker for marker in T2_SKILL_PATH_MARKERS
+                                  if marker in lowered), "")
+                if tool in T2_SKILL_TOOL_NAMES and skill_hit:
+                    problems.append({
+                        "类型": "skill_read",
+                        "行": line_no,
+                        "工具": tool,
+                        "说明": f"读取了 skill / memory 路径：{target[:240]}",
+                    })
+                    continue
+                if tool == "Bash" and skill_hit and re.search(
+                        r"\b(?:cat|sed|head|tail|less|more|rg|grep|find)\b",
+                        lowered):
+                    problems.append({
+                        "类型": "skill_read",
+                        "行": line_no,
+                        "工具": tool,
+                        "说明": f"用命令读取了 skill / memory 路径：{target[:240]}",
+                    })
+                continue
+            if item.get("type") != "text":
+                continue
+            text = str(item.get("text") or "")
+            hit = next((pattern.search(text) for pattern in T2_MEMORY_PATTERNS
+                        if pattern.search(text)), None)
+            if hit:
+                problems.append({
+                    "类型": "memory_claim",
+                    "行": line_no,
+                    "说明": f"模型自述使用了本轮之外的先验知识：{text[:240]}",
+                })
+    return problems
+
+
+T2_ASSET_PATHS = (
+    Path(".agents") / "skills",
+    Path(".claude"),
+    Path(".codex"),
+    Path("CLAUDE.md"),
+)
+
+
+def t2_asset_problems(parent: Path, tasks: list[dict]) -> list[dict]:
+    """跑题前找出仓库自带的 skill / memory 入口，避免必打 T2 的轮次起跑。"""
+    problems: list[dict] = []
+    for task in tasks:
+        folder = task["子文件夹名称"]
+        paths = C.task_paths(parent, folder)
+        for key in ("originA", "originB", "workspaceA", "workspaceB"):
+            root = paths[key]
+            if not root.exists():
+                continue
+            for relative in T2_ASSET_PATHS:
+                candidate = root / relative
+                if candidate.exists():
+                    problems.append({
+                        "folder": folder,
+                        "side_root": key,
+                        "path": str(candidate),
+                        "说明": "仓库自带 skill / memory 入口；模型读取后会命中平台 T2，"
+                                "应先从基线移除或换题",
+                    })
+    return problems
 
 
 def late_infra_marker(record: dict, finished: dict, stream_path: Path,
@@ -1450,35 +1567,43 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         if not collected.get("ok"):
             record["verdict"] = "collect_failed"
         else:
-            committed = commit_side(parent, task, side, execute=True)
-            record["commit_local"] = committed
-            if not committed.get("ok"):
-                record["push"] = committed
-                if committed.get("invalid_round") == "no_changes":
-                    record["verdict"] = "no_changes"
-                    save_side_state(parent, folder, side,
-                                    {"status": "no_changes", "attempt": attempt})
-                else:
-                    # 提交本身就失败（产物过大、父提交不对、git 报错）：重推没有意义，
-                    # 归到 model 类重跑这一侧，别去走 push 重试。
-                    record["verdict"] = "commit_failed"
+            t2_problems = trace_safety_problems(side_paths(parent, folder, side)["trace"])
+            if t2_problems:
+                record["t2_safety"] = t2_problems
+                record["verdict"] = "t2_risk"
+                print(f"[{folder}-{side}] 轨迹命中 T2 风险，"
+                      f"在提交和录屏前重跑：{t2_problems[0].get('说明', '')[:160]}",
+                      flush=True)
             else:
-                # 两侧都落地以后才推：先跑完的一侧不再抢先出现在远端分支上
-                flushed = flush_task_push(parent, task, execute=True)
-                record["flush"] = flushed
-                record["pushed_sides"] = [item["side"] for item in flushed if item.get("ok")]
-                mine = next((item for item in flushed if item.get("side") == side), None)
-                record["push"] = mine if mine is not None else committed
-                if mine is None:
-                    # 对侧还在跑：这一侧已经落到本地（状态 ready），等它一起推
-                    record.update({"verdict": "ready", "ok": True,
-                                   "commit": committed.get("commit")})
-                elif mine.get("ok"):
-                    record.update({"verdict": "pushed", "ok": True,
-                                   "commit": mine.get("commit"),
-                                   "permalink": mine.get("permalink")})
+                committed = commit_side(parent, task, side, execute=True)
+                record["commit_local"] = committed
+                if not committed.get("ok"):
+                    record["push"] = committed
+                    if committed.get("invalid_round") == "no_changes":
+                        record["verdict"] = "no_changes"
+                        save_side_state(parent, folder, side,
+                                        {"status": "no_changes", "attempt": attempt})
+                    else:
+                        # 提交本身就失败（产物过大、父提交不对、git 报错）：重推没有意义，
+                        # 归到 model 类重跑这一侧，别去走 push 重试。
+                        record["verdict"] = "commit_failed"
                 else:
-                    record["verdict"] = "push_failed"
+                    # 两侧都落地以后才推：先跑完的一侧不再抢先出现在远端分支上
+                    flushed = flush_task_push(parent, task, execute=True)
+                    record["flush"] = flushed
+                    record["pushed_sides"] = [item["side"] for item in flushed if item.get("ok")]
+                    mine = next((item for item in flushed if item.get("side") == side), None)
+                    record["push"] = mine if mine is not None else committed
+                    if mine is None:
+                        # 对侧还在跑：这一侧已经落到本地（状态 ready），等它一起推
+                        record.update({"verdict": "ready", "ok": True,
+                                       "commit": committed.get("commit")})
+                    elif mine.get("ok"):
+                        record.update({"verdict": "pushed", "ok": True,
+                                       "commit": mine.get("commit"),
+                                       "permalink": mine.get("permalink")})
+                    else:
+                        record["verdict"] = "push_failed"
 
     if not record.get("ok"):
         # stream 在侧目录下，不在 task_paths 里；直接用 task_paths 取会 KeyError，
@@ -1555,8 +1680,11 @@ class DownstreamRunner:
         self.results: list[dict] = []
         self.reason_ready: list[dict] = []
         self._pushed: dict[str, set[str]] = {}
-        self._queued: set[str] = set()
-        self._queue: deque[str] = deque()
+        self._queued: set[tuple[str, str]] = set()
+        self._queue: deque[tuple[str, str]] = deque()
+        self._recorded_sides: dict[str, set[str]] = {}
+        self._facts_done: set[str] = set()
+        self._side_results: dict[tuple[str, str], dict] = {}
         # 验收队列：一侧推完就立刻按提示词对代码，必要时起服务按点验（不必等另一侧）
         self._accept_queue: deque[tuple[str, str]] = deque()
         self._accept_seen: set[tuple[str, str]] = set()
@@ -1577,28 +1705,40 @@ class DownstreamRunner:
         self._thread.join(timeout=timeout)
 
     def note_pushed(self, folder: str, side: str) -> None:
-        """记下"这一侧已经推到远端"，两侧都到齐就把这一条排进下游队列。
+        """记下这一侧已经落地，并立刻把它排进单侧下游队列。
 
         判定不只看本进程见过谁：延迟推送之下，对侧可能是**另一条命令**推上去的
         （例如上一轮只跑到一侧 ready、这次 resume 把另一侧补完），所以还要读一眼
-        state.json，否则这一条会永远排不进录屏/事实卡。
+        state.json，否则上一进程留下的 ready / pushed 侧会漏掉。
+
+        录屏与页面验收都只依赖单侧 workspace，因此一侧落地就推进；事实卡等两侧
+        录屏结论齐了再合并，避免最后一条把全部下游都卡在队尾。
         """
         with self._lock:
             self._pushed.setdefault(folder, set()).add(side)
+            self._pushed[folder].add(side)
             key = (folder, side)
             if key not in self._accept_seen:
                 self._accept_seen.add(key)
                 self._accept_queue.append(key)
-            have = set(self._pushed[folder])
+            ready_sides = set(self._pushed[folder])
             for other in C.SIDES:
-                if other in have:
+                if other in ready_sides:
                     continue
                 state = C.read_json(side_paths(self.parent, folder, other)["state"], {}) or {}
-                if state.get("status") == "pushed":
-                    have.add(other)
-            if have >= set(C.SIDES) and folder not in self._queued:
-                self._queued.add(folder)
-                self._queue.append(folder)
+                if state.get("status") in ("ready", "pushed"):
+                    ready_sides.add(other)
+                    peer = (folder, other)
+                    if peer not in self._accept_seen:
+                        self._accept_seen.add(peer)
+                        self._accept_queue.append(peer)
+                    if peer not in self._queued:
+                        self._queued.add(peer)
+                        self._queue.append(peer)
+            self._pushed[folder] = ready_sides
+            if key not in self._queued:
+                self._queued.add(key)
+                self._queue.append(key)
         self._wake.set()
 
     def _accept_loop(self) -> None:
@@ -1640,70 +1780,75 @@ class DownstreamRunner:
     def _loop(self) -> None:
         while True:
             with self._lock:
-                folder = self._queue.popleft() if self._queue else None
-            if folder is None:
+                item = self._queue.popleft() if self._queue else None
+            if item is None:
                 if self._stop.is_set():
                     return
                 self._wake.wait(5)
                 self._wake.clear()
                 continue
+            folder, side = item
             try:
-                self._process(folder)
+                self._process_side(folder, side)
+                self._finish_folder(folder)
             except Exception as exc:  # noqa: BLE001 - 下游失败不能拖垮整批
-                self.results.append({"folder": folder, "error": str(exc)[:300]})
-                print(f"[downstream] {folder} 处理失败：{str(exc)[:200]}", flush=True)
+                self.results.append({"folder": folder, "side": side, "error": str(exc)[:300]})
+                print(f"[downstream] {folder}-{side} 处理失败：{str(exc)[:200]}", flush=True)
 
-    def _process(self, folder: str) -> None:
-        import gsb_facts as FACTS
+    def _process_side(self, folder: str, side: str) -> None:
         import gsb_recorder as REC
 
         task = self.tasks[folder]
         started = time.time()
-        entry: dict = {"folder": folder, "recording": {}, "facts": ""}
-        wanted = [side for side in C.SIDES
-                  if not ((C.side_dir(self.parent, folder, side, "records")
-                           / "recording.mp4").exists() and not self.args.rerun)]
-        prepared: dict = {}
-        if wanted:
-            # setup（docker compose down -v + 重建镜像，实测一条 350 秒左右）不碰屏幕：
-            # 先让 A / B 并行准备，再一条条串行录，屏幕独占的时间只剩录终端与录页面。
+        target = C.side_dir(self.parent, folder, side, "records") / "recording.mp4"
+        if target.exists() and not self.args.rerun:
+            entry: dict = {"folder": folder, "side": side, "recording": "已有",
+                           "seconds": 0.0}
+        else:
+            entry = {"folder": folder, "side": side, "recording": {}}
+            prepared = None
             try:
                 plan = REC.load_plan(self.parent, folder)
-                if (str(plan.get("setup_cmd", "")).strip()
-                        and plan.get("prepare_parallel") is not False):
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
-                        futures = {
-                            side: pool.submit(REC.prepare_side, self.parent, task, side, plan,
-                                              setup_timeout=REC.DEFAULT_SETUP_TIMEOUT)
-                            for side in wanted}
-                        prepared = {side: future.result() for side, future in futures.items()}
-                else:
-                    prepared = {}
-            except Exception as exc:  # noqa: BLE001 - 预准备失败退回到"录制时自己准备"
-                prepared = {}
+                if str(plan.get("setup_cmd", "")).strip() and plan.get("prepare_parallel") is not False:
+                    prepared = REC.prepare_side(
+                        self.parent, task, side, plan,
+                        setup_timeout=REC.DEFAULT_SETUP_TIMEOUT)
+            except Exception as exc:  # noqa: BLE001 - 预准备失败退回录制阶段自己准备
                 entry["prepare_error"] = str(exc)[:200]
-                print(f"[downstream] {folder} 预准备跳过：{str(exc)[:160]}", flush=True)
-        for side in C.SIDES:
-            target = C.side_dir(self.parent, folder, side, "records") / "recording.mp4"
-            if target.exists() and not self.args.rerun:
-                entry["recording"][side] = "已有"
-                continue
+                print(f"[downstream] {folder}-{side} 预准备跳过：{str(exc)[:160]}", flush=True)
             try:
                 info = REC.record_side(self.parent, task, side, execute=True,
-                                       prepared=prepared.get(side))
-                entry["recording"][side] = {
+                                       prepared=prepared)
+                entry["recording"] = {
                     "ok": bool(info.get("recording")),
                     "duration": (info.get("recording") or {}).get("duration"),
                     "size_ok": info.get("size_ok"),
                     "page_error": info.get("page_error", ""),
                 }
-            except Exception as exc:  # noqa: BLE001 - 这一侧录屏失败不影响下一侧
-                entry["recording"][side] = f"failed: {str(exc)[:200]}"
+            except Exception as exc:  # noqa: BLE001 - 一侧录屏失败不拖累另一侧
+                entry["recording"] = f"failed: {str(exc)[:200]}"
                 # 录屏失败只留 attempt，不覆盖已有的合格 recording.json 与 mp4
                 REC.note_failed_attempt(self.parent, folder, side, str(exc))
                 print(f"[downstream] {folder}-{side} 录屏失败：{str(exc)[:160]}", flush=True)
+            entry["seconds"] = round(time.time() - started, 1)
+        with self._lock:
+            self._side_results[(folder, side)] = entry
+            self._recorded_sides.setdefault(folder, set()).add(side)
+        print(f"[downstream] {folder}-{side} 完成：{entry.get('recording')}", flush=True)
+
+    def _finish_folder(self, folder: str) -> None:
+        import gsb_facts as FACTS
+
+        with self._lock:
+            recorded = set(self._recorded_sides.get(folder) or set())
+            if folder in self._facts_done or recorded < set(C.SIDES):
+                return
+        task = self.tasks[folder]
+        started = time.time()
+        entry: dict = {"folder": folder, "recording": {}, "facts": ""}
+        for side in C.SIDES:
+            side_entry = self._side_results.get((folder, side), {})
+            entry["recording"][side] = side_entry.get("recording", "missing")
         try:
             facts = FACTS.build_facts(self.parent, task)
             C.write_json(C.task_paths(self.parent, folder)["verify"] / "round-1.facts.json", facts)
@@ -1722,7 +1867,9 @@ class DownstreamRunner:
         except Exception as exc:  # noqa: BLE001 - 写表失败不能拖垮这一条的下游
             entry["result_row"] = f"failed: {str(exc)[:160]}"
         entry["seconds"] = round(time.time() - started, 1)
-        self.results.append(entry)
+        with self._lock:
+            self._facts_done.add(folder)
+            self.results.append(entry)
         print(f"[downstream] {folder} 完成：{entry['recording']} {entry['facts']}", flush=True)
 
     def _write_reason_todo(self) -> None:
@@ -1758,7 +1905,8 @@ class GatewayPressure:
 
     def __init__(self, parent: Path, parallel: int, *,
                  shared_path: Path | None = None,
-                 machine_parallel: int | None = None) -> None:
+                 machine_parallel: int | None = None,
+                 auto_parallel: bool = False) -> None:
         self.path = pressure_path(parent)
         self._shared_warned = False
         self.shared_path = (Path(shared_path) if shared_path is not None
@@ -1773,6 +1921,10 @@ class GatewayPressure:
             if stored:
                 stored = {**stored, "migrated_from": str(self.path)}
         self.cli_base = max(1, int(parallel or 1))
+        self.auto_parallel = bool(auto_parallel)
+        self.auto_floor = self.cli_base
+        self.auto_ceiling = min(GATEWAY_CONCURRENCY_CEILING, AUTO_PARALLEL_CEILING) \
+            if self.auto_parallel else self.cli_base
         if machine_parallel:
             C.write_machine_parallel(int(machine_parallel), note="由 --machine-parallel 写入")
         policy = C.read_machine_parallel()
@@ -1785,10 +1937,14 @@ class GatewayPressure:
             self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
         else:
             self.base = max(1, int(stored.get("base_parallel") or self.cli_base))
+        if self.auto_parallel:
+            self.base = max(self.auto_floor, min(self.base, self.auto_ceiling))
         self.level = int(stored.get("level") or 0)
         self.level = max(0, min(self.level, len(PRESSURE_STEPS) - 1))
         self.last_throttle = float(stored.get("last_throttle") or 0.0)
         self.throttle_hits = int(stored.get("throttle_hits") or 0)
+        self.successes = int(stored.get("successes") or 0)
+        self.last_ramp = float(stored.get("last_ramp") or 0.0)
         self.limit = stored.get("limit")
         self.last_source = stored.get("last_source") or ""
         hits = stored.get("hits_by_source")
@@ -1815,6 +1971,11 @@ class GatewayPressure:
             "last_source": self.last_source, "hits_by_source": dict(self.hits_by_source),
             "shared_path": str(self.shared_path),
             "policy_parallel": self.policy_parallel,
+            "auto_parallel": self.auto_parallel,
+            "auto_floor": self.auto_floor if self.auto_parallel else None,
+            "auto_ceiling": self.auto_ceiling if self.auto_parallel else None,
+            "successes": self.successes,
+            "last_ramp": round(self.last_ramp, 1) if self.last_ramp else 0,
         }
         if self.migrated_from:
             payload["migrated_from"] = self.migrated_from
@@ -1843,15 +2004,36 @@ class GatewayPressure:
     def throttle(self, *, limit: int | None = None, source: str = "throttle") -> dict:
         """撞限流/网关压力：记一笔并把并发降一档。"""
         self.throttle_hits += 1
+        self.successes = 0
         self.last_source = source
         self.hits_by_source[source] = int(self.hits_by_source.get(source) or 0) + 1
         self.last_throttle = time.time()
         if limit:
             self.limit = int(limit)
-        if self.level < len(PRESSURE_STEPS) - 1:
+        if self.auto_parallel and self.base > self.auto_floor:
+            self.base = max(self.auto_floor, self.base - 1)
+            self.level = 0
+        elif self.level < len(PRESSURE_STEPS) - 1:
             self.level += 1
         self.save()
         return self.snapshot()
+
+    def note_success(self) -> dict | None:
+        """记录一次成功；auto 模式连续稳定后才向上探一档。"""
+        if not self.auto_parallel or self.level > 0:
+            return None
+        now = time.time()
+        self.successes += 1
+        if (self.base < self.auto_ceiling
+                and self.successes >= AUTO_RAMP_SUCCESSES
+                and now - max(self.last_throttle, self.last_ramp) >= AUTO_RAMP_COOLDOWN_SECONDS):
+            self.base += 1
+            self.successes = 0
+            self.last_ramp = now
+            self.save()
+            return self.snapshot()
+        self.save()
+        return None
 
     def relax(self) -> bool:
         """安静够久就把并发放回一档，返回档位有没有变。"""
@@ -1884,7 +2066,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     pause = {"active": False, "until": 0.0, "last_probe": 0.0, "disabled": False,
              "cause": "", "ok_streak": 0}
     pressure = GatewayPressure(parent, args.parallel,
-                               machine_parallel=getattr(args, "machine_parallel", 0) or None)
+                               machine_parallel=getattr(args, "machine_parallel", 0) or None,
+                               auto_parallel=bool(getattr(args, "auto_parallel", False)))
     # 队列项：(任务, 侧, 第几轮, 模式, 最早可起跑时间)；最后一项给退避重排用
     queue: deque[tuple[dict, str, int, str, float]] = deque(
         (task, side, 1, "run", 0.0) for task, side in units)
@@ -2067,6 +2250,12 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
 
                 if record.get("ok"):
                     results[key] = record
+                    note_success = getattr(pressure, "note_success", None)
+                    if callable(note_success):
+                        ramp = note_success()
+                        if ramp:
+                            print(f"[parallel] 连续稳定，自动升档到 {ramp['parallel']}"
+                                  f"（基准 {ramp['base_parallel']}）", flush=True)
                     # 一次收尾会把两侧一起推（自己 + 刚落地的对侧）：对侧那条推送失败时
                     # record 是别人的、ok 仍是 True，不在这里补排队，对侧就永远停在 ready
                     # （2026-09-23 实测：B 的 push 撞上 github TLS 抖动，之后没人再碰它，
@@ -2178,7 +2367,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         # 或者上一次推送撞上网络失败；这里把"两侧都 ready"的条目补推掉，
         # 不让它们一直挂在本地等。
         try:
-            for task in tasks:
+            for task in tasks_by_folder.values():
                 for item in flush_task_push(parent, task, execute=True):
                     print(f"[{task['子文件夹名称']}-{item.get('side')}] 收尾补推 "
                           f"{'成功' if item.get('ok') else '失败'}", flush=True)
@@ -2241,6 +2430,18 @@ def cmd_run(args) -> None:
         C.print_json({"parent": str(parent), "units": 0, "already_pushed": already,
                       "note": "范围内两侧都已经推送过了；要重跑加 --rerun"})
         return
+    t2_assets = t2_asset_problems(parent, tasks)
+    C.write_json(parent / "runs" / "preflight-t2.json", {
+        "updated_at": C.now_iso(),
+        "problems": t2_assets,
+        "allow_t2_assets": bool(getattr(args, "allow_t2_assets", False)),
+    })
+    if t2_assets and not getattr(args, "allow_t2_assets", False):
+        sample = "；".join(
+            f"{item['folder']} {item['side_root']} {item['path']}" for item in t2_assets[:5])
+        C.die(f"跑前 T2 检查拦下 {len(t2_assets)} 处 skill / memory 资产：{sample}。"
+              "这些轮次即使跑完也会被平台判不可返修；先从基线移除，"
+              "确认要冒险跑再加 --allow-t2-assets")
     budget_warnings = warn_budget_overrides(args)
     preflight = {"ok": True, "skipped": True} if args.skip_preflight else preflight_gateway(args)
     if preflight.get("rate_limited"):
@@ -2462,8 +2663,14 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--machine-parallel", type=int, default=0,
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份，不再由各项目自己定 5/6）")
+        p.add_argument("--auto-parallel", action="store_true", default=True,
+                       help="从稳定档起跑，连续成功后最高探到 4；撞限流立即回落（默认开）")
+        p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
+                       help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")
+        p.add_argument("--allow-t2-assets", action="store_true",
+                       help="明知仓库自带 skill / memory 仍继续跑；只用于排查，不用于生产")
         p.add_argument("--execute", action="store_true")
         p.add_argument("--confirm", default="")
         p.add_argument("--detach", action="store_true")

@@ -11,7 +11,7 @@
 
 并发怎么分（2026-09-21 起）：
 
-1. `--parallel` 是**整个批次共享**的网关额度（默认 6，provider 那边这台机器就这么多）；
+1. `--parallel` 是**整个批次共享**的网关额度（默认 2，auto 连续稳定后最高探到 4）；
 2. 项目之间默认**按额度叠着跑**：下一个项目在还有剩余额度时就起，
    每个项目的额度 = 剩余额度 - 在跑项目已经可能占用的部分；
 3. 在跑项目的"可能占用"按 `min(它拿到的额度, 它还剩多少侧)` 算——只剩 1 侧在重试的
@@ -27,7 +27,7 @@
   python3 scripts/gsb_batch.py status --root <父级目录>
   python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
-      --parallel 6 --execute --confirm BATCH         # 加 --detach 后台跑
+      --parallel 2 --execute --confirm BATCH         # 加 --detach 后台跑
 
 每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
 
@@ -242,6 +242,8 @@ def run_project(project: Path, args, numbers: list[int] | None,
     # 批次的 --parallel 就是这台机器的整机额度：显式告诉子进程，
     # 免得第一个起来的项目拿自己那份较小的份额（例如 3）把整机基准写小。
     cmd += ["--machine-parallel", str(args.parallel)]
+    cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
+               else "--no-auto-parallel")
     for key in SUP.BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:
@@ -295,6 +297,8 @@ def spawn_project(project: Path, args, numbers: list[int] | None, share: int,
             "--max-stall-rounds", str(args.max_stall_rounds)]
     # 份额是本项目自己的上限，整机额度由批次统一给（见 spawn_project 的说明）
     cmd += ["--machine-parallel", str(args.parallel)]
+    cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
+               else "--no-auto-parallel")
     for key in SUP.BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:
@@ -592,6 +596,8 @@ def cmd_run(args) -> None:
                 "--max-stall-rounds", str(args.max_stall_rounds),
                 "--wait-live-minutes", str(args.wait_live_minutes),
                 "--gap-seconds", str(args.gap_seconds)]
+        argv.append("--auto-parallel" if getattr(args, "auto_parallel", True)
+                    else "--no-auto-parallel")
         if args.range:
             argv += ["--range", args.range]
         if args.range_map:
@@ -643,6 +649,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "status":
             continue
         p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
+        p.add_argument("--auto-parallel", action="store_true", default=True,
+                       help="从稳定档起跑，连续成功后最高探到 4（默认开）")
+        p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
+                       help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--no-overlap", action="store_true",
                        help="回到老口径：一个项目整条走完再起下一个（默认是共享额度叠着跑）")
         p.add_argument("--poll-seconds", type=float, default=15,

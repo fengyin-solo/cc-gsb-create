@@ -261,8 +261,8 @@ def test_skill_documents_batch_entry_point() -> None:
 
 
 def test_claude_parallel_defaults_follow_measured_capacity() -> None:
-    """批次的默认额度跟常量走（2026-09-21 定为 6），别各写一份。"""
-    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == C.DEFAULT_PARALLEL == 6
+    """批次的默认额度跟稳定档常量走，别各写一份。"""
+    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == C.DEFAULT_PARALLEL == 2
     assert SUP.build_parser().parse_args(["--parent", "."]).parallel == C.DEFAULT_PARALLEL
 
 

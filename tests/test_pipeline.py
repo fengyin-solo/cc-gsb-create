@@ -112,6 +112,47 @@ def test_good_reason_passes() -> None:
     assert R.check_one(GOOD_REASON, "A 更好") == []
 
 
+def test_process_coverage_requires_both_sides_and_impact() -> None:
+    """G5 从提示改成硬闸门：两侧过程与至少一处后果都要能看见。"""
+    missing_side = "A 改了 TaskCard.vue，页面刷新后逾期标记保持一致；B 主要整理了说明。"
+    missing_impact = "A 改了 TaskCard.vue；B 改了 store/items.ts。整体上 A 更好。"
+
+    assert any("B 侧缺少过程" in item for item in R.process_coverage_problems(missing_side))
+    assert any("缺少客观后果" in item for item in R.process_coverage_problems(missing_impact))
+
+
+def test_process_issue_must_come_from_real_failure_and_be_mentioned() -> None:
+    """实际有验证失败或返工时，过程句必须写出来，不能只写静态产物差异。"""
+    facts = {
+        "A": {"trace_summary": {
+            "commands": [
+                {"command": "pytest tests/test_api.py", "exit_code": 1, "is_error": True},
+                {"command": "pytest tests/test_api.py", "exit_code": 0, "is_error": False},
+            ],
+            "failures": [],
+            "edits": [],
+        }},
+        "B": {"trace_summary": {"commands": [], "failures": [], "edits": []}},
+    }
+    missing = "A 把接口补上了，用户可以重新提交；B 保留了旧行为。整体上 A 更好。"
+    written = "A 先跑 pytest 时报错退出，补上接口后再次运行才通过，用户可以重新提交；B 保留了旧行为。"
+
+    assert any("验证首次失败" in item for item in
+               R.process_issue_omission_problems(missing, facts))
+    assert R.process_issue_omission_problems(written, facts) == []
+
+
+def test_reason_blocks_process_analysis_and_log_language() -> None:
+    """过程事实可以写，但不能暴露成对轨迹、日志或执行记录的分析。"""
+    bad = GOOD_REASON.replace(
+        "另外 A 在收尾时补跑了前端构建，B 全程只读了文件没有跑过任何校验，",
+        "根据执行记录分析，A 在收尾时补跑了前端构建，B 全程只读了文件，",
+    )
+    problems = R.check_one(bad, "A 更好")
+
+    assert any("分析运行记录" in item or "复述运行记录" in item for item in problems)
+
+
 def test_reason_blocks_symbols_and_template_words() -> None:
     bad = GOOD_REASON.replace("A 更好。", "首先，A 更好。").replace("不足是", "不足是“")
     problems = R.check_one(bad, "A 更好")
@@ -214,7 +255,7 @@ def test_reason_accepts_plain_spoken_tone() -> None:
         "新按钮露在外面，点开就能存书签。B 没管这块，工具条还在原位，"
         "新加的按钮整个压在数据名底下，点下去没有反应，后面的导入导出也就用不上。"
         "A 另外给存储和状态各补了测试，还把用法写进用户手册。B 没有测试，"
-        "改动集中在组件与存储层，改动面更小。过程上 A 在补测试时撞到过一次类型报错，"
+            "改动集中在组件与存储层，改动面更小。A 在补测试时撞到过一次类型报错，"
         "那条命令报错退出，后来自己改好了。B 有一次列目录的命令报错，"
         "也有几次卡在找不到待替换的字符串。"
         "功能和代码量两边差不多，但入口被挡住就等于不可用，所以选 A。"
@@ -696,6 +737,36 @@ def test_trace_literal_prompt_reads_first_user_message(tmp_path: Path) -> None:
     assert RUN.trace_literal_prompt(tmp_path / "missing.jsonl") == ""
 
 
+def test_trace_safety_blocks_skill_reads_and_memory_claims(tmp_path: Path) -> None:
+    """平台 T2 不可返修，轨迹收完就要拦住 skill 读取和先验自述。"""
+    trace = tmp_path / "round-1.jsonl"
+    rows = [
+        {"message": {"content": [{"type": "tool_use", "name": "Read",
+                                  "input": {"file_path": "/workspace/.agents/skills/frontend/SKILL.md"}}]}},
+        {"message": {"content": [{"type": "text",
+                                  "text": "我记得之前在上一轮会话里处理过这个项目。"}]}},
+    ]
+    trace.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+                     encoding="utf-8")
+
+    problems = RUN.trace_safety_problems(trace)
+
+    assert {item["类型"] for item in problems} == {"skill_read", "memory_claim"}
+
+
+def test_t2_asset_preflight_finds_skill_directories(tmp_path: Path) -> None:
+    """仓库自带 skill 目录会在起跑前被拦下，避免整轮跑完拿 T2。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    dangerous = parent / "t1" / "originA" / ".agents" / "skills" / "frontend"
+    dangerous.mkdir(parents=True)
+    (dangerous / "SKILL.md").write_text("skill", encoding="utf-8")
+
+    problems = RUN.t2_asset_problems(parent, tasks)
+
+    assert any(item["folder"] == "t1" and item["side_root"] == "originA"
+               for item in problems)
+
+
 def test_normalize_remote_keeps_repo_names_ending_in_git_chars() -> None:
     # rstrip('.git') 会把这些名字截断，归一化必须按后缀剥
     assert C.normalize_remote("https://github.com/a/bit.git") == "https://github.com/a/bit"
@@ -1047,6 +1118,20 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
     assert pressure.parallel == 6
     # 档位落盘，换进程不会又拉满
     assert RUN.pressure_path(parent).exists()
+
+
+def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
+    """auto 模式从 2 起跑，连续成功后升到 3，撞限流立刻回稳定档。"""
+    pressure = RUN.GatewayPressure(tmp_path, 2, auto_parallel=True)
+    pressure.last_throttle = 0
+    pressure.last_ramp = 0
+
+    for _ in range(RUN.AUTO_RAMP_SUCCESSES):
+        pressure.note_success()
+
+    assert pressure.base == 3 and pressure.parallel == 3
+    pressure.throttle(source="test")
+    assert pressure.base == 2 and pressure.parallel == 2
 
 
 def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
@@ -1772,6 +1857,28 @@ def test_record_category_splits_fixable_and_not() -> None:
     assert SUB.rule_codes(rec(qc_hit_rule="G12")) == ["G12"]
 
 
+def test_platform_dedup_blocks_g10_and_skips_same_sessions() -> None:
+    """提交前要和平台既有数据比，不能只比当前工作簿。"""
+    reason = (
+        "A 在 store/items.ts 里统一保存筛选条件，页面重新进入后从同一处恢复；"
+        "B 把筛选散落在 ItemList.vue 与 ItemDetail.vue，返回列表时第二份状态会覆盖第一份，"
+        "用户可以连续筛选两次来复现结果不一致。B 的构建通过，A 也通过，整体上 A 更好。"
+    )
+    row = {"编号": 2, "A-SessionID": "new-a", "B-SessionID": "new-b",
+           "GSB 理由": reason, "User Prompt": "", "A-完整性描述": "", "B-完整性描述": ""}
+    existing = [{
+        "id": 99, "repo_id": "owner/repo", "status": "QC_PASSED",
+        "a_session_id": "old-a", "b_session_id": "old-b",
+        "gsb_reason": reason, "user_prompt": "",
+        "a_desc_delivery": "", "b_desc_delivery": "",
+    }]
+    same_session = [{**existing[0], "a_session_id": "new-a", "b_session_id": "new-b"}]
+
+    problems = SUB.platform_similarity_problems(row, existing)
+    assert any("规则 G10" in item and "#99" in item for item in problems)
+    assert SUB.platform_similarity_problems(row, same_session) == []
+
+
 def test_repair_route_splits_coverage_from_trajectory() -> None:
     """G5 先原样重提（同文案会被平台翻转），G6 必须改写（同文案连提 4 次全挂）。"""
     cover = {"status": "PENDING_FIX", "qc_hit_rule": "G5",
@@ -2236,8 +2343,8 @@ def test_docker_probes_have_timeouts(monkeypatch) -> None:
     assert seen and all(value for value in seen)
 
 
-def test_downstream_waits_for_both_sides_then_records(tmp_path: Path, monkeypatch) -> None:
-    """两侧都推送成功才进下游：录屏 → 事实卡 → 待写清单。"""
+def test_downstream_records_side_before_peer_is_ready(tmp_path: Path, monkeypatch) -> None:
+    """单侧落地就录屏，事实卡等两侧结论齐了再合并。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
     recorded: list[tuple[str, str]] = []
 
@@ -2250,9 +2357,12 @@ def test_downstream_waits_for_both_sides_then_records(tmp_path: Path, monkeypatc
     runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args(rerun=False))
     runner.start()
     try:
-        runner.note_pushed("t1", "A")          # 只有一侧，先不动
-        time.sleep(0.3)
-        assert recorded == []
+        runner.note_pushed("t1", "A")
+        deadline = time.time() + 5
+        while recorded != [("t1", "A")] and time.time() < deadline:
+            time.sleep(0.05)
+        assert recorded == [("t1", "A")]
+        assert not runner.results
         runner.note_pushed("t1", "B")
         deadline = time.time() + 5
         while not runner.results and time.time() < deadline:
@@ -3253,15 +3363,10 @@ def test_claude_slots_bound_concurrency() -> None:
     assert slots.try_acquire() is True
 
 
-def test_runner_parallel_default_is_six() -> None:
-    """默认并发 6（2026-09-21 用户指定；此前按实测稳定档定的是 2）。
-
-    实测容量见 references/run-and-retry.md：1-2 路稳、3 路起抖、4 路以上掉一半，
-    所以跑满 6 路时看到降档与 stalled/timeout 变多是预期，靠降档梯子往回收。
-    上限与默认同为 6，显式要更低用 `--parallel N` / `--machine-parallel N`。
-    """
+def test_runner_parallel_default_is_two() -> None:
+    """默认并发回到实测稳定档 2；上限仍保留 6，需要时显式调高。"""
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
-    assert args.parallel == 6 == C.DEFAULT_PARALLEL
+    assert args.parallel == 2 == C.DEFAULT_PARALLEL
     assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
 
 
@@ -3442,14 +3547,15 @@ def test_commit_failure_reruns_model_instead_of_retrying_push() -> None:
 
 
 def test_note_pushed_counts_peer_already_pushed_on_disk(tmp_path: Path) -> None:
-    """对侧是早先（别的进程）推上去的，也要能凑齐两侧排进下游队列。"""
+    """对侧是早先（别的进程）推上去的，也要补进单侧下游队列。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
     C.write_json(parent / "t1" / "runs" / "B" / "state.json", {"status": "pushed"})
     runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args())
 
     runner.note_pushed("t1", "A")
 
-    assert "t1" in runner._queued
+    assert ("t1", "A") in runner._queued
+    assert ("t1", "B") in runner._queued
 
 
 def test_run_attempt_returns_slot_before_push(tmp_path: Path, monkeypatch) -> None:
@@ -4100,6 +4206,23 @@ def test_integrity_runtime_failure_caps_score_at_three() -> None:
         "failures": [],
     }}}
     assert INTEG.build_failure(chained_unknown, "A")["failed"] is False
+
+
+def test_integrity_build_uses_last_npm_prefix_attempt() -> None:
+    """根目录裸 npm run build 失败后，最终在前端目录构建通过不应判失败。"""
+    facts = {"A": {"trace_summary": {
+        "commands": [
+            {"tool_use_id": "build-root", "kind": "build",
+             "command": "npm run build", "is_error": True, "exit_code": 254},
+            {"tool_use_id": "build-frontend",
+             "command": "npm --prefix /workspace/frontend run build",
+             "is_error": False, "exit_code": 0},
+        ],
+        "failures": [],
+    }}}
+    result = INTEG.build_failure(facts, "A")
+    assert result["failed"] is False
+    assert result["command"] == "npm --prefix /workspace/frontend run build"
 
 
 def test_integrity_missing_requirement_caps_score_at_three() -> None:

@@ -181,7 +181,8 @@ GAP_MARKER_PHRASES = [
 # 2026-09-25：启动失败或页面空白时，前半句不能再写功能已经可用。
 STARTUP_FAILURE_FIELDS = ("startup_failed", "page_error")
 BUILD_COMMAND_RE = re.compile(
-    r"npm run build|vite build|next build|go build|cargo build|\bmake\b", re.IGNORECASE)
+    r"npm(?:\s+--prefix\s+\S+)?\s+run\s+build|vite build|next build|go build|cargo build|\bmake\b",
+    re.IGNORECASE)
 BUILD_FAILURE_RE = re.compile(
     r"Cannot find native bind|ERR_MODULE_NOT_FOUND|Could not resolve|"
     r"Failed to resolve|Rollup failed|error during build|build failed|"

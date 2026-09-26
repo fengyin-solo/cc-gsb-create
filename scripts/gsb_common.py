@@ -38,13 +38,11 @@ DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
 # 模型并发默认值：跑 2 路。
 #
-# 2026-09-21 定为 6（用户指定；此前按两次阶梯压测定的是 2）。压测口径与实测数字保留在
-# references/run-and-retry.md 的「实测容量」一节：1 路与 2 路全过；3 路开始抖（同一档位
-# 复测有时全过、有时掉三分之一）；4 路以上掉一半到四分之三。失败形态是 5.0 秒 SSL
-# 连接被掐断或长时间挂起，都不是 429 报文。网关是共享模型组、容量随时间漂移，所以
-# 跑满 6 路时看到限流降档、stalled/timeout 变多属于预期：降档梯子会自动往回收，
-# 但那种情况下的有效率会比 1-2 路低。上限另由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
-DEFAULT_PARALLEL = 6
+# 2026-09-21 的阶梯压测结论仍是 1-2 路稳定、3 路起抖、4 路以上掉一半到四分之三。
+# 虽然当天用户把默认临时定为 6，但后面批次持续出现 throttle、stalled 和整侧重跑，
+# 实际墙钟反而变长。这里把默认收回稳定档；确认真实额度有余量时，再显式传更高的
+# --parallel / --machine-parallel。实际上限仍由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
+DEFAULT_PARALLEL = 2
 
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
 # 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。

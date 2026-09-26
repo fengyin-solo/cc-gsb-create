@@ -48,6 +48,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -905,6 +906,144 @@ def platform_records(api: Api, page_size: int = 100) -> list[dict]:
         page += 1
 
 
+PLATFORM_INDEX_VERSION = 1
+PLATFORM_INDEX_TTL_SECONDS = 6 * 3600
+
+
+def platform_index_path(username: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(username or "account"))
+    return submit_runtime_dir() / f"platform-index-{safe}.json"
+
+
+def _index_entry(record: dict, detail: dict | None = None) -> dict:
+    data = detail or record or {}
+    return {
+        "id": data.get("id") or record.get("id"),
+        "repo_id": data.get("repo_id") or record.get("repo_id"),
+        "question_type": data.get("question_type") or record.get("question_type"),
+        "status": data.get("status") or record.get("status"),
+        "current_version": data.get("current_version") or record.get("current_version") or 1,
+        "a_session_id": str(data.get("a_session_id") or ""),
+        "b_session_id": str(data.get("b_session_id") or ""),
+        "user_prompt": str(data.get("user_prompt") or ""),
+        "gsb_reason": str(data.get("gsb_reason") or ""),
+        "a_desc_delivery": str(data.get("a_desc_delivery") or ""),
+        "b_desc_delivery": str(data.get("b_desc_delivery") or ""),
+        "submitted_at": str(data.get("submitted_at") or record.get("submitted_at") or ""),
+        "fetched_at": C.now_iso(),
+    }
+
+
+def refresh_platform_text_index(api: Api, username: str, *,
+                                force: bool = False,
+                                ttl: float = PLATFORM_INDEX_TTL_SECONDS) -> tuple[list[dict], dict]:
+    """缓存当前账号已交付/在途记录文本，供提交前 G10/G12 预检。
+
+    首次会逐条拉详情，之后只在 current_version 变化时刷新单条；这样既能看到平台
+    既有数据，又不会每次 preview / submit 都把整账号重新抓一遍。
+    """
+    path = platform_index_path(username)
+    cached = C.read_json(path, {}) or {}
+    now = time.time()
+    age = now - float(cached.get("fetched_at") or 0)
+    if not force and cached.get("version") == PLATFORM_INDEX_VERSION and age < max(0, ttl):
+        return list(cached.get("items") or []), {
+            "cache": "hit", "path": str(path), "records": len(cached.get("items") or []),
+            "age_seconds": round(age, 1),
+        }
+
+    records = platform_records(api)
+    previous = {str(item.get("id")): item for item in cached.get("items") or []}
+    items: list[dict] = []
+    refreshed = 0
+    reused = 0
+    failed = 0
+    for record in records:
+        record_id = str(record.get("id") or "")
+        old = previous.get(record_id)
+        same_version = (
+            old
+            and str(old.get("current_version") or "") == str(record.get("current_version") or "")
+            and str(old.get("status") or "") == str(record.get("status") or "")
+        )
+        if same_version:
+            items.append(old)
+            reused += 1
+            continue
+        status, detail = api.request("GET", f"{COLLECTION_PATH}/{record.get('id')}")
+        if status == 200 and isinstance(detail, dict):
+            items.append(_index_entry(record, detail))
+            refreshed += 1
+        elif old:
+            items.append(old)
+            failed += 1
+        else:
+            items.append(_index_entry(record))
+            failed += 1
+    payload = {
+        "version": PLATFORM_INDEX_VERSION,
+        "username": username,
+        "fetched_at": now,
+        "items": items,
+    }
+    C.write_json(path, payload)
+    return items, {
+        "cache": "refresh", "path": str(path), "records": len(items),
+        "refreshed": refreshed, "reused": reused, "failed": failed,
+    }
+
+
+def _text_similarity(left: str, right: str) -> tuple[float, int, str]:
+    a, b = str(left or ""), str(right or "")
+    if not a or not b:
+        return 0.0, 0, ""
+    matcher = SequenceMatcher(None, a, b)
+    match = matcher.find_longest_match()
+    block = a[match.a:match.a + match.size]
+    return matcher.ratio(), match.size, block
+
+
+def _han_count(text: str) -> int:
+    return sum(1 for char in str(text or "") if "\u4e00" <= char <= "\u9fff")
+
+
+def platform_similarity_problems(row: dict, index: list[dict]) -> list[str]:
+    """把新行和平台既有记录比对，提前发现规则 A / G10 / G12 的高风险文本。"""
+    problems: list[str] = []
+    sessions = (
+        str(row.get("A-SessionID") or ""),
+        str(row.get("B-SessionID") or ""),
+    )
+    fields = (
+        ("User Prompt", "User Prompt", 0.45, 12, 8, "规则 A / C"),
+        ("GSB 理由", "gsb_reason", 0.10, 16, 8, "规则 G10"),
+        ("A-完整性描述", "a_desc_delivery", 0.18, 16, 6, "规则 G12"),
+        ("B-完整性描述", "b_desc_delivery", 0.18, 16, 6, "规则 G12"),
+    )
+    for local_key, remote_key, ratio_limit, block_limit, han_limit, rule in fields:
+        text = str(row.get(local_key) or "")
+        if not text:
+            continue
+        best: tuple[float, int, str, dict] | None = None
+        for ref in index:
+            if (str(ref.get("a_session_id") or ""), str(ref.get("b_session_id") or "")) == sessions:
+                continue
+            ratio, block_len, block = _text_similarity(text, str(ref.get(remote_key) or ""))
+            if block_len < block_limit or _han_count(block) < han_limit:
+                continue
+            if ratio < ratio_limit:
+                continue
+            if best is None or ratio > best[0] or (ratio == best[0] and block_len > best[1]):
+                best = (ratio, block_len, block, ref)
+        if best:
+            ratio, block_len, block, ref = best
+            problems.append(
+                f"{rule} 风险：{local_key} 与平台记录 #{ref.get('id')} "
+                f"相似度 {ratio:.1%}，公共块「{block[:32]}」；先按这一条自己的产物重写"
+            )
+    return problems
+
+
 def record_key(record: dict) -> tuple[str, str]:
     return str(record.get("a_session_id") or ""), str(record.get("b_session_id") or "")
 
@@ -1134,6 +1273,18 @@ def cmd_probe(args) -> None:
     })
 
 
+def cmd_dedup_index(args) -> None:
+    api, _ = connect()
+    account = active_account_name()
+    items, meta = refresh_platform_text_index(api, account, force=args.refresh)
+    C.print_json({
+        "account": account,
+        "index": meta,
+        "sample": [{"id": item.get("id"), "repo_id": item.get("repo_id"),
+                    "status": item.get("status")} for item in items[:10]],
+    })
+
+
 def select_rows(parent: Path, args) -> list[dict]:
     numbers = C.parse_range(args.range) if args.range else None
     rows = R.load_rows(parent)
@@ -1163,6 +1314,11 @@ def cmd_preview(args) -> None:
     fields = schema.get("fields", [])
     existing = platform_records(api)
     keys = {record_key(r) for r in existing if any(record_key(r))}
+    platform_index: list[dict] = []
+    platform_index_meta: dict = {"cache": "skipped", "records": 0}
+    if not getattr(args, "skip_platform_dedup", False):
+        platform_index, platform_index_meta = refresh_platform_text_index(
+            api, active_account_name())
     rows = select_rows(parent, args)
     batch_same, batch_same_warnings = same_batch_gate(parent, rows)
     report = []
@@ -1179,6 +1335,7 @@ def cmd_preview(args) -> None:
             record_problems.append(f"本地已记提交状态: {local_status(row)}")
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
             record_problems.append("平台上已有同 Session 的记录")
+        record_problems.extend(platform_similarity_problems(row, platform_index))
         report.append({
             "编号": number,
             "子文件夹名称": row.get("子文件夹名称"),
@@ -1192,6 +1349,7 @@ def cmd_preview(args) -> None:
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "schema_fingerprint": schema.get("fingerprint"),
                   "platform_records": len(existing),
+                  "platform_index": platform_index_meta,
                   "批级问题": batch_same, "批级提示": batch_same_warnings,
                   "rows": report})
 
@@ -1604,6 +1762,10 @@ def _cmd_submit(args, account: str) -> None:
         keys = {record_key(r) for r in existing if any(record_key(r))}
     else:
         existing, keys = [], set()
+    platform_index: list[dict] = []
+    platform_index_meta: dict = {"cache": "skipped", "records": 0}
+    if not getattr(args, "skip_platform_dedup", False):
+        platform_index, platform_index_meta = refresh_platform_text_index(api, account)
 
     # 默认不等质检：先探路，再按节拍一条接一条往下提，整批提完才统一看结论。
     # 只有显式 --poll 才退回"提一条等一条"的旧口径。
@@ -1615,7 +1777,11 @@ def _cmd_submit(args, account: str) -> None:
             continue
         data, payload_problems, _ = build_payload(row, fields)
         # 提交前再过一遍本地闸门：风格、事实卡过期、与证据核对、数字出处
-        gate_problems = R.validate_row(parent, row) + payload_problems
+        gate_problems = (
+            R.validate_row(parent, row)
+            + payload_problems
+            + platform_similarity_problems(row, platform_index)
+        )
         if gate_problems:
             results.append({"编号": row.get("编号"), "ok": False,
                             "skipped": "本地闸门没过，先修再提交",
@@ -1647,6 +1813,7 @@ def _cmd_submit(args, account: str) -> None:
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "interval": getattr(args, "interval", SUBMIT_INTERVAL),
                   "预览服务": preview_stop,
+                  "平台索引": platform_index_meta,
                   "will_submit": [r.get("编号") for r in results if r.get("ok") and not r.get("skipped") and not r.get("dry_run")],
                   "dry_run_rows": [r.get("编号") for r in results if r.get("dry_run")],
                   "skipped": [r for r in results if r.get("skipped")],
@@ -2057,6 +2224,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("login")
     sub.add_parser("probe")
+    dedup_index = sub.add_parser("dedup-index")
+    dedup_index.add_argument("--refresh", action="store_true",
+                             help="忽略缓存，逐条刷新当前账号的平台文本索引")
     accounts = sub.add_parser("accounts")
     accounts.add_argument("--use", default="", help="切换到已保存的账号")
     qc_status = sub.add_parser("qc-status")
@@ -2087,6 +2257,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name in ("preview", "submit", "fix", "audit"):
             p.add_argument("--skip-review", action="store_true",
                            help="跳过 GSB 理由逐句复核闸门，只在复核跑不动时用")
+        if name in ("preview", "submit"):
+            p.add_argument("--skip-platform-dedup", action="store_true",
+                           help="跳过平台既有数据的 G10/G12 预检；只在离线排查时用")
         if name in ("submit", "audit"):
             p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
                            help="整批提完后等质检结论的上限秒数，默认 900")
@@ -2119,6 +2292,7 @@ def main() -> None:
             C.die(f"{args.command} --execute 需要 --confirm {expect}")
     try:
         handlers = {"login": cmd_login, "probe": cmd_probe, "accounts": cmd_accounts,
+                    "dedup-index": cmd_dedup_index,
                     "preview": cmd_preview, "qc-status": cmd_qc_status,
                     "resume-qc": cmd_resume_qc,
                     "submit": cmd_submit, "sync-status": cmd_sync_status, "fix": cmd_fix,

@@ -205,6 +205,29 @@ PROCESS_POSITIVE_RE = re.compile(r"(?:通过|跑通|成功|完成|收敛)")
 PROCESS_ABSENCE_RE = re.compile(
     r"(?:全程只(?:读|看)|没有(?:跑|做|执行|运行|进行)|未(?:跑|做|执行|运行|进行)|"
     r"只读(?:了)?文件|没有留下(?:对应)?(?:验证|测试|脚本|命令))")
+PROCESS_IMPACT_RE = re.compile(
+    r"(?:导致|造成|所以|因此|结果|仍然|仍会|才会|才能|保证了|避免了|不会|"
+    r"让[^，。；]{0,24}(?:恢复|保持一致|对不上|失效|通过)|"
+    r"用户[^，。；]{0,24}(?:看到|遇到|无法|可以)|"
+    r"(?:页面|列表|详情|按钮|入口)[^，。；]{0,24}(?:保留|恢复|一致|不一致|残留|显示|刷新)|"
+    r"(?:刷新|重新进入|返回)[^，。；]{0,24}(?:仍然|还|可以|看到|保留|恢复))")
+PROCESS_ISSUE_RE = re.compile(
+    r"(?:失败|报错|没通过|没有通过|卡住|卡在|反复|重试|返工|修正|调整|补齐|补上|"
+    r"重跑|超时|第一次没|先(?:错|失败)|后来(?:改|修|补|调))")
+PROCESS_ANALYSIS_EXPOSURE_PATTERNS = (
+    (re.compile(r"从(?:轨迹|日志|运行记录|执行记录|工具记录|调用记录|事件记录)"),
+     "像在从运行记录归纳过程"),
+    (re.compile(r"(?:轨迹|日志|运行记录|执行记录|工具记录|调用记录|事件记录)"
+                r"(?:显示|表明|可以看出|里|中)"),
+     "像在复述运行记录"),
+    (re.compile(r"(?:分析|查看|梳理)(?:了)?(?:轨迹|日志|运行记录|执行记录|"
+                r"工具记录|调用记录|事件记录)"),
+     "像在分析运行记录"),
+    (re.compile(r"(?:根据|基于|按照)?(?:轨迹|日志|运行记录|执行记录|工具记录|"
+                r"调用记录|事件记录)(?:分析|归纳|梳理|复述)"),
+     "像在分析运行记录"),
+    (re.compile(r"过程上|过程分析"), "像在写过程分析报告"),
+)
 
 # 模板腔（2026-09-23）：批量写理由时最容易出现的"同一句式换文件名"，读起来像机器对账
 # 而不是验收人叙述。命中不直接判不合格（有的题真的就那么几步），但要求写的人回头看那条
@@ -539,6 +562,7 @@ REVIEW_PROMPT = """你在复核一条 GSB pair-wise 对比理由有没有越界�
   没提交进 git 的脚本、落在 /tmp 的一次性脚本；这些是场外环境，不是 A、B 两次模型运行的差异；
 - 容器、镜像、挂载、网关这类跑题环境词；
 - 工具调用次数、失败次数、事件条数、token、session id 这类机械统计；
+- 像在分析或复述轨迹、日志、执行记录、工具记录，或写“过程上 / 过程分析”这类分析器口吻；
 - 素材里找不到出处的具体文件名、命令或报错。
 - 与轨迹相悖的复述：轨迹里没有的动作、把失败写成通过、把某一侧做的事或报的错安到另一侧头上；
 - 验证结论和轨迹对不上：写某一侧"一次通过、一遍过"，但那一侧的验证命令第一次是报错退出的；
@@ -776,8 +800,9 @@ def cmd_brief(args) -> None:
                 "产物本身对依赖的处理可以写，例如脚本会按顺序装前后端依赖、把依赖写进 requirements",
                 "出了具体数字就必须能核对：文件数要和产物 diff 对得上；"
                 "不许写增删行数、退出码，也不许写工具调用次数、失败次数这类从轨迹里数出来的量",
-                "过程写成发生了什么：卡在哪个文件、试了什么、失败成什么样；"
-                "线索里的工具调用次数、失败次数、事件条数、token、session id 只当参考，不许抄进文案",
+                "过程写成发生了什么：卡在哪个文件、试了什么、失败后怎么修正、最后结果怎样；"
+                "不要写轨迹、日志、执行记录、工具调用次数、失败次数、事件条数、token、"
+                "session id，也不要写过程上、过程分析这类分析器口吻",
                 "某一侧产物起不来就照实写，写成产物的性质：哪条启动命令、报了什么错、"
                 "用户会遇到什么；不许写验收或录制时启动失败，也不许替它修好再跑。"
                 "如果起不来的原因是网络或依赖，这条不写理由，判无效轮，修好环境重跑",
@@ -796,8 +821,7 @@ def cmd_brief(args) -> None:
                 "平台有一条覆盖度检查（原话「过程与产物未同时覆盖」），它按 WHEN／WHAT／IMPACT "
                 "三个槽位抽：哪一步触发、做了什么、造成什么后果。写的时候至少让一侧有一处"
                 "「这么做的后果是什么」的句子（例如重开后那条信息就没了、改动没有回归网）；"
-                "下面「过程素材」里列的事件（验证第一次没过、工具调用报错、反复改同一处）"
-                "就是过程段的原料，有就写进去，没有就别硬编",
+                "下面「必须写的过程问题」里列出的事要写进对应侧，没列出的过程不要硬编",
                 "想知道平台那条覆盖度会怎么抽这三个槽位，写完跑一次 "
                 "gsb_reason.py coverage --parent <父目录> --range <编号>；它只留档与提示、不拦"
                 "——平台上同一条文案的判定会翻转（实测同文案两次打回、原样第三次通过），"
@@ -811,8 +835,8 @@ def cmd_brief(args) -> None:
             "写作示例": (
                 "两边都把测量结果存了下来，差别在清不清得干净。用户点清除测量点之后，"
                 "A 只清当前点集与读数，之前存下的历史条目还在；B 顺手把这条数据的全部历史"
-                "一起删了，刚存下几条记录的用户会直接丢掉。过程上 A 改动集中在存储层，"
-                "B 多花了几步在刷新后恢复筛选条件，两边收尾都跑过构建。"
+                "一起删了，刚存下几条记录的用户会直接丢掉。A 改动集中在存储层；"
+                "B 第一次恢复筛选条件时没有保留刷新前状态，补上恢复逻辑后才跑通。"
                 "历史本来就是要留着的，A 的处理更贴题面，整体上 A 更好。"
             ),
             "写作门槛": (
@@ -820,6 +844,9 @@ def cmd_brief(args) -> None:
                 "不删差异。写法细节见 references/gsb-reason.md。"
             ),
             "验证过程": {side: verification_digest(facts, side) for side in C.SIDES} if facts else {},
+            "必须写的过程问题": {
+                side: critical_process_issues(facts, side) for side in C.SIDES
+            } if facts else {},
             "过程素材": {side: process_material(facts, side) for side in C.SIDES} if facts else {},
             "可用锚点": {key: str((value or {}).get("text", ""))[:300]
                        for key, value in sorted(anchors.items())},
@@ -967,6 +994,17 @@ def forbidden_style_problems(text: str, *, for_reason: bool = True) -> list[str]
     metrics = sorted({term for term in TRACE_METRIC_TERMS if term.lower() in text.lower()})
     if metrics:
         problems.append(f"出现轨迹里的机械统计（改成具体事件描述）: {'、'.join(metrics)}")
+    exposures = []
+    for pattern, label in PROCESS_ANALYSIS_EXPOSURE_PATTERNS:
+        found = pattern.search(text)
+        if found:
+            exposures.append(f"{label}（{found.group(0)}）")
+    if exposures:
+        problems.append(
+            "理由暴露了分析运行记录的过程（"
+            + "、".join(exposures)
+            + "），改成直接写模型当时做了什么、结果怎样"
+        )
     for pattern, label in TRACE_METRIC_PATTERNS:
         found = pattern.search(text)
         if found:
@@ -1133,6 +1171,121 @@ def _process_claim_sentences(text: str) -> list[tuple[int, str]]:
         if PROCESS_CLAIM_RE.search(sentence):
             rows.append((index, sentence))
     return rows
+
+
+def process_coverage_problems(text: str) -> list[str]:
+    """理由必须分别覆盖 A / B 的真实过程，并写出至少一处客观后果。
+
+    平台 G5 除了检查是否分别写两侧，还会抽 WHEN / WHAT / IMPACT；2026-09-26
+    实批里 30 条命中过程覆盖、15 条命中缺少客观后果。这里宁可让写手补一句
+    轨迹里真实发生的过程，也不再把问题留到平台返修。
+    """
+    process_sides: set[str] = set()
+    impact_sides: set[str] = set()
+    for clause, sides in _attributed_clauses(text):
+        if not sides:
+            continue
+        if PROCESS_CLAIM_RE.search(clause) or PROCESS_ABSENCE_RE.search(clause):
+            process_sides.update(sides)
+        if PROCESS_IMPACT_RE.search(clause):
+            impact_sides.update(sides)
+    problems = []
+    for side in C.SIDES:
+        if side not in process_sides:
+            problems.append(f"{side} 侧缺少过程层面的具体描述：至少写一条这一侧真实跑过、"
+                            "改过或失败过的动作")
+    if not impact_sides:
+        problems.append("过程描述缺少客观后果：补一句这么改或这么验证之后，用户或系统会怎样")
+    return problems
+
+
+def coverage_artifact_problems(parent: Path, folder: str) -> list[str]:
+    """已有 coverage 留档时，再把每侧 WHEN / WHAT / IMPACT 的缺口变成硬闸门。"""
+    record = C.read_json(coverage_path(parent, folder), {}) or {}
+    if not record or str(record.get("判定") or "") != "已留档":
+        return []
+    coverage = record.get("coverage") or {}
+    extract = record.get("extract") or {}
+    problems: list[str] = []
+    for side, key in (("A", "a_side"), ("B", "b_side")):
+        slots = extract.get(side) if isinstance(extract.get(side), dict) else {}
+        if coverage.get(key) is False:
+            problems.append(f"coverage 检查认为 {side} 侧没有写到自己的运行过程")
+        missing = [name for name in ("WHEN", "WHAT", "IMPACT") if not str(slots.get(name) or "").strip()]
+        if missing:
+            problems.append(f"coverage 的 {side} 侧缺少 {'/'.join(missing)}")
+    return problems
+
+
+def critical_process_issues(facts: dict, side: str) -> list[dict]:
+    """从事实里找出必须写进过程段的真实问题，不把普通工具噪声算进来。"""
+    if not facts:
+        return []
+    issues: list[dict] = []
+    digest = verification_digest(facts, side)
+    if digest.get("第一次就失败"):
+        first = (digest.get("命令") or [{}])[0]
+        issues.append({
+            "类": "验证首次失败",
+            "细节": f"{str(first.get('命令') or '验证命令')[:100]} 第一次报错退出，"
+                    f"第 {digest.get('首次成功是第几条')} 次才跑通",
+        })
+    summary = (facts.get(side, {}) or {}).get("trace_summary") or {}
+    repeated: dict[str, int] = {}
+    for item in summary.get("edits") or []:
+        path = str((item or {}).get("path") or "")
+        if path:
+            repeated[path] = repeated.get(path, 0) + 1
+    hot = sorted(((path, count) for path, count in repeated.items() if count >= 3),
+                 key=lambda pair: -pair[1])[:2]
+    for path, count in hot:
+        issues.append({
+            "类": "反复改同一处",
+            "细节": f"{path.rsplit('/', 1)[-1]} 改了 {count} 次",
+        })
+    failures = summary.get("failures") or []
+    if failures and not issues:
+        head = str((failures[0] or {}).get("error") or "").strip().splitlines()
+        issues.append({
+            "类": "动作报错后处理",
+            "细节": head[0][:120] if head else "有一次动作报错后继续处理",
+        })
+    return issues
+
+
+def _side_process_clauses(text: str, side: str) -> list[str]:
+    clauses: list[str] = []
+    for clause, sides in _attributed_clauses(text):
+        if side not in sides:
+            continue
+        if PROCESS_CLAIM_RE.search(clause) or PROCESS_ABSENCE_RE.search(clause):
+            clauses.append(clause)
+    return clauses
+
+
+def process_issue_omission_problems(text: str, facts: dict) -> list[str]:
+    """实际发生过验证失败、反复返工或报错处理时，理由不能在过程里跳过。"""
+    problems: list[str] = []
+    if not facts:
+        return problems
+    for side in C.SIDES:
+        issues = critical_process_issues(facts, side)
+        if not issues:
+            continue
+        clauses = _side_process_clauses(text, side)
+        mentioned = any(
+            PROCESS_ISSUE_RE.search(clause.replace("没有报错", ""))
+            for clause in clauses
+        )
+        if mentioned:
+            continue
+        first = issues[0]
+        problems.append(
+            f"{side} 侧实际过程里有「{first['类']}」（{first['细节']}），"
+            "理由的过程句没有写出来；把这件卡住、返工或失败后修正的事写成自然结果，"
+            "不要写成从运行记录归纳出来的分析"
+        )
+    return problems
 
 
 def _claim_sides(sentence: str) -> set[str]:
@@ -1760,6 +1913,8 @@ def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[
     if C.is_frozen(parent, folder):
         # 已提交记录冻结：平台那份证据不能换，这里的风格问题只当提示，不再拦住
         return [], evidence
+    problems.extend(process_coverage_problems(text))
+    problems.extend(coverage_artifact_problems(parent, folder))
     stale = freshness_problem(parent, folder, facts)
     if stale:
         # 旧版或过期的事实卡没有命令与文件索引，接着核对只会刷出一堆假问题
@@ -1767,6 +1922,7 @@ def row_problems(parent: Path, folder: str, reason: dict, facts: dict) -> tuple[
         return problems, evidence
     problems.extend(anchor_problems(parent, folder, text, reason.get("依据")))
     problems.extend(consistency_problems(text, facts))
+    problems.extend(process_issue_omission_problems(text, facts))
     problems.extend(_process_event_problems(parent, folder, text, reason))
     numeric_problems, evidence = numeric_claims(text, facts)
     problems.extend(numeric_problems)
@@ -2202,10 +2358,10 @@ def _parse_json_object(raw: str) -> dict | None:
 
 COVERAGE_NAME = "round-1.reason-coverage.json"
 # 平台那条「过程与产物未同时覆盖」判的是 WHEN / WHAT / IMPACT 三个槽位 + 过程/产物覆盖，
-# 本地按同一形状留一份档：只为让人看见判官的视角，**不做闸门**（同文案会被平台翻转）。
+# 本地按同一形状留一份档；A / B 两套槽位都齐，deterministic check 才放行。
 COVERAGE_PROMPT = """你在给一条 GSB 对比理由做覆盖度留档，口径与平台质检的「过程与产物未同时覆盖」一致。
 
-先按三个槽位抽取，抽不到就留空字符串，不要编：
+先分别给 A、B 两个侧按三个槽位抽取，抽不到就留空字符串，不要编：
 - WHEN：触发点或场景（哪一步、什么情况下）
 - WHAT：模型或代码做了什么
 - IMPACT：这么做的后果（用户或系统会怎样）
@@ -2216,7 +2372,8 @@ artifact 是否写到了产物层面的具体内容。
 
 只输出 JSON，不要解释：
 {"coverage":{"a_side":true,"b_side":true,"process":true,"artifact":true,"analysis":"一句话"},
- "extract":{"WHEN":"","WHAT":"","IMPACT":""}}
+ "extract":{"A":{"WHEN":"","WHAT":"","IMPACT":""},
+            "B":{"WHEN":"","WHAT":"","IMPACT":""}}}
 
 理由：
 """
@@ -2227,7 +2384,7 @@ def coverage_path(parent: Path, folder: str) -> Path:
 
 
 def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
-    """按平台口径抽一次覆盖度，只留档与提示，不拦。"""
+    """按平台口径分别抽 A / B 的过程覆盖度，并把缺口写进提示。"""
     reason = load_reason(parent, folder)
     text = str(reason.get("理由", ""))
     record: dict = {"folder": folder, "编号": load_facts(parent, folder).get("编号"),
@@ -2255,14 +2412,19 @@ def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
     if coverage.get("process") is False:
         record["提示"].append("覆盖度模型认为没写到过程层面；这一条就是平台「过程与产物未同时覆盖」"
                               "的口径，按 brief 的「过程素材」补一句当时撞了什么、后来怎么过")
-    if not str(extract.get("IMPACT") or "").strip():
-        record["提示"].append("没抽出 IMPACT（后果）槽位——平台那条检查最容易卡在这里，"
-                              "补一句「这么做导致什么」再提交更稳")
+    for side in C.SIDES:
+        slots = extract.get(side) if isinstance(extract.get(side), dict) else {}
+        missing = [name for name in ("WHEN", "WHAT", "IMPACT")
+                   if not str(slots.get(name) or "").strip()]
+        if missing:
+            record["提示"].append(
+                f"{side} 侧没抽出 {'/'.join(missing)}，平台上会被「缺少核心要素」打回；"
+                "从 brief 的过程素材里补真实事件")
     return record
 
 
 def cmd_coverage(args) -> None:
-    """照平台口径自查一次覆盖度：写进 verify/round-1.reason-coverage.json，只提示不拦。"""
+    """照平台口径自查一次覆盖度：写进 verify/round-1.reason-coverage.json。"""
     parent = Path(args.parent).expanduser().resolve()
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
     rows = []
@@ -2273,14 +2435,18 @@ def cmd_coverage(args) -> None:
         record = run_coverage(parent, folder, key_file=args.key_file or None)
         if args.execute:
             C.write_json(coverage_path(parent, folder), record)
+        extract = record.get("extract") or {}
+        a_impact = str(((extract.get("A") or {}) if isinstance(extract.get("A"), dict)
+                        else {}).get("IMPACT") or "")
         rows.append({"编号": task["编号"], "folder": folder, "判定": record.get("判定"),
                      "过程": (record.get("coverage") or {}).get("process"),
-                     "IMPACT": str((record.get("extract") or {}).get("IMPACT") or "")[:60],
+                     "A-IMPACT": a_impact[:60],
                      "提示": record.get("提示") or []})
+    clean = [row for row in rows if not row.get("提示")]
     C.print_json({"parent": str(parent), "execute": bool(args.execute), "rows": rows,
-                  "ok": True,
-                  "说明": "覆盖度是模型判断（同一条文案在平台上会被翻转），这里只留档与提示，"
-                          "不参与写表与提交闸门"})
+                  "ok": len(clean) == len(rows),
+                  "说明": "A / B 各自的 WHEN / WHAT / IMPACT 与过程覆盖都会留档；"
+                          "留档存在时，check 会按同一份缺口硬拦"})
 
 
 def cmd_adversarial(args) -> None:

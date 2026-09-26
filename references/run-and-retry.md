@@ -40,13 +40,13 @@
 
 ## 并发：令牌池
 
-全局同时跑 claude 的容器数不超过 6（模型网关的并发额度），一个任务的两侧各占一个令牌。
+全局同时跑 claude 的容器默认从 2 起（模型网关的稳定档），一个任务的两侧各占一个令牌。
 其余环节按下面的上限并起来：
 
 | 环节 | 占令牌 | 并行度 |
 |---|---|---|
 | seed（rsync + 校验） | 否 | 6 |
-| 跑 claude | 是 | 6（全局） |
+| 跑 claude | 是 | 2 起步，auto 连续稳定后最高探到 4 |
 | 采集轨迹 + 校验 | 否 | 6 |
 | 提交推送 + 回读 | 否 | 4 |
 | 装依赖 + 构建 | 否 | 2 |
@@ -224,7 +224,7 @@ python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
 ```bash
 python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
-  --parallel 6 --execute --confirm SUPERVISE
+  --parallel 2 --execute --confirm SUPERVISE
 # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 ```
 
@@ -234,8 +234,8 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 两个 recorder 抢同一个屏幕只会两边都变慢。
 
 同一把 key 同一时间只跑一个批次。网关的并发额度按 key 在多个批次/项目之间共享，
-默认按 2 路跑（见下面的实测容量），允许上限 6；若实际撞到 429 或网关 5xx，
-调度器会自动降档并退避重排。
+默认按 2 路跑（见下面的实测容量），`--auto-parallel` 默认开启并在连续稳定后最高探到 4；
+若实际撞到 429 或网关 5xx，调度器会立即回落基准并退避重排。
 
 **额度状态是整机共享的**（2026-09-21）：并发档位与整机槽位都落在
 `~/.codex/cc-gsb-create/runtime/`（按网关 + key 文件命名，`CC_GSB_RUNTIME_HOME` 可改），
@@ -263,11 +263,10 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 结论：**1–2 路稳定，3 路起抖（同一档位复测有时全过、有时掉三分之一），4 路以上掉一半到四分之三**。
 失败形态两次一致，都是 5.0 秒 SSL 连接被掐断（排队超时）或长时间无响应，不是 429 报文。
 空载那次反而比带载那次略差，说明这个上限由网关侧共享模型组的当下容量决定、会随时间漂移，
-**2026-09-21 用户把默认并发定为 6**（`gsb_common.DEFAULT_PARALLEL`，上限同为 6）——
-按上面的实测，这意味着主动吃"3 路起抖、4 路以上掉一半"的那一档，跑起来会看到降档
-（`gateway-pressure-*.json` 里的 level 往下走）和更多 stalled/timeout；降档梯子会自动
-往回收并发，但有效率会低于 1-2 路。要回到稳的那一档，显式 `--parallel 2` 或
-`--machine-parallel 2`（`--machine-parallel` 写进整机政策文件，优先级高于默认值）。
+默认并发已经收回稳定档 2（`gsb_common.DEFAULT_PARALLEL`）。auto 模式连续 6 个侧成功、
+且 10 分钟没有限流后，才允许把基准从 2 升到 3、再到 4；任何限流都会清空连续成功计数
+并回落。要固定并发用 `--no-auto-parallel`；已知额度充足时仍可显式提高
+`--parallel` / `--machine-parallel`。
 
 另外两点：**非流式长生成必在 5 秒被切断**，任何探针都得走流式；
 降档梯子是事后兜底（要等一整侧被判死才动，而且 5 秒掐断这类失败在分类里归 infra，
@@ -321,7 +320,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 
 ```bash
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
-  --parallel 6 --detach --execute --confirm RUN
+  --parallel 2 --detach --execute --confirm RUN
 ```
 
 `resume` 只挑状态不是 `pushed` 的侧，先打印要补哪些，再走同一套滚动调度；

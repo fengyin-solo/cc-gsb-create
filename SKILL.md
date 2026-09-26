@@ -30,6 +30,10 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   `reason-brief.json` 只用于定位。写出来要像验收人比较两次运行，不像 AI 在复述工具日志：
   只挑能影响结论的一两个事件，写成自然的时间顺序，不摆命令清单、不做 A/B 逐句对仗，
   也不用「过程上」「分别执行」「收尾时又」这类分析器口吻。轨迹里没有的过程不补。
+- **实际过程问题必须写进理由，但不能暴露取证方式**：验证第一次失败后修正、反复改同一处、
+  报错后继续处理这类事，要在对应侧写成自然经过和结果，不能只写最后交付了什么。
+  同时不许出现「轨迹」「日志」「执行记录」「工具记录」「从记录分析」「过程上」这类
+  分析器口径；`brief` 的「必须写的过程问题」列出的事件，理由里没有写到会被 `check` 拦。
 - **过程句不许套模板**：一批 40 多条连写最容易滑向「同一句式换文件名」，例如
   「A 把 X 改完才让那条验证命令通过。B 的验证命令第一次没过，改完 Y 之后才通过。」
   这种句子读起来像机器对账，`check` 会按模板腔与**骨架归一化**（文件名/命令/数字换成
@@ -104,11 +108,11 @@ python3 scripts/gsb_runner.py status --parent "$PARENT"
 # 1) 铺工作区：originA → workspaceA、originB → workspaceB，并校验基线
 python3 scripts/gsb_runner.py seed --parent "$PARENT" --range 1-21 --execute
 
-# 2) 跑 A / B：滚动调度，一轮一提交，默认同时跑 2 个 claude 容器（上限 6）
+# 2) 跑 A / B：滚动调度，一轮一提交，默认并发 2；auto 模式连续稳定后最高探到 4
 #    （撞网关限流或网关 5xx 都会整机降档，不会再整批暂停；并发基准由整机定，
 #      见 --machine-parallel）
 python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
-  --parallel 6 --detach --execute --confirm RUN
+  --parallel 2 --detach --execute --confirm RUN
 # 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
 python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
@@ -142,12 +146,12 @@ python3 scripts/gsb_reason.py bind-process --parent "$PARENT" --range 1-21 --exe
 # 失败的不许写成通过（平台按 G6 拿轨迹逐条核），与轨迹相悖的描述一句都不能进理由
 # 只写场内素材：录屏与验收现场、验收人自己在本地跑的测试、临时校验脚本、
 # 没提交进 git 的脚本、在宿主机上起服务实测的结果，一律不写
-# brief 会额外给出每侧的「验证过程」（验证命令首次退出与第几次才跑通）与「过程素材」
-# （轨迹里的工具报错、反复改同一处）：某侧第一次是报错退出的就不许写「一次通过」，
-# 要写成先失败后修正；过程段只挑有结论价值的事件写 WHEN／WHAT／IMPACT，不要写成
-# 工具调用流水账或「过程上 A……B……」的分析报告
+# brief 会额外给出每侧的「验证过程」「必须写的过程问题」与「过程素材」：
+# 某侧第一次是报错退出的就不许写「一次通过」，要写成先失败后修正；实际发生过的
+# 验证失败、反复返工或报错后修正必须写进对应侧。过程段只挑有结论价值的事件写
+# WHEN／WHAT／IMPACT，不写轨迹、日志、执行记录，也不写「过程上 A……B……」的分析报告
 # 想照平台口径自查覆盖度：gsb_reason.py coverage --parent "$PARENT" --range 1-21
-# （只留档与提示，不参与闸门；被这条打回时先原样重提一次，仍打回就按 digest 补真实过程后改写）
+# （A / B 各自的 WHEN／WHAT／IMPACT 会留档；有缺口时 check 会硬拦）
 # Same 只做兜底：先按需求覆盖 / 可运行性 / 改动质量 / 过程四个角度逐条找可证差异，
 # 找得到就判 A 更好或 B 更好；确实分不出才写 Same，并写清为什么分不出高下
 python3 scripts/gsb_reason.py todo --parent "$PARENT" --execute   # 缺理由/事实卡过期/被拦下，分三类
@@ -190,7 +194,7 @@ python3 scripts/gsb_preview.py run --parent "$PARENT" --port 8899 --detach
 
 ```bash
 python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
-  --parallel 6 --detach --execute --confirm PIPELINE
+  --parallel 2 --detach --execute --confirm PIPELINE
 ```
 
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
@@ -201,7 +205,7 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 
 ```bash
 python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
-  --parallel 6 --execute --confirm SUPERVISE    # 加 --detach 后台跑
+  --parallel 2 --execute --confirm SUPERVISE    # 加 --detach 后台跑
 ```
 
 它每轮用 skill 默认预算起 `pipeline`、跑完补缺的录屏、重跑事实卡；连续两轮待交付数没减少
@@ -217,7 +221,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
 
 ```bash
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
-  --parallel 6 --detach --execute --confirm RUN
+  --parallel 2 --detach --execute --confirm RUN
 ```
 
 ## 多项目批量（在项目父级目录下按额度叠着跑）
@@ -231,9 +235,9 @@ ROOT="/path/to/ccGsb"
 python3 scripts/gsb_batch.py status --root "$ROOT"                    # 只读看每个项目跑到哪了
 python3 scripts/gsb_batch.py plan   --root "$ROOT" --projects cc-01642,cc-02051
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects cc-01642,cc-02051 \
-  --parallel 6 --detach --execute --confirm BATCH
+  --parallel 2 --detach --execute --confirm BATCH
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
-  --parallel 6 --detach --execute --confirm BATCH     # 父级目录下全部项目
+  --parallel 2 --detach --execute --confirm BATCH     # 父级目录下全部项目
 ```
 
 - 顺序就是 `--projects` 给的顺序（不写 = 父级目录下全部项目，按目录名排序）；
@@ -242,7 +246,7 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
   `--range-map "cc-01642=1-10;cc-02051=1,3-5"`；不写就各自按工作簿里的全部主提示词跑。
 - 全局 `--range` 会套到每个项目上：哪个项目没有这些编号，会在开跑前一次性报出来
   （各项目编号集合不一样，别指望一个 `--range` 通吃）。
-- **并发额度整批共享，不让一个项目吃满**：`--parallel`（默认 6，见「实测容量」）是整个批次共用的网关额度，
+- **并发额度整批共享，不让一个项目吃满**：`--parallel`（默认 2，auto 最高探到 4，见「实测容量」）是整个批次共用的网关额度，
   下一个项目还有余额时就并排起。在跑项目的占用按
   `min(它拿到的额度, 它还剩多少侧)` 实时算——只剩一两侧在重试的项目再怎么也不会超过 1~2 个槽，
   剩下的额度立刻让给下一个项目。2026-09-21 踩过的坑：cc-01685 只剩 1 侧在重试，
@@ -294,6 +298,7 @@ python3 scripts/gsb_submit.py accounts --use <account-name>            # 切换�
 python3 scripts/gsb_submit.py login                                    # 登录当前账号并保存会话
 python3 scripts/gsb_submit.py probe                                     # 只读体检：schema / 记录数 / 上传闸
 python3 scripts/gsb_submit.py preview --parent "$PARENT" --range 1-5    # 组装 + 本地校验 + 上传清单，不写平台
+python3 scripts/gsb_submit.py dedup-index --refresh                     # 刷新平台既有文本索引
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21   # dry-run，看要传哪几个文件
 python3 scripts/gsb_submit.py submit  --parent "$PARENT" --range 1-21 \
   --execute --confirm SUBMIT                                            # 真正提交（探路 + 账号级 QC 背压）
@@ -404,12 +409,14 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
 | 同提示词 / 同 Harness | `gsb_runner.py` run、`gsb_result.py` validate | 提示词逐字取自工作簿同一行；跑题镜像 `adminfather/benzhi-claude-code2:20260919`（多架构，Intel 与 Apple 同一镜像名）与宿主机安装无关，网关 `https://llm2.jzxhnh.com`、模型与 Git 都在镜像里；起跑时记下镜像 tag／ID／摘要与容器里 `claude --version`，两侧任一对不上就拦，SessionID 必须不同 |
+| 跑前 T2 资产 | `gsb_runner.py` preflight | 仓库自带 `.agents/skills`、`.claude`、`.codex` 或 `CLAUDE.md` 时先停；这些内容一旦被模型读取，平台按 T2 skill/memory 作弊判不可返修。确认要排查才加 `--allow-t2-assets` |
+| 轨迹 T2 早拦 | `gsb_runner.py` trace_safety_problems | 收轨迹后、commit 前扫 skill 路径读取与先验知识自述；命中按 model 风险重跑，不进录屏、不提交 |
 | 容器现场干净 | `gsb_runner.py` run_attempt | 每次 attempt 先归档旧证据，再 `docker rm -f` 删除整只同侧容器，重铺工作区后新建容器；旧 `claude`、`node`、`vite`、端口监听与内存代码都不可能跨轮保留。起跑后仍检查 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp`，作为发现外部复用容器的双保险 |
 | 提交先于录屏 | `gsb_runner.py collect` | 先推产物快照再做装依赖与录屏，构建产物不许进 commit |
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器默认 6（2026-09-21 用户指定；实测 1-2 路稳、3 路起抖、4 路以上掉一半，见 [references/run-and-retry.md](references/run-and-retry.md)，跑满 6 路要接受降档与更多 stalled/timeout）；上限同为 6；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
+| 并发与预算 | `gsb_runner.py run` | claude 容器默认 2，`--auto-parallel` 连续稳定后最高探到 4，上限仍为 6；实测 1-2 路稳、3 路起抖、4 路以上掉一半，见 [references/run-and-retry.md](references/run-and-retry.md)；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发按 `PRESSURE_STEPS` 降一档（base×1.0/0.67/0.5/0.34，如 6→4→3→2）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
@@ -426,8 +433,12 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 过程叙述像验收人写 | `gsb_reason.py review`、人工复核 | 过程段只保留能影响 GSB 判断的一到三个事件，按自然时间顺序写，不写成「过程上 A……B……」、命令清单或工具日志摘要；避免 A/B 逐句对仗和统计式收口，也不得用分析器口吻掩盖轨迹里没有的过程。 |
 | 过程句不许套模板 | `gsb_reason.py check` | 模板腔句式（「X 的验证命令第一次没过，改完 Y 之后才通过」「把 X 改完才让那条验证命令通过」等）逐句抓；批级再按骨架归一化比对，两条以上共用同一骨架（只换文件名）就拦下来。写之前先看 `gsb_reason.py digest` 的原始事件。 |
 | 过程句必须绑定轨迹 | `gsb_reason.py check`、`gsb_submit.py` | 理由里有过程句却没有 `过程依据`（schema v1）直接拦；跑 `bind-process --execute` 生成绑定，事件不存在、侧别不符、与成功/失败结果对不上都会报出来。绑定按「侧 + 事件ID」解析，两侧 ID 撞车也不会串。 |
+| 实际过程问题必须写 | `gsb_reason.py check` | 事实里存在验证首次失败、反复改同一处或报错后处理时，对应侧过程句必须写出这段经过；只写静态产物差异会拦下 |
+| 不暴露运行记录分析 | `gsb_reason.py check`、`gsb_reason.py review` | 理由不能出现轨迹、日志、运行记录、执行记录、工具记录、从记录分析、过程上、过程分析这类口径；过程事实只能写成模型当时先做什么、结果怎样 |
 | 场外环境不写 | `gsb_reason.py check`、`gsb_reason.py review`、`gsb_submit.py` | 理由里不许出现录屏与验收现场（录屏、录制、分辨率、演示步骤、页面无报错），也不许出现验收人自己在本地做的验证：本地跑测试、临时校验或复现脚本、没提交进 git 的脚本、在宿主机上起服务实测的结果。这些是场外环境的动作，不是 A、B 两次模型运行的差异；备注是本地留档，不受这条限制 |
-| 理由口径 | `gsb_reason.py check` | 平台允许 200 到 500 汉字，本 skill 目标 200 到 260、复杂题最多约 280；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁；**验证结论要和轨迹对得上**（写某侧「一次通过」，那侧第一次就得真是跑通的，见 `brief` 的「验证过程」），这条硬拦。平台那条「过程与产物未同时覆盖」**本地不设闸门**：同一条文案在平台上会被翻转（实测 4881 文案一字未改拒两次后原样通过），两版文本判据回测 46 条分别误伤 18 与 24 条、还漏掉真被打回的那条；想按平台口径自查跑 `gsb_reason.py coverage`（只留档提示），写作端从原始轨迹挑 WHEN／WHAT／IMPACT，不按 brief 机械扩写 |
+| 理由口径 | `gsb_reason.py check` | 平台允许 200 到 500 汉字，本 skill 目标 200 到 260、复杂题最多约 280；不写录屏读数、机械统计、增删行数、退出码、网络与依赖现场、harness 词；初始环境问题一条都不写；开头不指代题目，收尾写比较结果而不是判给谁；**验证结论要和轨迹对得上**（写某侧「一次通过」，那侧第一次就得真是跑通的，见 `brief` 的「验证过程」），这条硬拦 |
+| G5 过程覆盖 | `gsb_reason.py check`、`gsb_reason.py coverage` | A、B 两侧都要有真实过程句，并至少有一处客观后果；`coverage` 留档存在时，再按每侧 WHEN／WHAT／IMPACT 硬拦。以前只提示、靠平台翻转，实测 30 条命中过程覆盖、15 条缺少后果，改为生成阶段补证据 |
+| 平台既有文本查重 | `gsb_submit.py preview/submit` | 首次拉当前账号已交付与在途记录的 Prompt、理由和完整性描述做本地缓存；新行与既有记录命中规则 A / G10 / G12 的相似阈值时不进提交队列。`dedup-index --refresh` 可显式刷新，离线排查才加 `--skip-platform-dedup` |
 | 平台批量打回经验 | `gsb_reason.py check`、`gsb_reason.py review`、`gsb_submit.py` | 逐题写，不许套批量模板：G10 会在整体相似度约 10% 时按公共长片段打回，本地按 16 字公共块且至少 8 个汉字、或相似度达到 10% 直接拦；G5 要求每侧交代触发点、实际行为和客观后果，不能只写功能概括；G14 要求 GSB 理由与完整性描述对同一缺陷口径一致，不能一边写“按钮不同步”一边写“已同步”；G6 写到文件或命令时必须与轨迹逐项对上，漏写实际改过的关键文件也会打回 |
 | 返修分流 | `gsb_submit.py audit/fix` | 返修按规则分三路：**G5「过程与产物未同时覆盖」先原样重提一次**，同一条文案被这条连拒两次才改判「改写」；**G6「理由与轨迹对不上」直接改写**；**G12「完整性描述重复」直接改写**，原样重提不可能改变与已有数据的相似度。2026-09-26 实测中 5 条 G5 只有 2 条一次重提通过，另外 3 条必须按 `digest` 补真实失败与返工事件后改写。「改写」类如果表里文案与平台上被拒的那份一字不差，`fix` 直接停下报 `need-rewrite`，不发这个 PUT |
 | 同源题防 G12 | `gsb_integrity.py check`、`gsb_submit.py` | 同一仓库里会同时出现功能题、重构题或缺陷题，描述同一业务对象时不能共用一套句式。已交付记录也会参与平台 G12，别只查本批 A/B；提醒、排序、阶段流转等同主题的记录要分别写这一条自己的用户结果、边界行为和实测值。G12 被点名后直接改对应 A/B 完整性描述，不要原样重提 |
