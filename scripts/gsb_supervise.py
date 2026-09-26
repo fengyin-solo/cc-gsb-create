@@ -8,7 +8,7 @@
 
 用法：
   python3 scripts/gsb_supervise.py --parent <父目录> --range 1-26 \
-      --parallel 2 --execute --confirm SUPERVISE
+      --parallel 6 --execute --confirm SUPERVISE
   # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 
 每一轮的节拍：
@@ -352,6 +352,8 @@ def supervise(args) -> dict:
             cmd += ["--machine-parallel", str(args.machine_parallel)]
         cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
                    else "--no-auto-parallel")
+        if getattr(args, "parallel_ceiling", 0):
+            cmd += ["--parallel-ceiling", str(args.parallel_ceiling)]
         if getattr(args, "no_machine_lease", False):
             cmd.append("--no-machine-lease")
         for key in BUDGET_DEFAULTS:
@@ -432,9 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--machine-parallel", type=int, default=0,
                         help="整机共享的网关并发额度（透传给 pipeline；0=沿用整机档位文件里的）")
     parser.add_argument("--auto-parallel", action="store_true", default=True,
-                        help="从稳定档起跑，连续成功后最高探到 4（默认开）")
+                        help="默认从 6 起跑，连续成功后最高探到 8（默认开）")
     parser.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                         help="固定使用 --parallel，不自动向上探档")
+    parser.add_argument("--parallel-ceiling", type=int, default=0,
+                        help="auto 模式上限；0=最高 8。多项目共享时传本项目份额")
     parser.add_argument("--no-machine-lease", action="store_true",
                         help="不参与整机槽位占位（只在排查时用）")
     for key, default in BUDGET_DEFAULTS.items():
@@ -458,6 +462,8 @@ def main() -> None:
              "--max-stall-rounds", str(args.max_stall_rounds)]
     if args.machine_parallel:
         argv += ["--machine-parallel", str(args.machine_parallel)]
+    if args.parallel_ceiling:
+        argv += ["--parallel-ceiling", str(args.parallel_ceiling)]
     if args.no_machine_lease:
         argv.append("--no-machine-lease")
     for key in BUDGET_DEFAULTS:

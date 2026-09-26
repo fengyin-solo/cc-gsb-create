@@ -112,11 +112,11 @@ python3 scripts/gsb_runner.py status --parent "$PARENT"
 # 1) 铺工作区：originA → workspaceA、originB → workspaceB，并校验基线
 python3 scripts/gsb_runner.py seed --parent "$PARENT" --range 1-21 --execute
 
-# 2) 跑 A / B：滚动调度，一轮一提交，默认并发 2；auto 模式连续稳定后最高探到 4
+# 2) 跑 A / B：滚动调度，一轮一提交，默认并发 6；auto 模式连续稳定后最高探到 8
 #    （撞网关限流或网关 5xx 都会整机降档，不会再整批暂停；并发基准由整机定，
 #      见 --machine-parallel）
 python3 scripts/gsb_runner.py run --parent "$PARENT" --range 1-21 \
-  --parallel 2 --detach --execute --confirm RUN
+  --parallel 6 --detach --execute --confirm RUN
 # 盯进度（一行一个侧：状态、第几轮、跑了多久、空闲多久）
 python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
@@ -198,7 +198,7 @@ python3 scripts/gsb_preview.py run --parent "$PARENT" --port 8899 --detach
 
 ```bash
 python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
-  --parallel 2 --detach --execute --confirm PIPELINE
+  --parallel 6 --detach --execute --confirm PIPELINE
 ```
 
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
@@ -209,7 +209,7 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 
 ```bash
 python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
-  --parallel 2 --execute --confirm SUPERVISE    # 加 --detach 后台跑
+  --parallel 6 --execute --confirm SUPERVISE    # 加 --detach 后台跑
 ```
 
 它每轮用 skill 默认预算起 `pipeline`、跑完补缺的录屏、重跑事实卡；连续两轮待交付数没减少
@@ -225,7 +225,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-21 \
 
 ```bash
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
-  --parallel 2 --detach --execute --confirm RUN
+  --parallel 6 --detach --execute --confirm RUN
 ```
 
 ## 多项目批量（在项目父级目录下按额度叠着跑）
@@ -239,9 +239,9 @@ ROOT="/path/to/ccGsb"
 python3 scripts/gsb_batch.py status --root "$ROOT"                    # 只读看每个项目跑到哪了
 python3 scripts/gsb_batch.py plan   --root "$ROOT" --projects cc-01642,cc-02051
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects cc-01642,cc-02051 \
-  --parallel 2 --detach --execute --confirm BATCH
+  --parallel 6 --detach --execute --confirm BATCH
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
-  --parallel 2 --detach --execute --confirm BATCH     # 父级目录下全部项目
+  --parallel 6 --detach --execute --confirm BATCH     # 父级目录下全部项目
 ```
 
 - 顺序就是 `--projects` 给的顺序（不写 = 父级目录下全部项目，按目录名排序）；
@@ -250,7 +250,7 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
   `--range-map "cc-01642=1-10;cc-02051=1,3-5"`；不写就各自按工作簿里的全部主提示词跑。
 - 全局 `--range` 会套到每个项目上：哪个项目没有这些编号，会在开跑前一次性报出来
   （各项目编号集合不一样，别指望一个 `--range` 通吃）。
-- **并发额度整批共享，不让一个项目吃满**：`--parallel`（默认 2，auto 最高探到 4，见「实测容量」）是整个批次共用的网关额度，
+- **并发额度整批共享，不让一个项目吃满**：`--parallel`（默认 6，auto 最高探到 8，见「实测容量」）是整个批次共用的网关额度，
   下一个项目还有余额时就并排起。在跑项目的占用按
   `min(它拿到的额度, 它还剩多少侧)` 实时算——只剩一两侧在重试的项目再怎么也不会超过 1~2 个槽，
   剩下的额度立刻让给下一个项目。2026-09-21 踩过的坑：cc-01685 只剩 1 侧在重试，
@@ -420,7 +420,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器默认 2，`--auto-parallel` 连续稳定后最高探到 4，上限仍为 6；实测 1-2 路稳、3 路起抖、4 路以上掉一半，见 [references/run-and-retry.md](references/run-and-retry.md)；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
+| 并发与预算 | `gsb_runner.py run` | claude 容器默认 6，`--auto-parallel` 连续稳定后每次 +1、最高 8；撞限流或网关压力每次 -1。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；录屏串行、装依赖与构建 ≤2；单侧 120 分钟、整批 6 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra`（网关报错常在判完之后才落盘，本批 10 次踩过） |
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发按 `PRESSURE_STEPS` 降一档（base×1.0/0.67/0.5/0.34，如 6→4→3→2）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |

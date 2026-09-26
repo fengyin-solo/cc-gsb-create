@@ -72,11 +72,11 @@ PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 �
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
 AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
 AUTO_RAMP_COOLDOWN_SECONDS = 600         # 升档后至少稳定这么久才允许继续升
-AUTO_PARALLEL_CEILING = 4                # auto 只探到 4；再高必须显式指定
+AUTO_PARALLEL_CEILING = 8                # auto 从默认 6 起，最高探到 8
 # 默认并发：口径与依据在 gsb_common.DEFAULT_PARALLEL。上限单独管，显式要更高才给。
 # 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
-GATEWAY_CONCURRENCY_CEILING = 6
+GATEWAY_CONCURRENCY_CEILING = 8
 
 # 网关自己吐的 5xx 与 429 是同一类现场：这份额度现在不够用。
 #
@@ -1906,7 +1906,8 @@ class GatewayPressure:
     def __init__(self, parent: Path, parallel: int, *,
                  shared_path: Path | None = None,
                  machine_parallel: int | None = None,
-                 auto_parallel: bool = False) -> None:
+                 auto_parallel: bool = False,
+                 parallel_ceiling: int | None = None) -> None:
         self.path = pressure_path(parent)
         self._shared_warned = False
         self.shared_path = (Path(shared_path) if shared_path is not None
@@ -1922,9 +1923,14 @@ class GatewayPressure:
                 stored = {**stored, "migrated_from": str(self.path)}
         self.cli_base = max(1, int(parallel or 1))
         self.auto_parallel = bool(auto_parallel)
-        self.auto_floor = self.cli_base
-        self.auto_ceiling = min(GATEWAY_CONCURRENCY_CEILING, AUTO_PARALLEL_CEILING) \
-            if self.auto_parallel else self.cli_base
+        self.auto_floor = 1
+        requested_ceiling = int(parallel_ceiling or 0) or AUTO_PARALLEL_CEILING
+        self.auto_ceiling = min(
+            GATEWAY_CONCURRENCY_CEILING,
+            AUTO_PARALLEL_CEILING,
+            requested_ceiling,
+            int(machine_parallel or GATEWAY_CONCURRENCY_CEILING),
+        ) if self.auto_parallel else self.cli_base
         if machine_parallel:
             C.write_machine_parallel(int(machine_parallel), note="由 --machine-parallel 写入")
         policy = C.read_machine_parallel()
@@ -1938,8 +1944,10 @@ class GatewayPressure:
         else:
             self.base = max(1, int(stored.get("base_parallel") or self.cli_base))
         if self.auto_parallel:
-            self.base = max(self.auto_floor, min(self.base, self.auto_ceiling))
-        self.level = int(stored.get("level") or 0)
+            # 新批次从默认/显式起点开始；旧快照只保留限流计数与来源，不把上次降到
+            # 5 或 4 的状态带到这一轮，避免用户明确要求 6 起步却仍从旧档开跑。
+            self.base = max(1, min(self.cli_base, self.auto_ceiling))
+        self.level = 0 if self.auto_parallel else int(stored.get("level") or 0)
         self.level = max(0, min(self.level, len(PRESSURE_STEPS) - 1))
         self.last_throttle = float(stored.get("last_throttle") or 0.0)
         self.throttle_hits = int(stored.get("throttle_hits") or 0)
@@ -1958,8 +1966,9 @@ class GatewayPressure:
 
     @property
     def capacity(self) -> int:
-        """本项目实际能用的并发：整机档位与自己的 --parallel 取小。"""
-        return max(1, min(self.cli_base, self.parallel))
+        """本项目实际能用的并发：auto 模式允许爬到 auto_ceiling。"""
+        limit = self.auto_ceiling if self.auto_parallel else self.cli_base
+        return max(1, min(limit, self.parallel))
 
     def snapshot(self) -> dict:
         payload = {
@@ -1974,6 +1983,7 @@ class GatewayPressure:
             "auto_parallel": self.auto_parallel,
             "auto_floor": self.auto_floor if self.auto_parallel else None,
             "auto_ceiling": self.auto_ceiling if self.auto_parallel else None,
+            "configured_ceiling": self.auto_ceiling if self.auto_parallel else self.cli_base,
             "successes": self.successes,
             "last_ramp": round(self.last_ramp, 1) if self.last_ramp else 0,
         }
@@ -1984,7 +1994,7 @@ class GatewayPressure:
     def save(self) -> None:
         policy = C.read_machine_parallel()
         self.policy_parallel = policy
-        if policy:
+        if policy and not self.auto_parallel:
             # 每次都按整机政策对齐，免得一个持有旧内存值的进程把整机口径写回去
             self.base = max(1, min(int(policy), GATEWAY_CONCURRENCY_CEILING))
         payload = self.snapshot()
@@ -2010,7 +2020,7 @@ class GatewayPressure:
         self.last_throttle = time.time()
         if limit:
             self.limit = int(limit)
-        if self.auto_parallel and self.base > self.auto_floor:
+        if self.auto_parallel:
             self.base = max(self.auto_floor, self.base - 1)
             self.level = 0
         elif self.level < len(PRESSURE_STEPS) - 1:
@@ -2067,7 +2077,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
              "cause": "", "ok_streak": 0}
     pressure = GatewayPressure(parent, args.parallel,
                                machine_parallel=getattr(args, "machine_parallel", 0) or None,
-                               auto_parallel=bool(getattr(args, "auto_parallel", False)))
+                               auto_parallel=bool(getattr(args, "auto_parallel", False)),
+                               parallel_ceiling=getattr(args, "parallel_ceiling", 0) or None)
     # 队列项：(任务, 侧, 第几轮, 模式, 最早可起跑时间)；最后一项给退避重排用
     queue: deque[tuple[dict, str, int, str, float]] = deque(
         (task, side, 1, "run", 0.0) for task, side in units)
@@ -2157,10 +2168,14 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     lease_dir = (None if getattr(args, "no_machine_lease", False)
                  else C.shared_slots_dir(getattr(args, "image", None),
                                          getattr(args, "key_file", None)))
-    claude_slots = ClaudeSlots(max(1, args.parallel), lease_dir=lease_dir,
+    slot_limit = max(
+        1,
+        int(getattr(pressure, "auto_ceiling", 0) or args.parallel),
+    )
+    claude_slots = ClaudeSlots(slot_limit, lease_dir=lease_dir,
                                label=f"{parent.name}-{os.getpid()}")
     args.claude_slots = claude_slots
-    pool_capacity = max(1, args.parallel) + PUSH_WORKERS
+    pool_capacity = max(1, slot_limit) + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
     try:
         while queue or running:
@@ -2194,14 +2209,18 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     continue
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
                 if mode == "run":
-                    # 两道闸都要过：pressure.parallel 是动态档位（撞限流会降到 4/3/2），
-                    # 本项目 --parallel 是自己那道上限（整机基准可能更大），
+                    # 两道闸都要过：pressure.parallel 是当前动态并发，
+                    # pressure.capacity 再尊重项目份额与硬上限，
                     # claude_slots 再在共享目录里占整机槽位（同 key 的别的批次也在抢）。
                     # 只查槽位会把降档丢掉。
-                    capacity = max(1, min(int(pressure.parallel), max(1, int(args.parallel))))
+                    capacity = max(
+                        1,
+                        int(getattr(pressure, "capacity", 0)
+                            or min(int(pressure.parallel), max(1, int(args.parallel)))),
+                    )
                     if (claude_slots.in_use >= capacity
                             or not claude_slots.try_acquire(
-                                machine_limit=int(getattr(pressure, "base", None)
+                                machine_limit=int(getattr(pressure, "auto_ceiling", None)
                                                   or max(1, int(args.parallel))))):
                         # 模型槽位满：把这一侧放回队首，等有槽位再起
                         queue.appendleft(picked)
@@ -2664,9 +2683,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份，不再由各项目自己定 5/6）")
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="从稳定档起跑，连续成功后最高探到 4；撞限流立即回落（默认开）")
+                       help="默认从 6 起跑，连续成功后最高探到 8；撞限流逐档回落（默认开）")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
+        p.add_argument("--parallel-ceiling", type=int, default=0,
+                       help="auto 模式允许探到的上限；0=最高 8。多项目共享时传本项目份额")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")
         p.add_argument("--allow-t2-assets", action="store_true",

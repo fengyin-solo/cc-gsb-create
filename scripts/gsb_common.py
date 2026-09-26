@@ -36,13 +36,12 @@ RESULT_SHEET = "gsb"
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
-# 模型并发默认值：跑 2 路。
+# 模型并发默认起点：6 路。
 #
-# 2026-09-21 的阶梯压测结论仍是 1-2 路稳定、3 路起抖、4 路以上掉一半到四分之三。
-# 虽然当天用户把默认临时定为 6，但后面批次持续出现 throttle、stalled 和整侧重跑，
-# 实际墙钟反而变长。这里把默认收回稳定档；确认真实额度有余量时，再显式传更高的
-# --parallel / --machine-parallel。实际上限仍由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
-DEFAULT_PARALLEL = 2
+# auto 模式从 6 起步；每连续稳定一批才 +1，最多到 8。一旦撞限流或网关 5xx，
+# 立即 -1，避免原来按比例降档时直接从 6 砍到 4。实际硬上限仍由
+# gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
+DEFAULT_PARALLEL = 6
 
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
 # 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。

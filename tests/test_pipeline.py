@@ -1121,17 +1121,34 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
 
 
 def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
-    """auto 模式从 2 起跑，连续成功后升到 3，撞限流立刻回稳定档。"""
-    pressure = RUN.GatewayPressure(tmp_path, 2, auto_parallel=True)
+    """auto 模式默认从 6 起跑，连续成功后升到 8，撞限流按 1 递减。"""
+    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
 
     for _ in range(RUN.AUTO_RAMP_SUCCESSES):
         pressure.note_success()
 
-    assert pressure.base == 3 and pressure.parallel == 3
+    assert pressure.base == 7 and pressure.parallel == 7
+    pressure.last_ramp = 0
+    for _ in range(RUN.AUTO_RAMP_SUCCESSES):
+        pressure.note_success()
+    assert pressure.base == 8 and pressure.parallel == 8
+    assert pressure.capacity == 8
     pressure.throttle(source="test")
-    assert pressure.base == 2 and pressure.parallel == 2
+    assert pressure.base == 7 and pressure.parallel == 7
+    pressure.throttle(source="test")
+    assert pressure.base == 6 and pressure.parallel == 6
+
+
+def test_auto_parallel_ignores_stale_low_snapshot(tmp_path: Path) -> None:
+    """新批次必须从 6 起步，不继承上一次已经降到 2 的旧档。"""
+    shared = tmp_path / "shared-pressure.json"
+    C.write_json(shared, {"base_parallel": 2, "level": 2, "last_throttle": time.time()})
+
+    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True, shared_path=shared)
+
+    assert pressure.base == 6 and pressure.parallel == 6
 
 
 def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
@@ -3363,11 +3380,11 @@ def test_claude_slots_bound_concurrency() -> None:
     assert slots.try_acquire() is True
 
 
-def test_runner_parallel_default_is_two() -> None:
-    """默认并发回到实测稳定档 2；上限仍保留 6，需要时显式调高。"""
+def test_runner_parallel_default_is_six() -> None:
+    """默认从 6 起跑；auto 连续稳定后最高探到 8。"""
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
-    assert args.parallel == 2 == C.DEFAULT_PARALLEL
-    assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
+    assert args.parallel == 6 == C.DEFAULT_PARALLEL
+    assert RUN.GATEWAY_CONCURRENCY_CEILING == 8
 
 
 def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
