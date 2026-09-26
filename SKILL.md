@@ -61,6 +61,9 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   **5 分只留给挑不出毛病的交付**：默认给 4 分并写清那一处小问题；反例里有报错、没变化、
   超时这类不好的证据就别给 5 分。反过来，给了 5 分那格就不许出现缺口，描述里写着缺口
   `gsb_integrity.py check` 直接拦。判虚假成功要写清宣称改了什么与实际改了什么。
+  **运行失败和明确缺项有硬上限**：界面起不来、页面空白或最终构建不通过时不得超过 3 分，
+  没有形成可用结果时优先打 2 分；提示词明确要求没有实现时也不得超过 3 分，缺项原始要求写进
+  `未实现需求`。这两条由 `gsb_integrity.py check` 硬拦。
   描述 80 到 260 汉字、通常两句话；做到的点带上跑出来的具体值即可，5 分那格没有问题时
   至少要有实测数值撑着，非 5 分则看那一处问题句有没有点名文件、命令、报错原文或实测数值。
   允许与 GSB 分析有少量重复，**严禁整段照抄**（公共块 >= 16 字直接拦），A、B 两侧互相也
@@ -431,6 +434,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | Same 兜底 | `gsb_reason.py check`、`gsb_result.py validate`、`gsb_submit.py preview/submit` | Same 至少 260 汉字、点到两处具体对象、收尾写明为什么分不出高下；必须带 `Same核查` 四角度留痕（每项 ≥30 汉字、合计 ≥120、至少两项落到锚点对象）；必须过 `adversarial` 独立复核，判定"确有差异"或模型不可用都拦，人工确认写 `runs/same-approved.json`；整批 Same 超过一半直接拦（提交链路整批停下不建单），超过三成给提示 |
 | 逐句复核 | `gsb_reason.py review`、`gsb_result.py validate`、`gsb_submit.py` | 抓第一人称、核对动作、演示过程与素材外的具体对象，落 `round-1.reason-review.json`；可疑句不为 0 不许写表、不许提交 |
 | 交付完整性 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | A / B 两侧缺失或打分不在 1 到 5、描述不在 80 到 260 汉字、非 5 分那一处问题没点名文件/命令/报错原文/实测数值、5 分整段没有任何实测数值或文件名、出现录屏与验收现场口径，都拦 |
+| 完整性评分硬上限 | `gsb_integrity.py check`、`gsb_result.py validate`、`gsb_submit.py` | 界面起不来、页面空白或最终构建不通过，最高 3 分，没有可用主流程时优先 2 分；提示词明确要求没有实现，最高 3 分。缺项要写进同侧 `未实现需求`；验收代码核对有“没有命中”时也会提示确认并降分 |
 | 完整性描述要像人话 | `gsb_integrity.py check`、`gsb_integrity.py review` | 描述里出现「改动落在 / 落点是 / 触发点在 / 实际行为是 / 后果是 / 反例 / 逐条核对 / 核对依据 / 本侧 / 该侧 / 这一侧 / 那一侧」这类内部核对格式，直接拦 |
 | 完整性描述不露验收方式 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「代码 / 源码 / 静态分析 / 读代码 / 无头浏览器 / 起了服务 / 模拟点击 / 点了一遍 / 走了一遍」这类词直接拦：描述只写产品事实，不写我们是怎么查出来的 |
 | 完整性描述不许 AI 腔 | `gsb_integrity.py check`、`gsb_integrity.py review` | 出现「首先 / 其次 / 此外 / 与此同时 / 综上所述 / 整体来看 / 可以看出 / 值得注意 / 旨在 / 极大地 / 显著提升 / 很好地 / 流畅 / 完善 / 丰富 / 良好 / 不仅」这类词直接拦，换成人话 |

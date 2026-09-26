@@ -4000,6 +4000,7 @@ def _integrity_side(**overrides) -> dict:
             "触发节点": "空态下只显示一行灰字（Sidebar.tsx 的 empty 分支）",
             "实际行为": "只在空态渲染一行灰字，没有做引导按钮",
             "后果": "用户第一次进来不知道要先添加元件",
+            "未实现需求": [],
             "依据": ["A.diff", "A.trace", "A.startup"]}
     data.update(overrides)
     return data
@@ -4060,6 +4061,55 @@ def test_integrity_startup_failure_cannot_claim_available() -> None:
     assert INTEG.startup_claim_problems("B", bad, facts)
     assert INTEG.startup_claim_problems(
         "A", bad, {"A": {"startup": {"startup_failed": "", "page_error": ""}}}) == []
+
+
+def test_integrity_runtime_failure_caps_score_at_three() -> None:
+    """启动失败、页面空白或最终构建不通过时，完整性最高 3 分。"""
+    startup_facts = {"A": {"startup": {"startup_failed": "5103 端口没有监听"}}}
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=4), reason_text="", facts=startup_facts)
+    assert any("不得超过 3 分" in item for item in problems), problems
+    _, warnings = INTEG.side_problems(
+        "A", _integrity_side(打分=3), reason_text="", facts=startup_facts)
+    assert any("优先打 2 分" in item for item in warnings), warnings
+
+    build_facts = {"A": {"trace_summary": {
+        "commands": [{"tool_use_id": "build-1", "kind": "build",
+                      "command": "npm run build", "is_error": True, "exit_code": 1}],
+        "failures": [{"tool_use_id": "build-1",
+                      "error": "vite build\nCannot find native binding"}],
+    }}}
+    problems, _ = INTEG.side_problems(
+        "A", _integrity_side(打分=4), reason_text="", facts=build_facts)
+    assert any("最终构建未通过" in item for item in problems), problems
+
+    # build 成功后紧跟的 git safe.directory 报错不是构建失败。
+    git_only = {"A": {"trace_summary": {
+        "commands": [{"tool_use_id": "build-2", "kind": "build",
+                      "command": "npm run build && git status",
+                      "is_error": True, "exit_code": 128}],
+        "failures": [{"tool_use_id": "build-2",
+                      "error": "✓ built in 227ms\nfatal: detected dubious ownership"}],
+    }}}
+    assert INTEG.build_failure(git_only, "A")["failed"] is False
+    # 事实卡没保留链式命令的失败原文时，也不能把后段 git 报错误判成构建失败。
+    chained_unknown = {"A": {"trace_summary": {
+        "commands": [{"tool_use_id": "build-3", "kind": "build",
+                      "command": "npm run build 2>&1 | tail -5 && git status --short",
+                      "is_error": True, "exit_code": 128}],
+        "failures": [],
+    }}}
+    assert INTEG.build_failure(chained_unknown, "A")["failed"] is False
+
+
+def test_integrity_missing_requirement_caps_score_at_three() -> None:
+    """提示词明确要求没有实现时，完整性最高 3 分。"""
+    missing = _integrity_side(打分=4, 未实现需求=["支持导入 CSV 并回显字段映射"])
+    problems, _ = INTEG.side_problems("A", missing, reason_text="")
+    assert any("未实现需求" in item and "不得超过 3 分" in item for item in problems), problems
+    ok = _integrity_side(打分=3, 未实现需求=["支持导入 CSV 并回显字段映射"])
+    problems, _ = INTEG.side_problems("A", ok, reason_text="")
+    assert not any("不得超过 3 分" in item for item in problems), problems
 
 
 def test_integrity_five_needs_counter_examples_and_grounds() -> None:
@@ -4406,6 +4456,10 @@ def test_integrity_docs_and_gate_wiring() -> None:
     assert "三类" in rubric
     assert INTEG.REASON_OVERLAP_BLOCK == 16 and INTEG.SIDES_BLOCK == 24
     assert "16 字" in rubric and "24 字" in rubric
+    assert INTEG.RUNTIME_FAILURE_SCORE_CAP == 3 and INTEG.MISSING_REQUIREMENT_SCORE_CAP == 3
+    assert "优先打" in skill and "优先打" in rubric
+    assert "未实现需求" in skill and "未实现需求" in rubric
+    assert "未实现需求" in result_doc
     # 甲方 2026-09-24 定稿：5 分表示挑不出毛病（描述里不许写缺口），非 5 分必须写出那一处
     samples = (SKILL / "references" / "integrity-samples.md").read_text(encoding="utf-8")
     assert "integrity-samples.md" in skill and "integrity-samples.md" in rubric

@@ -17,6 +17,7 @@
     "实际行为": "非 5 分必填：模型实际做了什么",
     "后果": "非 5 分必填：造成的客观后果（业务影响）",
     "反例": [{"场景": "...", "动作": "...", "观察": "..."}],   # 5 分必填，至少 3 类
+    "未实现需求": ["提示词里的明确要求原文"],                 # 有缺项时必填并限制最高 3 分
     "依据": ["A.diff", "A.trace", "A.startup"]
   },
   "B": { ... }
@@ -26,6 +27,8 @@
   * 5 分表示这份交付挑不出毛病 —— 描述里不许出现任何瑕疵与缺口；
     探针反例里已经有不好的证据（报错、没变化、超时、空态缺说明……）就不要给 5 分，往下调一档。
   * 非 5 分的描述里必须点出那一处：哪次改动 / 哪个文件、什么条件下、用户会看到什么。
+  * 启动失败、页面空白或最终构建不通过，最高 3 分；没有形成可用结果时优先 2 分。
+  * 提示词明确要求没有实现时，最高 3 分。
 
 用法：
   python3 scripts/gsb_integrity.py digest  --parent <P> --range 1-21     # 写描述前先看原料
@@ -59,6 +62,8 @@ REVIEW_NAME = "round-1.integrity-review.json"
 SIDES = ("A", "B")
 
 SCORE_MIN, SCORE_MAX = 1, 5
+RUNTIME_FAILURE_SCORE_CAP = 3
+MISSING_REQUIREMENT_SCORE_CAP = 3
 # 甲方 2026-09-24 定稿：描述通常两句话，80 到 260 汉字
 MIN_HAN, MAX_HAN = 80, 260
 
@@ -175,6 +180,15 @@ GAP_MARKER_PHRASES = [
 ]
 # 2026-09-25：启动失败或页面空白时，前半句不能再写功能已经可用。
 STARTUP_FAILURE_FIELDS = ("startup_failed", "page_error")
+BUILD_COMMAND_RE = re.compile(
+    r"npm run build|vite build|next build|go build|cargo build|\bmake\b", re.IGNORECASE)
+BUILD_FAILURE_RE = re.compile(
+    r"Cannot find native bind|ERR_MODULE_NOT_FOUND|Could not resolve|"
+    r"Failed to resolve|Rollup failed|error during build|build failed|"
+    r"failed to compile|Compilation failed",
+    re.IGNORECASE,
+)
+BUILD_SUCCESS_RE = re.compile(r"✓ built|built in|dist/index\.html|dist/assets/", re.IGNORECASE)
 STARTUP_COMPLETION_CLAIM_PATTERNS = (
     re.compile(r"已经(?:可用|接入|接通|完成|落地|支持)"),
     re.compile(r"(?:可以|能够)(?:看到|查看|使用|进入|操作|继续|打开)"),
@@ -335,9 +349,122 @@ def startup_claim_problems(side: str, text: str, facts: dict) -> list[str]:
     ]
 
 
+def build_failure(facts: dict, side: str) -> dict:
+    """看这一侧最后一次 build 命令是否失败；后面的 git 报错不算 build 失败。"""
+    summary = ((facts.get(side) or {}).get("trace_summary") or {})
+    commands = summary.get("commands") or []
+    failures = {
+        str(item.get("tool_use_id") or ""): str(item.get("error") or "")
+        for item in (summary.get("failures") or []) if isinstance(item, dict)
+    }
+    builds = [item for item in commands if isinstance(item, dict)
+              and (item.get("kind") == "build"
+                   or BUILD_COMMAND_RE.search(str(item.get("command") or "")))]
+    if not builds:
+        return {"failed": False, "command": "", "error": ""}
+    last = builds[-1]
+    error = failures.get(str(last.get("tool_use_id") or ""), "")
+    exit_code = last.get("exit_code")
+    failed = False
+    if error:
+        if BUILD_FAILURE_RE.search(error):
+            failed = True
+        elif BUILD_SUCCESS_RE.search(error):
+            failed = False
+        elif last.get("is_error") or exit_code not in (None, 0):
+            failed = not bool(re.search(r"&&|;|\|\|", str(last.get("command") or "")))
+    elif last.get("is_error") or exit_code not in (None, 0):
+        # 命令后面串了 git/echo 等步骤但事实卡没保留错误原文时，不把它硬判成 build 失败，
+        # 避免把 build 成功后 git safe.directory 之类的报错误伤成构建不通过。
+        failed = not bool(re.search(r"&&|;|\|\|", str(last.get("command") or "")))
+    return {
+        "failed": failed,
+        "command": str(last.get("command") or ""),
+        "error": error,
+        "exit_code": exit_code,
+    }
+
+
+def runtime_failure_reasons(side: str, facts: dict) -> list[str]:
+    if not facts:
+        return []
+    reasons = []
+    startup = ((facts.get(side) or {}).get("startup") or {})
+    startup_error = next(
+        (str(startup.get(key) or "").strip() for key in STARTUP_FAILURE_FIELDS
+         if str(startup.get(key) or "").strip()),
+        "",
+    )
+    if startup_error or startup.get("listening") is False:
+        reasons.append(f"启动失败或页面空白（{startup_error or '服务未监听'}）")
+    build = build_failure(facts, side)
+    if build.get("failed"):
+        detail = str(build.get("error") or "").splitlines()[0:2]
+        reasons.append(
+            f"最终构建未通过（{build.get('command') or 'build'}"
+            f"{'：' + ' / '.join(detail) if detail else ''}）"
+        )
+    return reasons
+
+
+def declared_missing_requirements(data: dict) -> list[str]:
+    value = data.get("未实现需求") or data.get("需求缺口") or []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def audit_missing_requirements(parent: Path, folder: str, side: str) -> list[str]:
+    path = C.task_paths(parent, folder)["verify"] / f"round-1.audit-{side}.json"
+    audit = C.read_json(path, {}) or {}
+    missing = []
+    for item in audit.get("需求点") or []:
+        if not isinstance(item, dict) or item.get("背景"):
+            continue
+        verdict = str(item.get("判定") or "")
+        if "没有命中" in verdict or "要看一眼是不是漏做" in verdict:
+            point = str(item.get("需求点") or "").strip()
+            if point:
+                missing.append(point)
+    return missing
+
+
+def score_cap_problems(side: str, data: dict, facts: dict) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    warnings: list[str] = []
+    score = data.get("打分")
+    if not isinstance(score, int) or isinstance(score, bool):
+        return problems, warnings
+    runtime = runtime_failure_reasons(side, facts)
+    if runtime:
+        detail = "；".join(runtime)
+        if score > RUNTIME_FAILURE_SCORE_CAP:
+            problems.append(
+                f"{side} 侧已经出现 {detail}，完整性打 {score} 分超过上限："
+                f"启动失败或构建不通过时不得超过 {RUNTIME_FAILURE_SCORE_CAP} 分，"
+                "不能形成可用结果时优先打 2 分"
+            )
+        elif score == RUNTIME_FAILURE_SCORE_CAP:
+            warnings.append(
+                f"{side} 侧出现 {detail}，但完整性打了 3 分：默认优先打 2 分；"
+                "只有仍保留可验证的部分可用流程且描述写清时，才保留 3 分"
+            )
+    missing = declared_missing_requirements(data)
+    if missing and score > MISSING_REQUIREMENT_SCORE_CAP:
+        problems.append(
+            f"{side} 侧「未实现需求」列了 {len(missing)} 条，完整性却打 {score} 分："
+            f"提示词明确要求没有实现时不得超过 {MISSING_REQUIREMENT_SCORE_CAP} 分。"
+            f"缺项示例：{missing[0][:60]}"
+        )
+    return problems, warnings
+
+
 # ---------------------------------------------------------------- 校验
 
-def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[list[str], list[str]]:
+def side_problems(side: str, data: dict | None, *, reason_text: str,
+                  facts: dict | None = None) -> tuple[list[str], list[str]]:
     """单侧完整性：硬问题与提示分开返回。"""
     problems: list[str] = []
     warnings: list[str] = []
@@ -348,6 +475,9 @@ def side_problems(side: str, data: dict | None, *, reason_text: str) -> tuple[li
     score = data.get("打分")
     if not isinstance(score, int) or isinstance(score, bool) or not (SCORE_MIN <= score <= SCORE_MAX):
         problems.append(f"{tag}完整性打分不合法：{score!r}，只能是 1 到 5 的整数")
+    cap_hard, cap_warn = score_cap_problems(side, data, facts or {})
+    problems.extend(cap_hard)
+    warnings.extend(cap_warn)
     text = str(data.get("描述") or "")
     count = han(text)
     if count < MIN_HAN:
@@ -535,12 +665,24 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     reason = reason if reason is not None else R.load_reason(parent, folder)
     reason_text = str((reason or {}).get("理由") or "")
     verdict = str((reason or {}).get("结论") or "")
+    facts = R.load_facts(parent, folder) or {}
     problems: list[str] = []
     warnings: list[str] = []
     for side in SIDES:
-        side_hard, side_warn = side_problems(side, data.get(side), reason_text=reason_text)
+        side_hard, side_warn = side_problems(
+            side, data.get(side), reason_text=reason_text, facts=facts)
         problems.extend(side_hard)
         warnings.extend(side_warn)
+        audit_missing = audit_missing_requirements(parent, folder, side)
+        declared_missing = declared_missing_requirements(data.get(side) or {})
+        if audit_missing and not declared_missing:
+            score = (data.get(side) or {}).get("打分")
+            warnings.append(
+                f"{side} 侧代码核对有 {len(audit_missing)} 条明确要求没有命中"
+                f"（示例：{audit_missing[0][:60]}）：确认未实现就写进「未实现需求」，"
+                f"并把完整性压到 {MISSING_REQUIREMENT_SCORE_CAP} 分及以下"
+                + (f"；当前是 {score} 分" if isinstance(score, int) else "")
+            )
     pair_hard, pair_warn = pair_problems(data.get("A"), data.get("B"), verdict)
     problems.extend(pair_hard)
     warnings.extend(pair_warn)
@@ -548,7 +690,6 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     #   1) 点到对侧改的文件 —— 平台必打回，硬拦；
     #   2) 是自己改的文件、但轨迹里没有编辑事件（模型可能用 heredoc 重写）—— 平台时打回时放过，
     #      只提示，让人回头核对。
-    facts = R.load_facts(parent, folder) or {}
     for side in SIDES:
         problems.extend(
             startup_claim_problems(side, str((data.get(side) or {}).get("描述") or ""), facts)
@@ -767,6 +908,7 @@ def cmd_digest(args) -> None:
             continue
         folder = task["子文件夹名称"]
         facts = C.read_json(C.task_paths(parent, folder)["verify"] / R.FACTS_NAME, {}) or {}
+        integrity = load_integrity(parent, folder)
         entry = {"编号": task["编号"], "folder": folder,
                  "prompt": C.prompt_for_side(task),
                  "需求点": [s for s in re.split(r"[。；\n]", C.prompt_for_side(task)) if len(s) >= 6]}
@@ -790,6 +932,9 @@ def cmd_digest(args) -> None:
                 "报错事件": failures[:8],
                 "启动复核": {k: v for k, v in (data.get("startup") or {}).items()
                              if k in ("listening", "ready_seconds", "startup_failed", "failed_reason")},
+                "构建复核": build_failure(facts, side),
+                "未实现需求": declared_missing_requirements(integrity.get(side) or {}),
+                "代码核对未命中": audit_missing_requirements(parent, folder, side),
                 "自述摘要": _last_assistant_text(parent, folder, side)[:240],
             }
         rows.append(entry)
@@ -811,6 +956,7 @@ def cmd_brief(args) -> None:
             continue
         folder = task["子文件夹名称"]
         facts = R.load_facts(parent, folder) or {}
+        integrity = load_integrity(parent, folder)
         reason = R.load_reason(parent, folder) or {}
         entry = {"编号": task["编号"], "folder": folder, "结论": reason.get("结论", ""),
                  "需求点": [part.strip() for part in re.split(r"[。；\n]", C.prompt_for_side(task))
@@ -823,7 +969,10 @@ def cmd_brief(args) -> None:
             entry[side] = {
                 "产物里改过的文件": files,
                 "轨迹里落过笔的文件": sorted(edited),
-                "打分": (load_integrity(parent, folder).get(side) or {}).get("打分", ""),
+                "打分": (integrity.get(side) or {}).get("打分", ""),
+                "构建复核": build_failure(facts, side),
+                "未实现需求": declared_missing_requirements(integrity.get(side) or {}),
+                "代码核对未命中": audit_missing_requirements(parent, folder, side),
                 # 写描述时的观察值来源：反例里的实测结果，翻成人话写进去，别抄整段界面原文
                 "反例观察": [{"场景": case.get("场景"), "观察": case.get("观察")}
                             for case in (entry_probe.get("反例") or []) if isinstance(case, dict)],
@@ -847,6 +996,10 @@ def cmd_brief(args) -> None:
             "反例本身不要抄进描述。",
             "5 分默认不给：需求逐条对得上、边界也没留下问题才给，且要在核对依据里写清对过什么。"
             "一列里 5 分超过四成，回头逐条重看。",
+            "启动失败、页面空白或最终构建不通过时，完整性不得超过 3 分；"
+            "没有形成可用结果时优先打 2 分。",
+            "提示词里有明确要求没有实现时，不得超过 3 分。确认缺项后写入 round-1.integrity.json "
+            "对应侧的「未实现需求」，每条写清楚题面里的原始要求。",
         ],
         "rows": rows,
     })
