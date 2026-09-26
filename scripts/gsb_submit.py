@@ -94,9 +94,9 @@ DISCARDED_STATUSES = {"DISCARDED", "CANCELLED", "QC_FAILED", "FAILED"}
 # 质检规则码与可返修性（平台前端文案，见 references/solo-qa-gsb-submit-api.md）。
 # 不可返修的规则自动 fix 没有意义：改哪几列都过不了，只能换题或重跑。
 # 边界要挤掉下划线：qc_risk_flag 里的 MEMORY_CHEAT 不能被当成规则 C
-RULE_RE = re.compile(r"(?<![A-Za-z0-9_])(A|C|P[1-3]|G(?:1[01]|[1-9])|T[1-5])(?![0-9A-Za-z_])")
+RULE_RE = re.compile(r"(?<![A-Za-z0-9_])(A|C|P[1-3]|G(?:1[0-2]|[1-9])|T[1-5])(?![0-9A-Za-z_])")
 UNFIXABLE_RULES = {"A", "C", "P1", "P2", "P3", "T2", "T3"}
-FIXABLE_RULES = {"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11",
+FIXABLE_RULES = {"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12",
                  "T1", "T4", "T5"}
 RETRY_METHODS = {"GET", "PUT", "DELETE"}
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
@@ -704,6 +704,12 @@ def repair_route(record: dict | None, detail: dict | None = None) -> dict:
                 "原因": f"平台按「理由与轨迹对不上」拒过 {trajectory} 次，每次都点名轨迹里的"
                         "具体位置（实测 cc-01709 #12 连提 4 次全挂），重提没用",
                 "怎么写": "按平台原话里的轨迹位置逐条核对，改成与轨迹一致的写法"}
+    codes = set(rule_codes(record or {})) | set(rule_codes(detail or {}))
+    if "G12" in codes:
+        return {"方式": "改写",
+                "原因": "平台按 G12 判交付完整性描述重复；原样重提不会改变与已有数据的相似度",
+                "怎么写": "按 gsb_integrity.py 的同批或近似题查重结果，重写被点名的 A/B "
+                          "完整性描述，只写这条自己的用户结果、边界和实测值"}
     if coverage >= COVERAGE_REJECT_LIMIT + 1:
         return {"方式": "改写",
                 "原因": f"同一条文案被「过程与产物未同时覆盖」拒过 {coverage} 次，"
@@ -1465,7 +1471,8 @@ def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: 
     if status != 200:
         return {"编号": number, "ok": False, "stage": "detail", "detail": field_errors(detail)}
     route = repair_route(record, detail)
-    # 「改写」类（G6 与轨迹对不上、同文案被覆盖度规则拒过多次）不许原样重提：
+    # 「改写」类（G6 与轨迹对不上、G12 描述重复、同文案被覆盖度规则拒过多次）
+    # 不许原样重提：
     # 表里文案和平台上那份一字不差的话，PUT 出去还是同样的内容，平台照样拒。
     if route["方式"] == "改写":
         # 2026-09-23：平台也会按 G12 / G13 打回**交付完整性描述**，那种情况只改描述、理由没动，

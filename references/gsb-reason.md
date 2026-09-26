@@ -403,8 +403,9 @@ python3 scripts/gsb_reason.py check --parent <父目录> --range 1-21
   判据回测 46 条已通过的理由分别误伤 18 与 24 条、还漏掉真被打回的那条。
   写的时候按 `brief` 的「过程素材」让一侧有一处「这么做导致什么」的句子就够；
   想照平台口径自查，跑 `python3 scripts/gsb_reason.py coverage --parent <父目录> --range <编号>`
-  （只留档与提示，不拦）；被这条打回时按 [solo-qa-gsb-submit-api.md](solo-qa-gsb-submit-api.md)
-  的「先原样重提」处理。
+  （只留档与提示，不拦）；被这条打回时先原样重提一次。2026-09-26 实测 5 条 G5 只有 2 条
+  一次原样重提通过，另外 3 条第二次仍被打回，必须跑 `brief`、`digest` 从原始轨迹补真实
+  失败与返工事件、再 `bind-process` 与 `review` 后改写。不要把同一条理由反复重提。
 
 `check` 输出里 `problems` 是不合格项，`warnings` 只是提示（措辞像依赖或网络、
 动作或文件断言看不出属于哪一侧），不拦但不该忽略。

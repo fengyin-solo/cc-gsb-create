@@ -2240,8 +2240,8 @@ def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
         record["判定"] = "模型不可用"
         record["说明"] = f"{result.get('reason')} {str(result.get('detail', ''))[:160]}".strip()
         record["提示"] = ["模型不可用，这条自查跳过；覆盖度是模型判断，平台那边同一条文案会翻转，"
-                          "先照常提交，被这条打回时按 references/solo-qa-gsb-submit-api.md 的"
-                          "「先原样重提」处理"]
+                          "先照常提交；被这条打回时先按 references/solo-qa-gsb-submit-api.md "
+                          "重提一次，仍打回就跑 brief/digest/bind-process 补真实过程后改写"]
         return record
     raw = str(result.get("text") or "")
     parsed = _parse_json_object(raw)

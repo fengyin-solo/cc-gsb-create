@@ -1690,6 +1690,7 @@ def test_record_category_splits_fixable_and_not() -> None:
     assert SUB.record_category(None) == "还没提交"
     # qc_risk_flag 里的 MEMORY_CHEAT 不能被当成规则 C
     assert SUB.rule_codes(rec(qc_hit_rule="T2", qc_risk_flag="MEMORY_CHEAT")) == ["T2"]
+    assert SUB.rule_codes(rec(qc_hit_rule="G12")) == ["G12"]
 
 
 def test_repair_route_splits_coverage_from_trajectory() -> None:
@@ -1711,6 +1712,12 @@ def test_repair_route_splits_coverage_from_trajectory() -> None:
     ]}
     route = SUB.repair_route(trajectory)
     assert route["方式"] == "改写" and "轨迹" in route["原因"]
+    # G12 是完整性描述查重，原样重提只会重复提交同一段文字。
+    duplicate = {"status": "PENDING_FIX", "qc_hit_rule": "G12",
+                 "qc_hit_rule_label": "GSB 规则 G12 · 交付完整性描述重复",
+                 "qc_summary": "A-交付完整性描述与已有数据重复，相似度 32.6%"}
+    route = SUB.repair_route(duplicate)
+    assert route["方式"] == "改写" and "完整性描述" in route["怎么写"]
 
 
 class _CheckApi:
