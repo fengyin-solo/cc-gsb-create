@@ -226,6 +226,30 @@ def test_reason_allows_behavior_and_diff_stats() -> None:
     assert any("退出码" in p for p in exit_codes)
 
 
+def test_reason_blocks_edit_count_wording() -> None:
+    """同一个文件改了几次、验证第几次才通过这类计数一看就是分析轨迹得出来的，直接拦。"""
+    keep = GOOD_REASON.replace(
+        "另外 A 在收尾时补跑了前端构建，B 全程只读了文件没有跑过任何校验，",
+        "另外 A 在收尾时补跑了前端构建，B 全程只读了文件没有跑过任何校验，",
+    )
+    for text in (
+        keep.replace("B 全程只读了文件没有跑过任何校验",
+                     "B 把同一个文件改了 3 次，也返工过两回，收尾没跑过校验"),
+        keep.replace("B 全程只读了文件没有跑过任何校验",
+                     "B 那次验证第 3 次才跑通，收尾没跑过校验"),
+        keep.replace("B 全程只读了文件没有跑过任何校验",
+                     "B 把接口改了三回，收尾没跑过校验"),
+    ):
+        problems = R.check_one(text, "A 更好")
+        assert any("改动了几次" in p or "第几次才通过" in p for p in problems)
+    # 行为描述照旧放行
+    assert R.check_one(
+        keep.replace("B 全程只读了文件没有跑过任何校验",
+                     "B 在同一处反复返工，第一次跑验证还报错退出，后来重新跑通，收尾没跑过校验"),
+        "A 更好",
+    ) == []
+
+
 def test_reason_blocks_implementation_inventory_tone() -> None:
     """理由写成实现清单、A/B 对仗或书面词，都要拦下来。"""
     inventory = (

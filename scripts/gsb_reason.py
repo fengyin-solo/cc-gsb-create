@@ -109,6 +109,21 @@ TRACE_METRIC_PATTERNS = [
      "产物 diff 的增删行数，只写改了哪些文件"),
 ]
 
+# 改动次数与“第几次才通过”这类计数只能对着轨迹数出来，人看两个提交时不知道改了几次。
+# 一律换成行为描述：反复改同一个文件、验证先失败后修正、后来重新跑通。
+EDIT_COUNT_PATTERNS = [
+    (re.compile(r"(?:改|修改|调整|编辑|重写|返工|返修|重做)"
+                r"[^，。；]{0,6}?(?:\d+|[一二三四五六七八九十两]+)\s*(?:次|遍|回)"),
+     "同一处改动了几次这类计数，一看就是对着轨迹数出来的，改成反复改同一个文件这类行为描述"),
+    (re.compile(r"(?<!第)(?:\d+|[一二三四五六七八九十两]+)\s*(?:次|遍)\s*"
+                r"(?:修改|改动|调整|编辑|重写|返工|返修|重做)"),
+     "同一处改动了几次这类计数，一看就是对着轨迹数出来的，改成反复改同一个文件这类行为描述"),
+    (re.compile(r"第\s*(?:\d+|[一二三四五六七八九十两]+)\s*(?:次|遍|回)\s*才\s*"
+                r"(?:通过|跑通|成功|过)"),
+     "验证第几次才通过这类计数，改成先失败、后来重新跑通这类行为描述"),
+]
+TRACE_METRIC_PATTERNS.extend(EDIT_COUNT_PATTERNS)
+
 # 跑题时遇到的网络与依赖类问题不是模型差异，不许进理由；产物本身对依赖的处理照旧可以写
 DEP_NET_TERMS = ["依赖", "网络", "pip", "npm install", "node_modules", "requirements",
                  "registry", "镜像源", "代理", "证书", "包版本", "安装"]
@@ -562,6 +577,7 @@ REVIEW_PROMPT = """你在复核一条 GSB pair-wise 对比理由有没有越界�
   没提交进 git 的脚本、落在 /tmp 的一次性脚本；这些是场外环境，不是 A、B 两次模型运行的差异；
 - 容器、镜像、挂载、网关这类跑题环境词；
 - 工具调用次数、失败次数、事件条数、token、session id 这类机械统计；
+- 改动次数：同一个文件改了 3 次、某处返工两次、验证第 2 次才通过这类只能对着轨迹数出来的计数；
 - 像在分析或复述轨迹、日志、执行记录、工具记录，或写“过程上 / 过程分析”这类分析器口吻；
 - 素材里找不到出处的具体文件名、命令或报错。
 - 与轨迹相悖的复述：轨迹里没有的动作、把失败写成通过、把某一侧做的事或报的错安到另一侧头上；
@@ -784,7 +800,7 @@ def cmd_brief(args) -> None:
                 "素材只有三处：两次模型运行的轨迹行为线索、A/B 产物 diff、启动复核结果"
                 "（哪条启动命令、有没有监听、报错原文）。录屏是验收取证，不是素材",
                 "与轨迹有关的每一句都要以那一侧的轨迹原文为准：做了什么、跑了什么命令、"
-                "结果如何、卡在哪、改了几轮，逐句能在 A.trace / B.trace 里回查；"
+                "结果如何、卡在哪、返工过没有，逐句能在 A.trace / B.trace 里回查；"
                 "轨迹里没有的不许推测补写，轨迹里是失败的不许写成通过，某一侧做的事不许"
                 "安到另一侧头上。平台按 G6「理由与轨迹对不上」拿轨迹逐条核",
                 "不许写自己怎么核对、怎么复现、怎么点界面：第一人称、实测、重新拉一份、"
@@ -800,9 +816,12 @@ def cmd_brief(args) -> None:
                 "产物本身对依赖的处理可以写，例如脚本会按顺序装前后端依赖、把依赖写进 requirements",
                 "出了具体数字就必须能核对：文件数要和产物 diff 对得上；"
                 "不许写增删行数、退出码，也不许写工具调用次数、失败次数这类从轨迹里数出来的量",
+                "改动次数也不许写：同一个文件改了几次、某处返工几次、验证第几次才通过，"
+                "这些只有对着轨迹数才数得出来，一看就不是在看两个提交；"
+                "改成反复改同一个文件、第一次报错后来才跑通这类行为描述",
                 "过程写成发生了什么：卡在哪个文件、试了什么、失败后怎么修正、最后结果怎样；"
-                "不要写轨迹、日志、执行记录、工具调用次数、失败次数、事件条数、token、"
-                "session id，也不要写过程上、过程分析这类分析器口吻",
+                "不要写轨迹、日志、执行记录、工具调用次数、失败次数、改动次数、事件条数、"
+                "token、session id，也不要写过程上、过程分析这类分析器口吻",
                 "某一侧产物起不来就照实写，写成产物的性质：哪条启动命令、报了什么错、"
                 "用户会遇到什么；不许写验收或录制时启动失败，也不许替它修好再跑。"
                 "如果起不来的原因是网络或依赖，这条不写理由，判无效轮，修好环境重跑",
@@ -817,7 +836,8 @@ def cmd_brief(args) -> None:
                 "说某一侧跑过某条验证命令，那一侧的轨迹里必须真有这条命令且跑通了",
                 "验证结论要和轨迹对得上：某一侧那条验证第一次是报错退出的，就不许写成"
                 "一次通过、一遍过（平台按 G6·理由与轨迹不符 会拿轨迹逐条核）；"
-                "下面「验证过程」写清了每侧第几次才跑通，照它写",
+                "下面「验证过程」写清了每侧第一次是不是就报错退出、后来有没有重新跑通，"
+                "照它写成先失败后修正，但不要写第几次才通过这种计数",
                 "平台有一条覆盖度检查（原话「过程与产物未同时覆盖」），它按 WHEN／WHAT／IMPACT "
                 "三个槽位抽：哪一步触发、做了什么、造成什么后果。写的时候至少让一侧有一处"
                 "「这么做的后果是什么」的句子（例如重开后那条信息就没了、改动没有回归网）；"
@@ -1228,7 +1248,7 @@ def critical_process_issues(facts: dict, side: str) -> list[dict]:
         issues.append({
             "类": "验证首次失败",
             "细节": f"{str(first.get('命令') or '验证命令')[:100]} 第一次报错退出，"
-                    f"第 {digest.get('首次成功是第几条')} 次才跑通",
+                    "后来重新跑才通过",
         })
     summary = (facts.get(side, {}) or {}).get("trace_summary") or {}
     repeated: dict[str, int] = {}
@@ -1238,10 +1258,10 @@ def critical_process_issues(facts: dict, side: str) -> list[dict]:
             repeated[path] = repeated.get(path, 0) + 1
     hot = sorted(((path, count) for path, count in repeated.items() if count >= 3),
                  key=lambda pair: -pair[1])[:2]
-    for path, count in hot:
+    for path, _count in hot:
         issues.append({
             "类": "反复改同一处",
-            "细节": f"{path.rsplit('/', 1)[-1]} 改了 {count} 次",
+            "细节": f"{path.rsplit('/', 1)[-1]} 被反复修改，后来才收敛",
         })
     failures = summary.get("failures") or []
     if failures and not issues:
@@ -1623,7 +1643,7 @@ def verification_claim_problems(text: str, facts: dict) -> list[str]:
     """说某侧"一次通过"时，那一侧轨迹里第一次跑这条验证必须是成功的。
 
     2026-09-21 实测：理由写"B 的 test-mock.js 一次通过"，可轨迹里第一次是
-    Exit code 1，改了几轮才跑通，平台按 G6 打回。这里提前拦下来。
+    Exit code 1，返工过才跑通，平台按 G6 打回。这里提前拦下来。
     """
     problems: list[str] = []
     if not facts:
@@ -1646,7 +1666,7 @@ def verification_claim_problems(text: str, facts: dict) -> list[str]:
                 continue
             first_ok = next((index for index, cmd in enumerate(matched, start=1)
                              if not cmd.get("is_error") and cmd.get("exit_code") in (0, None)), None)
-            detail = f"第 {first_ok} 次才跑通" if first_ok else "后面也没见跑通"
+            detail = "后来重新跑通" if first_ok else "后面也没见跑通"
             problems.append(
                 f"说 {side} 一次通过，但 {side} 轨迹里第一次跑这条验证就报错退出"
                 f"（{detail}），按轨迹改成先失败后修正的写法"
@@ -1655,21 +1675,18 @@ def verification_claim_problems(text: str, facts: dict) -> list[str]:
 
 
 def verification_digest(facts: dict, side: str) -> dict:
-    """brief 用：这一侧验证命令的首次结果与返工次数，写理由时照抄事实。"""
+    """brief 用：这一侧验证命令的首次结果是失败还是成功，写理由时照它写行为，不写次数。"""
     commands = _verification_commands(facts, side, set())
     rows = [{"命令": str(cmd.get("command") or "")[:120],
              "退出码": cmd.get("exit_code"),
              "报错退出": bool(cmd.get("is_error"))}
             for cmd in commands]
-    first_ok = next((index for index, cmd in enumerate(commands, start=1)
-                     if not cmd.get("is_error") and cmd.get("exit_code") in (0, None)), None)
     failed_first = bool(commands) and (bool(commands[0].get("is_error"))
                                        or commands[0].get("exit_code") not in (0, None))
     return {
         "命令": rows[:8],
-        "首次成功是第几条": first_ok,
         "第一次就失败": failed_first,
-        "写法": ("第一次就报错退出过，不许写一次通过；按轨迹写成先失败后修正"
+        "写法": ("第一次就报错退出过，不许写一次通过；写成先失败、后来重新跑通，别写第几次才通过"
                  if failed_first else "第一次就是成功的"),
     }
 
@@ -1983,14 +2000,14 @@ def process_material(facts: dict, side: str) -> list[dict]:
         first = (digest.get("命令") or [{}])[0]
         out.append({
             "类": "验证第一次没跑通",
-            "细节": f"{str(first.get('命令') or '验证命令')[:80]} 第一次退出 "
-                    f"{first.get('退出码')}，第 {digest.get('首次成功是第几条')} 次才通过",
+            "细节": f"{str(first.get('命令') or '验证命令')[:80]} 第一次报错退出，"
+                    "后来重新跑才通过",
         })
     failures = summary.get("failures") or []
     if failures:
         head = str((failures[0] or {}).get("error") or "").strip().splitlines()
         out.append({"类": "工具调用报错",
-                    "细节": f"{len(failures)} 次调用报错，第一次是：{head[0][:80] if head else ''}"})
+                    "细节": f"有一次动作报错：{head[0][:80] if head else ''}"})
     repeated: dict[str, int] = {}
     for item in summary.get("edits") or []:
         path = str((item or {}).get("path") or "")
@@ -1998,11 +2015,12 @@ def process_material(facts: dict, side: str) -> list[dict]:
             repeated[path] = repeated.get(path, 0) + 1
     hot = sorted(((path, count) for path, count in repeated.items() if count >= 3),
                  key=lambda pair: -pair[1])[:2]
-    for path, count in hot:
-        out.append({"类": "反复改同一处", "细节": f"{path.rsplit('/', 1)[-1]} 改了 {count} 次"})
+    for path, _count in hot:
+        out.append({"类": "反复改同一处",
+                    "细节": f"{path.rsplit('/', 1)[-1]} 被反复修改，后来才收敛"})
     noise = summary.get("env_noise") or {}
     if noise.get("heavy"):
-        out.append({"类": "环境噪声", "细节": f"动手前撞了 {len(noise.get('samples') or [])} 次网络或依赖报错"})
+        out.append({"类": "环境噪声", "细节": "动手前反复撞到网络或依赖报错"})
     return out
 
 
