@@ -1,0 +1,153 @@
+# GSB 可选滚动编排
+
+`scripts/gsb_flow.py` 是生产、验收、结果落表和平台提交之间的上层状态机。它不替代
+`gsb_runner.py`、`gsb_recorder.py`、`gsb_reason.py`、`gsb_integrity.py`、
+`gsb_result.py` 或 `gsb_submit.py`，只负责判断每条数据现在能做哪一步、哪些步骤可以
+并行，以及平台提交的账号级窗口顺序。
+
+这不是默认工作流。默认仍是先跑完整批、人工验收、落本地结果表，等用户明确要求后再
+运行 `gsb_submit.py`。只有用户明确要求“一边开展任务，一边质检，一边提交”时，才给
+`gsb_flow.py run` 或 `gsb_batch.py run` 加 `--auto-submit`；不加这个参数时，
+flow 也只做生产、验收和本地落表，不写平台。
+
+## 核心边界
+
+一条数据必须同时满足以下条件，才会进入平台提交队列：
+
+1. A、B 两侧的 side state 都是 `pushed`；
+2. 两侧录屏、验收结果和事实卡完整；
+3. `round-1.reason.json` 与 `round-1.integrity.json` 已由作者写好；
+4. 理由和完整性的逐句复核文件存在，且可疑句数为 0；
+5. `gsb_result.validate_row()` 没有报错，结果行已经写入本地 Excel；
+6. `gsb_submit.py preview` 返回 `will_submit: true`。
+
+任何一项不满足都只在本地阻塞或等待，不会提前建平台记录。
+
+## 四通道
+
+### 生产
+
+`flow run --execute` 在 `production` 非空时后台启动：
+
+```text
+gsb_runner.py pipeline --parent <P> --parallel <N> \
+  --execute --confirm PIPELINE
+```
+
+`pipeline` 已经包含单侧推送后的录屏、页面验收，以及两侧录完后的合并事实卡。
+flow 不并起第二份录屏或事实卡，只在主循环中轮询生产进度。生产进程的 pid、命令
+和日志写在 `runs/flow/producer.json`，`runs/gsb-flow-producer.log` 是子进程日志。
+
+`--production-rounds` 默认是 2：第一次 pipeline 结束后，如果还有未推送的侧，flow
+最多再补一轮，专门捡前一轮被 deferred / failed 的部分。已经 pushed / ready 的侧不会
+重跑。
+
+### 验收
+
+生产后台运行时，flow 仍然持续处理已经两侧就绪的记录：
+
+```text
+gsb_reason.py bind-process --execute
+gsb_reason.py check
+gsb_reason.py review --llm --execute --no-append
+gsb_integrity.py review --execute
+gsb_integrity.py check
+gsb_result.py append --execute --confirm APPEND
+```
+
+`round-1.reason.json` 或 `round-1.integrity.json` 缺失时阶段是 `blocked_author`，
+自动复核不会运行。逐句复核文件只是自动产物，缺失不会把人工作品误判成“作者没写”。
+`round-1.meta.json` 是可选的难度 / profile 覆盖项，不是作者必填文件。每轮最多从
+`local_review` 里取 `--review-window` 条（默认 10），避免一次长复核挡住第一批评审。
+
+### 提交
+
+只有 `ready_submit` 的记录可以进入窗口。`submit-order.json` 保存稳定顺序：旧记录保持
+原位置，新完成记录追加，临时掉出 `ready_submit` 的编号不占位，恢复后再回到队尾。
+
+平台提交由 `gsb_submit.py` 自己处理账号级锁、上传、schema、重试和记录去重。flow 只控制
+窗口。开窗前再读一次 `qc-status` 的全账号在途数，项目本地待质检与账号其他项目在途
+取最大值计算剩余容量；同一账号的窗口读取、预览和建单再用一把共享调度锁串行，避免
+两个项目同时抢最后一个槽位：
+
+```text
+gsb_submit.py sync-status --execute
+gsb_submit.py preview
+gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm SUBMIT
+```
+
+`preview` 即使 flow 是 dry-run 也会跑，因为它只读平台，能提前发现本地字段问题、平台
+重复 Session、文本相似度和上传文件问题。
+
+### 质检
+
+默认从 `probe-count` 个候选里先提 `submit-window` 条探路：
+
+1. 探路窗口还没出终态时，不再新建记录；
+2. 探路窗口全部出终态后，继续提交探路批次剩余编号；
+3. 探路终态样本里打回达到一半时，立刻停止滚动提交；
+4. 探路全部通过后，再按普通提交顺序滚动开窗。
+
+`submit_mode=drain` 只完成建单；`strict` 和 `guarded` 保留底层的账号级 QC 背压。
+`qc_passed` 和 `abandoned` 是终态；`未通过` 只是一条否定状态，不会被当成通过。
+
+## 状态机
+
+| 阶段 | 含义 | flow 的动作 |
+|---|---|---|
+| `production` | 至少一侧还没 push | 后台 pipeline |
+| `evidence` | 两侧已 push，缺录屏/验收/事实卡 | recorder + facts + acceptance |
+| `blocked_author` | 缺理由或完整性源文件 | 报作者处理 |
+| `local_review` | 复核文件缺失或还有可疑句 | 自动复查，可疑时等作者改 |
+| `ready_submit` | 本地闸门全过，还没建单 | 结果落表后进入窗口 |
+| `submit_queued` | 已记入本地提交队列 | 等 preview 或窗口 |
+| `qc_pending` | 平台还在质检 | 轮询 sync-status |
+| `qc_repairable` | 平台判可返修 | 人工改文案后 `repair` |
+| `qc_passed` | 平台通过 | 完成 |
+| `abandoned` | 不可返修或已废弃 | 停止重提，人工换题/重跑 |
+| `superseded` | 提示词、repo 或基准提交代际变化 | 不再使用旧证据 |
+| `skipped` | 代码理解等不占结果表的任务 | 跳过 |
+
+## 失败分流
+
+- 生产侧 deferred / 失败：先由 pipeline 自己重排；仍失败时进入 `production` 或
+  `blocked_infra`，用 `resume` 补。
+- 录屏失败：保留失败 attempt，修好环境后重跑 `flow resume`。
+- 理由或完整性可疑：先自动复核；复核仍报可疑时留在 `local_review`，由作者按
+  `brief` / `digest` 改写，不能绕过。
+- 平台可返修：`flow repair` 调用底层 `fix`，仍受平台账号锁和预览闸门约束。
+- 平台不可返修：`abandoned`，不发 PUT；需要换题或重新生产。
+- flow 锁残留：`flow recover --execute` 只在 pid 确实死后删除锁，并清理残留容器。
+
+## 恢复命令
+
+```bash
+python3 scripts/gsb_flow.py status --parent <P> --range 1-36
+python3 scripts/gsb_flow.py report --parent <P> --range 1-36
+python3 scripts/gsb_flow.py resume --parent <P> --range 1-36 \
+  --auto-submit --submit-mode drain --execute --confirm FLOW
+python3 scripts/gsb_flow.py qc --parent <P> --range 1-36 --execute
+python3 scripts/gsb_flow.py repair --parent <P> --range 1-36 --execute
+python3 scripts/gsb_flow.py recover --parent <P> --execute
+```
+
+`status`、`plan`、`report` 是只读推导；只有显式 `--execute` 或 `run` 的实际动作才会
+写 `runs/flow/` 和结果表。`resume` 会立即推进并可能提交平台，因此必须带
+`--confirm FLOW`。`repair` 的 `--execute` 只用于底层 `fix`，不会重新跑模型；
+flow 或孤儿 producer 还在运行时，`recover` 会拒绝清理容器。
+
+## 多项目批量
+
+默认多项目入口只跑 `gsb_supervise.py`。只有显式加 `--auto-submit` 后，每个项目
+内部才改用 `gsb_flow.py run`，项目之间仍由 `gsb_batch.py` 按共享 `--parallel`
+份额叠着跑：
+
+```bash
+python3 scripts/gsb_batch.py run --root <ROOT> --projects all \
+  --parallel 6 --auto-submit --submit-window 5 --probe-count 10 \
+  --submit-mode drain --execute --confirm BATCH
+```
+
+`gsb_batch.py` 把 `runs/flow/flow.lock` 也算作项目活锁，避免同一个项目同时出现
+supervise 与 flow。滚动提交模式下，`--skip-done` 不再只看本地交付，还要求范围内每条
+结果行都已经有提交状态。提交窗口由所有项目共享，不能通过多起项目绕过账号级限制。

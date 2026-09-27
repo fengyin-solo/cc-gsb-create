@@ -1,0 +1,1092 @@
+#!/usr/bin/env python3
+"""GSB 滚动编排：生产、验收、结果落表和平台提交由一条状态机串起来。
+
+这个脚本不替代 gsb_runner / gsb_recorder / gsb_reason / gsb_integrity /
+gsb_result / gsb_submit，只负责三件事：
+
+1. 从各工具已经落盘的证据推导每条数据的当前阶段；
+2. 每次只推进“已经满足前置条件”的下一步；
+3. 只有显式加 --auto-submit 时，平台提交才走账号级窗口队列；不加时只到本地结果表。
+
+最重要的边界：某条数据只有 A/B 两侧都推送、录屏和事实卡齐全、理由与完整性
+复核都为 0 可疑句、结果表校验通过以后，才会进入提交队列。证据不全时只会在
+本地阻塞，不会提前写平台。默认工作流仍是整批完成后由用户明确要求再提交。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gsb_common as C  # noqa: E402
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS = SKILL_DIR / "scripts"
+RUNNER = SCRIPTS / "gsb_runner.py"
+RECORDER = SCRIPTS / "gsb_recorder.py"
+FACTS = SCRIPTS / "gsb_facts.py"
+ACCEPTANCE = SCRIPTS / "gsb_acceptance.py"
+REASON = SCRIPTS / "gsb_reason.py"
+INTEGRITY = SCRIPTS / "gsb_integrity.py"
+RESULT = SCRIPTS / "gsb_result.py"
+SUBMIT = SCRIPTS / "gsb_submit.py"
+
+FLOW_ROOT = "runs/flow"
+STATE_NAME = "state.json"
+JOURNAL_NAME = "journal.jsonl"
+LOCK_NAME = "flow.lock"
+PRODUCER_NAME = "producer.json"
+SUBMIT_ORDER_NAME = "submit-order.json"
+
+PHASES = (
+    "superseded",
+    "skipped",
+    "production",
+    "evidence",
+    "local_review",
+    "ready_submit",
+    "submit_queued",
+    "qc_pending",
+    "qc_repairable",
+    "qc_passed",
+    "abandoned",
+    "blocked_author",
+    "blocked_platform",
+    "blocked_infra",
+)
+TERMINAL_PHASES = {"superseded", "skipped", "qc_passed", "abandoned"}
+FORCED_PHASES = {"superseded", "skipped"}
+SUBMITTED_PHASES = {"submit_queued", "qc_pending", "qc_repairable", "qc_passed", "abandoned"}
+ABANDONED_MARKERS = ("不可返修", "已废弃", "本地废弃", "平台废弃")
+
+
+def _read_json(path: Path, default=None):
+    return C.read_json(path, default)
+
+
+def _write_json(path: Path, payload) -> None:
+    C.write_json(path, payload)
+
+
+def flow_root(parent: Path) -> Path:
+    return Path(parent) / FLOW_ROOT
+
+
+def state_path(parent: Path) -> Path:
+    return flow_root(parent) / STATE_NAME
+
+
+def journal_path(parent: Path) -> Path:
+    return flow_root(parent) / JOURNAL_NAME
+
+
+def lock_path(parent: Path) -> Path:
+    return flow_root(parent) / LOCK_NAME
+
+
+def producer_path(parent: Path) -> Path:
+    return flow_root(parent) / PRODUCER_NAME
+
+
+def submit_order_path(parent: Path) -> Path:
+    return flow_root(parent) / SUBMIT_ORDER_NAME
+
+
+def task_state_path(parent: Path, folder: str) -> Path:
+    safe = folder.replace("/", "_").replace("\\", "_")
+    return flow_root(parent) / "tasks" / f"{safe}.json"
+
+
+def append_journal(parent: Path, event: dict) -> None:
+    path = journal_path(parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"at": C.now_iso(), **event}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+
+def _hash_text(*parts: str) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part or "").encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def generation_for(parent: Path, task: dict) -> str:
+    manifest = C.read_json(Path(parent) / C.REPO_MANIFEST, {}) or {}
+    entry = C.task_repo(manifest, task["子文件夹名称"])
+    return _hash_text(task.get("提示词", ""), entry.get("base_commit", ""),
+                      entry.get("repo", ""))
+
+
+def _review_clean(path: Path) -> bool:
+    record = _read_json(path, {}) or {}
+    if not record:
+        return False
+    rows = record.get("句子") or record.get("可疑句") or []
+    if isinstance(rows, list):
+        return not any(str((item or {}).get("判定") or "").strip() == "可疑"
+                       for item in rows if isinstance(item, dict))
+    return int(record.get("可疑句数") or 0) == 0
+
+
+def _status_category(status: str) -> str:
+    """把本地提交状态归到四个互斥类，避免“未通过”被当成“通过”。"""
+    text = str(status or "").strip()
+    if not text:
+        return ""
+    labels = [item.strip() for item in re.findall(r"[（(]([^（）()]*)[）)]", text)]
+    subject = "；".join(labels) or text
+    code = subject.strip().upper()
+    if code in {"QC_PASSED"}:
+        return "passed"
+    if code in {"PENDING_FIX", "REJECTED", "REJECT"}:
+        return "repairable"
+    if code in {"DISCARDED", "CANCELLED", "QC_FAILED", "FAILED"}:
+        return "abandoned"
+    if code in {"SUBMITTED", "QC_WAITING", "QC_RUNNING"}:
+        return "pending"
+    # "未通过"只是一句否定，不能被下面的"通过"子串吃掉。
+    clean = subject.replace("未通过", "")
+    if any(marker in clean for marker in ABANDONED_MARKERS):
+        return "abandoned"
+    if "可返修" in clean:
+        return "repairable"
+    if "质检通过" in clean or "通过" in clean:
+        return "passed"
+    return "pending"
+
+
+def _side_state(parent: Path, folder: str, side: str) -> dict:
+    return _read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+
+
+def _submitted_status(parent: Path) -> dict[str, str]:
+    return C.submitted_status(parent)
+
+
+def local_evidence(parent: Path, task: dict) -> dict:
+    folder = task["子文件夹名称"]
+    paths = C.task_paths(parent, folder)
+    verify = paths["verify"]
+    missing: list[str] = []
+    for side in C.SIDES:
+        if not (paths["records"] / side / "recording.mp4").exists():
+            missing.append(f"{side}.recording")
+        if not (verify / f"round-1.acceptance-{side}.json").exists():
+            missing.append(f"{side}.acceptance")
+        if not (verify / f"round-1.audit-{side}.json").exists():
+            missing.append(f"{side}.audit")
+    if not (verify / "round-1.facts.json").exists():
+        missing.append("facts")
+    return {"missing": missing}
+
+
+def local_quality(parent: Path, task: dict) -> dict:
+    folder = task["子文件夹名称"]
+    verify = C.task_paths(parent, folder)["verify"]
+    missing: list[str] = []
+    # reason / integrity 是作者写的源文件；两个 review 文件由 flow 自动生成。
+    # meta.json 只是可选覆盖项，append / difficulty 会按机器信号自动起草。
+    for name in ("round-1.reason.json", "round-1.integrity.json"):
+        if not (verify / name).exists():
+            missing.append(name)
+    if missing:
+        return {"ok": False, "missing": missing, "problems": []}
+    problems: list[str] = []
+    reason_review = verify / "round-1.reason-review.json"
+    integrity_review = verify / "round-1.integrity-review.json"
+    if not reason_review.exists():
+        problems.append("理由逐句复核尚未生成")
+    elif not _review_clean(reason_review):
+        problems.append("理由逐句复核还有可疑句")
+    if not integrity_review.exists():
+        problems.append("完整性逐句复核尚未生成")
+    elif not _review_clean(integrity_review):
+        problems.append("完整性逐句复核还有可疑句")
+    try:
+        import gsb_result as RES
+
+        row = RES.row_for(parent, task)
+        problems.extend(RES.validate_row(parent, row))
+    except Exception as exc:  # noqa: BLE001 - 编排层只把错误转成阻塞原因
+        problems.append(f"结果行校验失败: {str(exc)[:160]}")
+    return {"ok": not problems, "missing": [], "problems": problems}
+
+
+def derive_phase(parent: Path, task: dict, overrides: dict | None = None,
+                 submitted: dict[str, str] | None = None) -> str:
+    folder = task["子文件夹名称"]
+    overrides = overrides or {}
+    forced = str(overrides.get("phase") or "")
+    if forced in FORCED_PHASES:
+        return forced
+    if C.is_skipped(task):
+        return "skipped"
+    submitted = submitted if submitted is not None else _submitted_status(parent)
+    status = str(submitted.get(folder) or "")
+    if status:
+        category = _status_category(status)
+        if category == "passed":
+            return "qc_passed"
+        if category == "abandoned":
+            return "abandoned"
+        if category == "repairable":
+            return "qc_repairable"
+        return "qc_pending"
+    sides = {side: _side_state(parent, folder, side) for side in C.SIDES}
+    if any(state.get("status") not in ("pushed", "ready") for state in sides.values()):
+        return "production"
+    if any(state.get("status") != "pushed" for state in sides.values()):
+        return "production"
+    evidence = local_evidence(parent, task)
+    if evidence["missing"]:
+        return "evidence"
+    quality = local_quality(parent, task)
+    if quality["missing"]:
+        return "blocked_author"
+    if not quality["ok"]:
+        return "local_review"
+    return "ready_submit"
+
+
+def task_snapshot(parent: Path, task: dict, previous: dict | None = None,
+                  submitted: dict[str, str] | None = None) -> dict:
+    folder = task["子文件夹名称"]
+    previous = previous or _read_json(task_state_path(parent, folder), {}) or {}
+    if submitted is None:
+        submitted = _submitted_status(parent)
+    generation = generation_for(parent, task)
+    if previous.get("generation") and previous["generation"] != generation:
+        phase = "superseded" if previous.get("phase") not in TERMINAL_PHASES else previous["phase"]
+    else:
+        phase = derive_phase(parent, task, previous, submitted=submitted)
+    previous_phase = (previous.get("previous_phase", "")
+                      if previous.get("phase") == phase else previous.get("phase", ""))
+    now = C.now_iso()
+    return {
+        "编号": int(task.get("编号") or 0),
+        "folder": folder,
+        "generation": generation,
+        "phase": phase,
+        "previous_phase": previous_phase,
+        "updated_at": now,
+        "sides": {side: _side_state(parent, folder, side) for side in C.SIDES},
+        "evidence": local_evidence(parent, task),
+        "quality": local_quality(parent, task),
+        "submitted_status": str((submitted or {}).get(folder) or ""),
+        "probe": previous.get("probe") or {},
+        "submit": previous.get("submit") or {},
+        "notes": previous.get("notes") or [],
+    }
+
+
+def _task_material(snapshot: dict) -> dict:
+    return {key: value for key, value in snapshot.items() if key != "updated_at"}
+
+
+def reconcile(parent: Path, numbers: list[int] | None = None, *, execute: bool = True) -> dict:
+    tasks = C.select_tasks(parent, numbers)
+    submitted = _submitted_status(parent)
+    previous_state = _read_json(state_path(parent), {}) or {}
+    entries = []
+    changed = []
+    for task in tasks:
+        before = _read_json(task_state_path(parent, task["子文件夹名称"]), {}) or {}
+        after = task_snapshot(parent, task, before, submitted=submitted)
+        task_changed = _task_material(before) != _task_material(after)
+        if not task_changed and before.get("updated_at"):
+            after["updated_at"] = before["updated_at"]
+        entries.append(after)
+        if before.get("phase") != after["phase"]:
+            changed.append({"folder": after["folder"], "from": before.get("phase", "未开始"),
+                            "to": after["phase"]})
+            if execute:
+                append_journal(parent, {"event": "phase", "folder": after["folder"],
+                                        "generation": after["generation"],
+                                        "from": before.get("phase", ""),
+                                        "to": after["phase"]})
+        if execute and task_changed:
+            _write_json(task_state_path(parent, after["folder"]), after)
+    state = {"parent": str(parent), "updated_at": C.now_iso(),
+             "tasks": entries, "changed": changed}
+    if execute:
+        if (previous_state.get("parent") != state["parent"]
+                or previous_state.get("tasks") != entries
+                or previous_state.get("changed") != changed):
+            _write_json(state_path(parent), state)
+    return state
+
+
+def _range_text(numbers: list[int]) -> str:
+    values = sorted({int(number) for number in numbers if int(number) > 0})
+    chunks: list[str] = []
+    start = end = None
+    for number in values:
+        if start is None:
+            start = end = number
+        elif number == end + 1:
+            end = number
+        else:
+            chunks.append(str(start) if start == end else f"{start}-{end}")
+            start = end = number
+    if start is not None:
+        chunks.append(str(start) if start == end else f"{start}-{end}")
+    return ",".join(chunks)
+
+
+def _ordered_ready(parent: Path, state: dict, *, execute: bool = False) -> list[int]:
+    """给提交队列一个稳定顺序，后续新完成的任务只追加，不插队。"""
+    entries = [item for item in state["tasks"] if item["phase"] == "ready_submit"]
+    ready = {int(item["编号"]) for item in entries}
+    previous = _read_json(submit_order_path(parent), {}) or {}
+    ordered = [int(number) for number in previous.get("numbers") or [] if int(number) in ready]
+    seen = set(ordered)
+    for item in entries:
+        number = int(item["编号"])
+        if number not in seen:
+            ordered.append(number)
+            seen.add(number)
+    if execute:
+        _write_json(submit_order_path(parent), {
+            "updated_at": C.now_iso(),
+            "numbers": ordered,
+            "generations": {str(item["编号"]): item["generation"] for item in entries},
+        })
+    return ordered
+
+
+def plan_actions(parent: Path, numbers: list[int] | None = None,
+                 *, submit_window: int = 5, probe_count: int = 10,
+                 execute: bool = False) -> dict:
+    state = reconcile(parent, numbers, execute=execute)
+    tasks = {int(item["编号"]): item for item in state["tasks"]}
+    groups: dict[str, list[int]] = {}
+    for phase in PHASES:
+        groups[phase] = [number for number, item in tasks.items() if item["phase"] == phase]
+    result = {
+        "parent": str(parent),
+        "state": state,
+        "actions": {
+            "production": groups["production"],
+            "evidence": groups["evidence"],
+            "local_review": groups["local_review"],
+            "ready_submit": groups["ready_submit"],
+            "qc_repairable": groups["qc_repairable"],
+            "blocked_author": groups["blocked_author"],
+            "blocked_platform": groups["blocked_platform"],
+            "blocked_infra": groups["blocked_infra"],
+            "qc_pending": groups["qc_pending"],
+            "qc_passed": groups["qc_passed"],
+            "abandoned": groups["abandoned"],
+        },
+        "submit_window": max(1, int(submit_window)),
+        "probe_count": max(1, int(probe_count)),
+        "submit_order": [],
+    }
+    candidates = _ordered_ready(parent, state, execute=execute)
+    result["submit_order"] = candidates
+    result["actions"]["ready_submit"] = candidates
+    return result
+
+
+def _run(cmd: list[str], parent: Path, *, execute: bool = True,
+         capture: bool = False) -> dict:
+    printable = " ".join(str(item) for item in cmd)
+    print(f"[flow$] {printable}", flush=True)
+    if not execute:
+        return {"ok": True, "dry_run": True, "command": printable}
+    completed = subprocess.run(
+        [str(item) for item in cmd],
+        cwd=str(parent),
+        text=True,
+        capture_output=capture,
+        check=False,
+    )
+    return {
+        "ok": completed.returncode == 0,
+        "returncode": completed.returncode,
+        "command": printable,
+        "stdout": (completed.stdout or "") if capture else "",
+        "stderr": (completed.stderr or "") if capture else "",
+    }
+
+
+def _runner_common(parent: Path, args) -> list[str]:
+    cmd = [
+        sys.executable, str(RUNNER), "pipeline",
+        "--parent", str(parent),
+        "--parallel", str(args.parallel),
+        "--execute", "--confirm", "PIPELINE",
+    ]
+    if args.range:
+        cmd += ["--range", args.range]
+    if getattr(args, "machine_parallel", 0):
+        cmd += ["--machine-parallel", str(args.machine_parallel)]
+    if getattr(args, "parallel_ceiling", 0):
+        cmd += ["--parallel-ceiling", str(args.parallel_ceiling)]
+    cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
+               else "--no-auto-parallel")
+    for key in ("timeout", "retry_timeout", "stall_minutes", "side_budget_minutes",
+                "batch_budget_minutes"):
+        value = getattr(args, key, 0)
+        if value:
+            cmd += [f"--{key.replace('_', '-')}", str(value)]
+    return cmd
+
+
+def _spawn_producer(cmd: list[str], parent: Path) -> dict:
+    log_path = parent / "runs" / "gsb-flow-producer.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    printable = " ".join(str(item) for item in cmd)
+    print(f"[flow$] detach {printable}", flush=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        process = subprocess.Popen(
+            [str(item) for item in cmd],
+            cwd=str(parent),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return {"ok": True, "pid": process.pid, "command": printable, "log": str(log_path)}
+
+
+def _producer_state(parent: Path, *, mark_finished: bool = True) -> tuple[bool, dict]:
+    record = _read_json(producer_path(parent), {}) or {}
+    pid = int(record.get("pid") or 0)
+    alive = bool(pid and record.get("state") != "finished" and C.pid_alive(pid))
+    if mark_finished and not alive and record and record.get("state") != "finished":
+        record = {**record, "state": "finished", "finished_at": C.now_iso()}
+        _write_json(producer_path(parent), record)
+    return alive, record
+
+
+def _ensure_producer(parent: Path, args, spawner, results: list[dict]) -> bool:
+    alive, record = _producer_state(parent)
+    if alive:
+        return True
+    spawned = spawner(_runner_common(parent, args), parent)
+    results.append(spawned)
+    if not spawned.get("ok"):
+        return False
+    payload = {
+        "pid": int(spawned.get("pid") or 0),
+        "command": spawned.get("command", ""),
+        "log": spawned.get("log", ""),
+        "started_at": C.now_iso(),
+        "range": args.range,
+        "state": "running",
+    }
+    _write_json(producer_path(parent), payload)
+    append_journal(parent, {"event": "producer", "action": "start", **payload})
+    return True
+
+
+def _sync_qc(parent: Path, args, runner) -> list[dict]:
+    if not args.auto_submit:
+        return []
+    submitted = _submitted_status(parent)
+    if not submitted:
+        return []
+    selected = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+    numbers = [int(task["编号"]) for task in selected
+               if task["子文件夹名称"] in submitted]
+    if not numbers:
+        return []
+    cmd = [sys.executable, str(SUBMIT), "sync-status", "--parent", str(parent)]
+    cmd += ["--range", _range_text(numbers)]
+    cmd.append("--execute" if args.execute else "")
+    return [runner([item for item in cmd if item], parent,
+                   execute=args.execute, capture=True)]
+
+
+def _advance_once(parent: Path, args, *, runner, include_evidence: bool) -> tuple[dict, list[dict]]:
+    numbers = C.parse_range(args.range) if args.range else None
+    plan = plan_actions(parent, numbers, submit_window=args.submit_window,
+                        probe_count=args.probe_count, execute=args.execute)
+    actions = plan["actions"]
+    results: list[dict] = []
+    if include_evidence and actions["evidence"] and not args.skip_evidence:
+        rng = _range_text(actions["evidence"])
+        results.append(runner([sys.executable, str(RECORDER), "run", "--parent", str(parent),
+                               "--range", rng, "--only-missing", "--retry-failed",
+                               "--execute", "--confirm", "RECORD"], parent,
+                              execute=args.execute))
+        results.append(runner([sys.executable, str(FACTS), "--parent", str(parent),
+                               "--range", rng, "--execute"], parent, execute=args.execute))
+        results.append(runner([sys.executable, str(ACCEPTANCE), "accept", "--parent", str(parent),
+                               "--range", rng, "--side", "both", "--execute"], parent,
+                              execute=args.execute))
+        results.append(runner([sys.executable, str(ACCEPTANCE), "audit", "--parent", str(parent),
+                               "--range", rng, "--side", "both", "--execute"], parent,
+                              execute=args.execute))
+        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
+                            probe_count=args.probe_count, execute=args.execute)
+        actions = plan["actions"]
+    if actions["local_review"] and not args.skip_review:
+        review_limit = max(1, int(getattr(args, "review_window", 10)))
+        rng = _range_text(actions["local_review"][:review_limit])
+        results.append(runner([sys.executable, str(REASON), "bind-process",
+                               "--parent", str(parent), "--range", rng, "--execute"],
+                              parent, execute=args.execute))
+        results.append(runner([sys.executable, str(REASON), "check",
+                               "--parent", str(parent), "--range", rng],
+                              parent, execute=args.execute, capture=True))
+        review_cmd = [sys.executable, str(REASON), "review",
+                      "--parent", str(parent), "--range", rng,
+                      "--execute", "--no-append"]
+        if getattr(args, "llm_review", True):
+            review_cmd.append("--llm")
+        results.append(runner(review_cmd, parent, execute=args.execute))
+        results.append(runner([sys.executable, str(INTEGRITY), "review",
+                               "--parent", str(parent), "--range", rng, "--execute"],
+                              parent, execute=args.execute))
+        results.append(runner([sys.executable, str(INTEGRITY), "check",
+                               "--parent", str(parent), "--range", rng],
+                              parent, execute=args.execute, capture=True))
+        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
+                            probe_count=args.probe_count, execute=args.execute)
+        actions = plan["actions"]
+    if not args.skip_append and actions["ready_submit"]:
+        results.append(runner([sys.executable, str(RESULT), "append",
+                               "--parent", str(parent),
+                               "--range", _range_text(actions["ready_submit"]),
+                               "--execute", "--confirm", "APPEND"],
+                              parent, execute=args.execute))
+    if args.auto_submit:
+        results.extend(_submit_window(parent, args, runner))
+        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
+                            probe_count=args.probe_count, execute=args.execute)
+    return plan, results
+
+
+def _has_actionable(plan: dict, args) -> bool:
+    actions = plan["actions"]
+    checks = (
+        (actions["production"], not args.skip_produce),
+        (actions["evidence"], not args.skip_evidence),
+        (actions["local_review"], not args.skip_review),
+        (actions["ready_submit"], bool(args.auto_submit)),
+    )
+    return any(items for items, enabled in checks if enabled)
+
+
+def _probe_waiting(parent: Path, args, plan: dict) -> bool:
+    if args.skip_probe or not args.auto_submit:
+        return False
+    probe = _read_json(flow_root(parent) / "probe.json", {}) or {}
+    if not probe or probe.get("closed"):
+        return False
+    stored_range = str(probe.get("range") or "")
+    if stored_range and stored_range != str(args.range or ""):
+        return False
+    submitted = {int(number) for number in probe.get("submitted") or []}
+    if not submitted:
+        return False
+    details = {int(item["编号"]): item for item in plan["state"]["tasks"]}
+    return any(not _terminal_qc(details.get(number, {}).get("submitted_status", ""))
+               for number in submitted)
+
+
+def _submit_wait_reason(results: list[dict]) -> str:
+    waits = (
+        "质检窗口已满",
+        "探路批次尚未全部出质检结论",
+        "账号提交调度器忙",
+    )
+    for item in results:
+        reason = str(item.get("skipped") or "")
+        if any(marker in reason for marker in waits):
+            return reason
+    return ""
+
+
+def _submit_stop_reason(results: list[dict]) -> str:
+    for item in results:
+        reason = str(item.get("skipped") or "")
+        if "探路批次淘汰比例达到一半" in reason:
+            return reason
+    return ""
+
+
+def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
+             sleeper=time.sleep) -> dict:
+    """滚动推进：生产常驻后台，主循环只做已经满足前置条件的下游动作。"""
+    results: list[dict] = []
+    producer_rounds = 0
+    deadline = time.time() + max(0.1, float(args.max_hours)) * 3600
+    no_progress = 0
+    sync_failures = 0
+    last_signature = None
+    started_at = time.time()
+
+    if not args.execute:
+        plan, cycle_results = _advance_once(
+            parent, args, runner=runner, include_evidence=True)
+        return {
+            "flow": "rolling",
+            "dry_run": True,
+            "producer_rounds": 0,
+            "plan": plan,
+            "results": cycle_results,
+        }
+
+    if args.execute and not args.skip_produce:
+        plan = plan_actions(parent, C.parse_range(args.range) if args.range else None,
+                            submit_window=args.submit_window,
+                            probe_count=args.probe_count, execute=True)
+        if plan["actions"]["production"]:
+            _ensure_producer(parent, args, spawner, results)
+            producer_rounds = 1
+
+    while True:
+        if time.time() >= deadline:
+            results.append({"stopped": "flow 达到 --max-hours 墙钟上限"})
+            break
+        alive, producer = _producer_state(parent)
+        sync_results = _sync_qc(parent, args, runner)
+        results.extend(sync_results)
+        if sync_results and any(not item.get("ok") for item in sync_results):
+            sync_failures += 1
+        else:
+            sync_failures = 0
+        if sync_failures >= 3:
+            results.append({"stopped": "连续 3 轮同步平台质检状态失败"})
+            break
+        plan, cycle_results = _advance_once(
+            parent, args, runner=runner, include_evidence=not alive)
+        results.extend(cycle_results)
+
+        if alive:
+            no_progress = 0
+            sleeper(max(1.0, float(args.poll_seconds)))
+            continue
+
+        signature = json.dumps(
+            {
+                "phases": [(item["编号"], item["phase"])
+                           for item in plan["state"]["tasks"]],
+                "probe": _read_json(flow_root(parent) / "probe.json", {}) or {},
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        no_progress = 0 if signature != last_signature else no_progress + 1
+        last_signature = signature
+
+        stop_reason = _submit_stop_reason(cycle_results)
+        if stop_reason:
+            results.append({"stopped": stop_reason})
+            break
+        wait_reason = _submit_wait_reason(cycle_results)
+        if wait_reason:
+            no_progress = 0
+            sleeper(max(1.0, float(args.poll_seconds)))
+            continue
+        if _has_actionable(plan, args):
+            if plan["actions"]["production"] and not args.skip_produce \
+                    and producer_rounds < max(1, int(args.production_rounds)):
+                if _ensure_producer(parent, args, spawner, results):
+                    producer_rounds += 1
+                    continue
+            if no_progress >= max(1, int(args.max_idle_cycles)):
+                results.append({"stopped": "连续多轮没有可落地的进展"})
+                break
+            sleeper(max(1.0, float(args.poll_seconds)))
+            continue
+
+        if _probe_waiting(parent, args, plan):
+            if time.time() - started_at >= max(1, int(args.probe_timeout)):
+                results.append({"stopped": "探路批次等待质检结论超时"})
+                break
+            sleeper(max(1.0, float(args.poll_seconds)))
+            continue
+        break
+
+    alive, producer = _producer_state(parent)
+    if not alive and producer and producer.get("state") != "finished":
+        producer["state"] = "finished"
+        producer["finished_at"] = C.now_iso()
+        _write_json(producer_path(parent), producer)
+    final = plan_actions(parent, C.parse_range(args.range) if args.range else None,
+                         submit_window=args.submit_window,
+                         probe_count=args.probe_count, execute=args.execute)
+    return {
+        "flow": "rolling",
+        "dry_run": not args.execute,
+        "producer_rounds": producer_rounds,
+        "plan": final,
+        "results": results,
+    }
+
+
+def _terminal_qc(status: str) -> bool:
+    return _status_category(status) in ("passed", "abandoned")
+
+
+def _account_active_qc(parent: Path, runner) -> int | None:
+    probe = runner([sys.executable, str(SUBMIT), "qc-status"], parent,
+                   execute=True, capture=True)
+    if not probe.get("ok"):
+        return None
+    try:
+        payload = json.loads(probe.get("stdout") or "{}")
+        return max(0, int(payload.get("在途质检") or 0))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _submit_window_locked(parent: Path, args, runner=_run) -> list[dict]:
+    state = plan_actions(parent, C.parse_range(args.range) if args.range else None,
+                         submit_window=args.submit_window, probe_count=args.probe_count,
+                         execute=args.execute)
+    ready = list(state["actions"]["ready_submit"])
+    active = list(state["actions"]["qc_pending"]) + list(state["actions"]["qc_repairable"])
+    if not ready:
+        return []
+    details = {int(item["编号"]): item for item in state["state"]["tasks"]}
+    probe = {}
+    if not args.skip_probe:
+        probe = _read_json(flow_root(parent) / "probe.json", {}) or {}
+        current_range = str(args.range or "")
+        stored_range = str(probe.get("range") or "")
+        if stored_range and stored_range != current_range:
+            # 同一项目换 range 继续跑时，旧探路窗口不能卡住新范围。
+            # 旧记录仍由平台账号在途数兜底，新范围重新开一个探路窗口。
+            probe = {
+                "numbers": [],
+                "submitted": [],
+                "closed": False,
+                "range": current_range,
+                "replaced_range": stored_range,
+                "opened_at": C.now_iso(),
+            }
+        elif probe and not stored_range:
+            probe["range"] = current_range
+        probe_numbers = [int(item) for item in probe.get("numbers") or []]
+        new_probe = False
+        if not probe_numbers:
+            probe_numbers = ready[:args.probe_count]
+            probe = {
+                **probe,
+                "numbers": probe_numbers,
+                "closed": False,
+                "range": current_range,
+                "opened_at": probe.get("opened_at") or C.now_iso(),
+            }
+            new_probe = True
+        submitted_probe = {int(item) for item in probe.get("submitted") or []}
+        # 进程可能在“平台已建单、probe.json 还没写 submitted”之间退出。
+        # 结果表已有提交状态的编号要补认，不能让下一轮误判成尚未探路。
+        status_submitted = {
+            number for number in probe_numbers
+            if str(details.get(number, {}).get("submitted_status") or "").strip()
+        }
+        if status_submitted - submitted_probe:
+            submitted_probe |= status_submitted
+            probe["submitted"] = sorted(submitted_probe)
+            if args.execute:
+                C.write_json(flow_root(parent) / "probe.json", probe)
+        pending_probe = [number for number in probe_numbers
+                         if number in submitted_probe
+                         and not _terminal_qc(details.get(number, {}).get("submitted_status", ""))]
+        if pending_probe and not new_probe:
+            return [{"skipped": "探路批次尚未全部出质检结论", "probe": probe_numbers}]
+        terminal = [details.get(number, {}) for number in probe_numbers
+                    if _terminal_qc(details.get(number, {}).get("submitted_status", ""))]
+        failed = sum(1 for item in terminal
+                     if _status_category(str(item.get("submitted_status") or "")) != "passed")
+        if terminal and failed * 2 >= max(1, len(terminal)):
+            return [{"skipped": "探路批次淘汰比例达到一半，暂停滚动提交",
+                     "probe": probe_numbers, "failed": failed}]
+        if terminal and len(terminal) == len(probe_numbers):
+            probe["closed"] = True
+        if args.execute:
+            C.write_json(flow_root(parent) / "probe.json", probe)
+    # 本地 active 可能只是同账号的一部分；qc-status 给出全账号在途数，
+    # 多个项目并排时也只允许共同占满一个窗口。
+    account_active = _account_active_qc(parent, runner)
+    effective_active = max(len(active), account_active or 0)
+    capacity = max(0, int(args.submit_window) - effective_active)
+    if capacity <= 0:
+        return [{"skipped": "质检窗口已满", "active": effective_active,
+                 "local_active": len(active)}]
+    if not args.skip_probe and not probe.get("closed"):
+        selected = [number for number in probe.get("numbers") or []
+                    if number in ready and number not in submitted_probe][:capacity]
+    else:
+        selected = ready[:capacity]
+    if not selected:
+        return []
+    rng = _range_text(selected)
+    # preview 只读平台，dry-run 也要真跑一遍；否则 execute=False 时看不到实际会提交哪些。
+    preview = runner([sys.executable, str(SUBMIT), "preview", "--parent", str(parent),
+                      "--range", rng], parent, execute=True, capture=True)
+    if not preview.get("ok"):
+        return [{"skipped": "提交前预览失败", "preview": preview}]
+    payload = {}
+    try:
+        payload = json.loads(preview.get("stdout") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    eligible = [int(row["编号"]) for row in payload.get("rows") or []
+                if row.get("will_submit")]
+    if not eligible:
+        return [{"skipped": "本轮没有通过提交前预览的数据", "preview": preview}]
+    if not args.execute:
+        return [{"dry_run": True, "selected": selected, "eligible": eligible,
+                 "preview": preview}]
+    result = runner([sys.executable, str(SUBMIT), "submit", "--parent", str(parent),
+                     "--range", _range_text(eligible), "--mode", args.submit_mode,
+                     "--no-settle", "--no-repair", "--execute", "--confirm", "SUBMIT"],
+                    parent, execute=args.execute)
+    if not args.skip_probe and not probe.get("closed"):
+        probe["submitted"] = sorted(submitted_probe | set(eligible))
+        C.write_json(flow_root(parent) / "probe.json", probe)
+    return [result]
+
+
+def _active_account_label() -> str:
+    try:
+        import gsb_submit as S
+
+        return S.active_account_name() or "default"
+    except Exception:  # noqa: BLE001 - 拿不到账号标签不能阻止本地窗口调度
+        return "default"
+
+
+def _submit_window(parent: Path, args, runner=_run) -> list[dict]:
+    """同一平台账号的窗口读取、预览和建单串行，避免多个项目同时抢同一槽位。"""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", _active_account_label()) or "default"
+    lock = C.runtime_home() / f"gsb-flow-submit-{safe}.lock"
+    acquired = C.acquire_lock(lock, label=f"gsb-flow-submit {parent.name}")
+    if not acquired.get("ok"):
+        return [{"skipped": "账号提交调度器忙，等待其他项目释放窗口",
+                 "pid": acquired.get("pid")}]
+    try:
+        return _submit_window_locked(parent, args, runner)
+    finally:
+        C.release_lock(lock)
+
+
+def cmd_status(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    state = reconcile(parent, C.parse_range(args.range) if args.range else None,
+                      execute=bool(args.execute))
+    counts = Counter(item["phase"] for item in state["tasks"])
+    C.print_json({"parent": str(parent), "execute": bool(args.execute),
+                  "counts": dict(sorted(counts.items())),
+                  "tasks": [{"编号": item["编号"], "folder": item["folder"],
+                             "phase": item["phase"], "submitted_status": item["submitted_status"]}
+                            for item in state["tasks"]]})
+
+
+def cmd_plan(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    plan = plan_actions(parent, C.parse_range(args.range) if args.range else None,
+                        execute=False)
+    counts = Counter(item["phase"] for item in plan["state"]["tasks"])
+    C.print_json({
+        "parent": str(parent),
+        "counts": dict(sorted(counts.items())),
+        "actions": plan["actions"],
+        "submit_order": plan["submit_order"],
+        "submit_window": plan["submit_window"],
+        "probe_count": plan["probe_count"],
+    })
+
+
+def cmd_run(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    lock = lock_path(parent)
+    acquired = C.acquire_lock(lock, label="gsb-flow")
+    if not acquired.get("ok"):
+        C.die(f"已有 flow 在运行: pid={acquired.get('pid')} label={acquired.get('label')}")
+    try:
+        result = run_flow(parent, args)
+        C.print_json(result)
+    finally:
+        C.release_lock(lock)
+
+
+def cmd_resume(args) -> None:
+    args.execute = True
+    cmd_run(args)
+
+
+def cmd_qc(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    cmd = [sys.executable, str(SUBMIT), "sync-status", "--parent", str(parent)]
+    if args.range:
+        cmd += ["--range", args.range]
+    if args.execute:
+        cmd += ["--execute"]
+    C.print_json(_run(cmd, parent, execute=True))
+
+
+def cmd_repair(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    lock = lock_path(parent)
+    acquired = C.acquire_lock(lock, label="gsb-flow-repair")
+    if not acquired.get("ok"):
+        C.die(f"已有 flow 在运行: pid={acquired.get('pid')} label={acquired.get('label')}")
+    try:
+        state = plan_actions(parent, C.parse_range(args.range) if args.range else None)
+        numbers = state["actions"]["qc_repairable"]
+        if not numbers:
+            C.print_json({"parent": str(parent), "repair": [],
+                          "message": "没有可返修记录"})
+            return
+        cmd = [sys.executable, str(SUBMIT), "fix", "--parent", str(parent),
+               "--range", _range_text(numbers), "--execute", "--confirm", "FIX"]
+        C.print_json({"parent": str(parent), "repair": numbers,
+                      "result": _run(cmd, parent, execute=args.execute)})
+    finally:
+        C.release_lock(lock)
+
+
+def cmd_recover(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    lock = _read_json(lock_path(parent), {}) or {}
+    pid = int(lock.get("pid") or 0)
+    stale = bool(pid and not C.pid_alive(pid))
+    _, producer = _producer_state(parent, mark_finished=bool(args.execute))
+    producer_alive = bool(int(producer.get("pid") or 0)
+                          and C.pid_alive(int(producer.get("pid") or 0)))
+    active = bool((pid and C.pid_alive(pid)) or producer_alive)
+    if active and args.execute:
+        C.die(f"flow 或生产进程仍在运行（flow pid={pid or '-'}，"
+              f"producer pid={producer.get('pid') or '-'}），不能执行 recover cleanup")
+    if stale and args.execute:
+        # release_lock 只删自己的锁；recover 的职责正是清掉已死进程留下的锁。
+        try:
+            lock_path(parent).unlink()
+        except OSError:
+            pass
+    cleanup_cmd = [sys.executable, str(RUNNER), "cleanup", "--parent", str(parent)]
+    if args.execute:
+        cleanup_cmd += ["--execute", "--confirm", "CLEANUP"]
+    cleanup = _run(cleanup_cmd, parent, execute=args.execute)
+    C.print_json({"parent": str(parent), "stale_flow_lock": stale,
+                  "active_flow": active, "producer_alive": producer_alive,
+                  "cleanup": cleanup})
+
+
+def cmd_report(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    state = reconcile(parent, C.parse_range(args.range) if args.range else None,
+                      execute=False)
+    counts = Counter(item["phase"] for item in state["tasks"])
+    blocked = [{"编号": item["编号"], "folder": item["folder"], "phase": item["phase"],
+                "evidence": item["evidence"]["missing"],
+                "quality": item["quality"]["missing"] + item["quality"]["problems"]}
+               for item in state["tasks"]
+               if item["phase"] in ("blocked_author", "local_review", "blocked_platform",
+                                    "blocked_infra")]
+    C.print_json({"parent": str(parent), "counts": dict(sorted(counts.items())),
+                  "blocked": blocked})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="GSB 滚动编排")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p):
+        p.add_argument("--parent", required=True)
+        p.add_argument("--range", default="")
+        p.add_argument("--execute", action="store_true")
+
+    def run_options(p):
+        p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
+        p.add_argument("--machine-parallel", type=int, default=0,
+                       help="整机共享的网关并发额度；0=沿用整机档位")
+        p.add_argument("--auto-parallel", action="store_true", default=True)
+        p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel")
+        p.add_argument("--parallel-ceiling", type=int, default=0,
+                       help="auto 模式下本项目允许探到的并发上限")
+        p.add_argument("--timeout", type=int, default=0)
+        p.add_argument("--retry-timeout", type=int, default=0)
+        p.add_argument("--stall-minutes", type=int, default=0)
+        p.add_argument("--side-budget-minutes", type=int, default=0)
+        p.add_argument("--batch-budget-minutes", type=int, default=0)
+        p.add_argument("--auto-submit", action="store_true")
+        p.add_argument("--submit-window", type=int, default=5)
+        p.add_argument("--probe-count", type=int, default=10)
+        p.add_argument("--submit-mode", choices=("guarded", "drain", "strict"),
+                       default="drain")
+        p.add_argument("--skip-produce", action="store_true")
+        p.add_argument("--skip-evidence", action="store_true")
+        p.add_argument("--skip-review", action="store_true")
+        p.add_argument("--skip-append", action="store_true")
+        p.add_argument("--skip-probe", action="store_true")
+        p.add_argument("--poll-seconds", type=int, default=30)
+        p.add_argument("--max-hours", type=float, default=12.0)
+        p.add_argument("--max-idle-cycles", type=int, default=3)
+        p.add_argument("--review-window", type=int, default=10,
+                       help="每轮最多复核多少条，避免一次 LLM 复核挡住第一批评审")
+        p.add_argument("--production-rounds", type=int, default=2)
+        p.add_argument("--probe-timeout", type=int, default=1800)
+        p.add_argument("--no-llm-review", action="store_false", dest="llm_review",
+                       help="理由逐句复核退回纯规则模式；默认开 LLM 复核")
+        p.add_argument("--confirm", default="")
+
+    status = sub.add_parser("status")
+    common(status)
+
+    plan = sub.add_parser("plan")
+    common(plan)
+
+    run = sub.add_parser("run")
+    common(run)
+    run_options(run)
+
+    resume = sub.add_parser("resume")
+    common(resume)
+    run_options(resume)
+
+    qc = sub.add_parser("qc")
+    common(qc)
+    repair = sub.add_parser("repair")
+    common(repair)
+    recover = sub.add_parser("recover")
+    common(recover)
+    report = sub.add_parser("report")
+    common(report)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    if args.command == "resume" and args.confirm != "FLOW":
+        C.die("resume 需要 --confirm FLOW（它会立即推进并可能提交平台）")
+    if args.execute and args.command == "run" and args.confirm != "FLOW":
+        C.die("run --execute 需要 --confirm FLOW")
+    try:
+        {
+            "status": cmd_status,
+            "plan": cmd_plan,
+            "run": cmd_run,
+            "resume": cmd_resume,
+            "qc": cmd_qc,
+            "repair": cmd_repair,
+            "recover": cmd_recover,
+            "report": cmd_report,
+        }[args.command](args)
+    except C.GsbError as exc:
+        C.die(str(exc))
+
+
+if __name__ == "__main__":
+    main()

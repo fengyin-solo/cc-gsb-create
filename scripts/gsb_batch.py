@@ -6,8 +6,9 @@
 这个入口里的 `--root` 指的是**项目的父级目录**（例如 `/…/ccGsb`，里面是
 `cc-01642/`、`cc-02051/` 这些项目目录）。
 
-单项目继续用 `gsb_supervise.py`；一次排队跑好几个项目用这个入口，
-它自己不改任何跑题逻辑，只是把每个项目的守护脚本排好序、管住全局单实例。
+单项目本地生产继续用 `gsb_supervise.py`，要滚动提交平台用 `gsb_flow.py`；
+一次排队跑好几个项目用这个入口，它自己不改任何跑题逻辑，只是把每个项目的
+守护 / 滚动编排脚本排好序、管住全局单实例和共享额度。
 
 并发怎么分（2026-09-21 起）：
 
@@ -21,7 +22,8 @@
 4. 录屏仍然是项目内的单实例锁，构建缓存与 Chromium 的互抢由额度上限兜着；
 5. 想回到老口径（一个项目整条走完再起下一个）用 `--no-overlap`。
 
-项目内部仍然是 `gsb_supervise.py` 的多轮滚动调度。
+项目内部默认是 `gsb_supervise.py` 的多轮滚动调度；加 `--auto-submit` 后改为
+`gsb_flow.py`，生产、验收和平台窗口提交在同一条状态机里推进。
 
 用法：
 
@@ -29,6 +31,9 @@
   python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
       --parallel 6 --execute --confirm BATCH         # 加 --detach 后台跑
+  python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
+      --parallel 6 --auto-submit --submit-mode drain \
+      --execute --confirm BATCH                      # 多项目滚动提交
 
 每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
 
@@ -54,8 +59,14 @@ import gsb_supervise as SUP  # noqa: E402
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SUPERVISE = SKILL_DIR / "scripts" / "gsb_supervise.py"
+FLOW = SKILL_DIR / "scripts" / "gsb_flow.py"
 
-PROJECT_LOCKS = ("supervise.lock", "recorder.lock")
+PROJECT_LOCKS = (
+    "supervise.lock",
+    "recorder.lock",
+    "flow/flow.lock",
+    "flow/producer.json",
+)
 
 
 # ---------------------------------------------------------------- 项目发现
@@ -144,6 +155,8 @@ def live_lock(project: Path) -> dict | None:
     for name in PROJECT_LOCKS:
         path = project / "runs" / name
         data = C.read_json(path, {}) or {}
+        if name == "flow/producer.json" and data.get("state") == "finished":
+            continue
         pid = int(data.get("pid") or 0)
         if pid and C._pid_alive(pid):
             return {"project": project.name, "lock": name, "pid": pid,
@@ -151,7 +164,8 @@ def live_lock(project: Path) -> dict | None:
     return None
 
 
-def project_state(project: Path, numbers: list[int] | None) -> dict:
+def project_state(project: Path, numbers: list[int] | None,
+                  *, require_submit: bool = False) -> dict:
     """一个项目的机器侧进度：待交付的侧、缺的录屏、缺的录屏方案、理由待办、结果表行数。"""
     tasks = SUP.selected_tasks(project, numbers)
     pending = SUP.pending_sides(project, tasks)
@@ -159,6 +173,10 @@ def project_state(project: Path, numbers: list[int] | None) -> dict:
     plans_missing = [t["子文件夹名称"] for t in tasks
                      if not (project / t["子文件夹名称"] / "verify"
                              / "recording-plan.json").exists()]
+    submitted = C.submitted_status(project)
+    submitted_rows = sum(1 for task in tasks
+                         if task["子文件夹名称"] in submitted)
+    submission_done = submitted_rows >= len(tasks)
     state = {
         "project": project.name,
         "path": str(project),
@@ -168,7 +186,10 @@ def project_state(project: Path, numbers: list[int] | None) -> dict:
         "missing_recordings": missing_recordings,
         "plans_missing": plans_missing,
         "live_lock": live_lock(project),
-        "done": not pending and not missing_recordings,
+        "submitted_rows": submitted_rows,
+        "submission_done": submission_done,
+        "done": (not pending and not missing_recordings
+                 and (submission_done or not require_submit)),
     }
     state.update(reason_state(project, tasks))
     state["result_rows"] = result_rows(project)
@@ -227,17 +248,43 @@ def collision_check(projects: list[Path]) -> None:
 
 # ---------------------------------------------------------------- 跑
 
-def run_project(project: Path, args, numbers: list[int] | None,
-                log_path: Path | None) -> int:
-    """前台跑一个项目的守护脚本，输出同时进终端与 <root>/runs/gsb-batch.log。
+def project_command(project: Path, args, numbers: list[int] | None, share: int) -> list[str]:
+    """构造单项目命令；auto-submit 时改用 gsb_flow，否则沿用 supervise。"""
+    if getattr(args, "auto_submit", False):
+        cmd = [
+            sys.executable, str(FLOW), "run",
+            "--parent", str(project),
+            "--parallel", str(max(1, share)),
+            "--auto-submit",
+            "--submit-window", str(args.submit_window),
+            "--probe-count", str(args.probe_count),
+            "--submit-mode", args.submit_mode,
+            "--review-window", str(args.review_window),
+            "--poll-seconds", str(args.flow_poll_seconds),
+            "--max-hours", str(args.flow_max_hours),
+            "--max-idle-cycles", str(args.max_stall_rounds),
+            "--production-rounds", str(args.max_rounds),
+            "--probe-timeout", str(args.probe_timeout),
+            "--machine-parallel", str(args.parallel),
+            "--parallel-ceiling", str(max(1, share)),
+        ]
+        if numbers:
+            cmd += ["--range", ",".join(str(n) for n in numbers)]
+        cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
+                   else "--no-auto-parallel")
+        if getattr(args, "flow_no_llm_review", False):
+            cmd.append("--no-llm-review")
+        for key in SUP.BUDGET_DEFAULTS:
+            value = getattr(args, key, None)
+            if value:
+                cmd += [f"--{key.replace('_', '-')}", str(value)]
+        cmd += ["--execute", "--confirm", "FLOW"]
+        return cmd
 
-    `--detach` 起来的那个进程，stdout 本身就是 gsb-batch.log，所以传 None 让它
-    只 echo，不然同一行会被写两遍。
-    """
     cmd = [sys.executable, str(SUPERVISE), "--parent", str(project)]
     if numbers:
         cmd += ["--range", ",".join(str(n) for n in numbers)]
-    cmd += ["--parallel", str(args.parallel),
+    cmd += ["--parallel", str(max(1, share)),
             "--max-rounds", str(args.max_rounds),
             "--max-stall-rounds", str(args.max_stall_rounds)]
     # 批次的 --parallel 就是这台机器的整机额度：显式告诉子进程，
@@ -245,14 +292,25 @@ def run_project(project: Path, args, numbers: list[int] | None,
     cmd += ["--machine-parallel", str(args.parallel)]
     cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
                else "--no-auto-parallel")
-    cmd += ["--parallel-ceiling", str(args.parallel)]
+    cmd += ["--parallel-ceiling", str(max(1, share))]
     for key in SUP.BUDGET_DEFAULTS:
         value = getattr(args, key, None)
         if value:
             cmd += [f"--{key.replace('_', '-')}", str(value)]
-    if args.allow_project_concurrent:
+    if getattr(args, "allow_project_concurrent", False):
         cmd.append("--allow-concurrent")
     cmd += ["--execute", "--confirm", "SUPERVISE"]
+    return cmd
+
+
+def run_project(project: Path, args, numbers: list[int] | None,
+                log_path: Path | None) -> int:
+    """前台跑一个项目的守护脚本，输出同时进终端与 <root>/runs/gsb-batch.log。
+
+    `--detach` 起来的那个进程，stdout 本身就是 gsb-batch.log，所以传 None 让它
+    只 echo，不然同一行会被写两遍。
+    """
+    cmd = project_command(project, args, numbers, args.parallel)
     return tee(cmd, cwd=project, log_path=log_path)
 
 
@@ -291,22 +349,7 @@ def free_slots(active: dict, ceiling: int) -> int:
 def spawn_project(project: Path, args, numbers: list[int] | None, share: int,
                   log_path: Path | None) -> tuple[subprocess.Popen, object]:
     """后台起一个项目的守护脚本，返回 (句柄, 日志句柄)；输出进批次日志。"""
-    cmd = [sys.executable, str(SUPERVISE), "--parent", str(project)]
-    if numbers:
-        cmd += ["--range", ",".join(str(n) for n in numbers)]
-    cmd += ["--parallel", str(max(1, share)),
-            "--max-rounds", str(args.max_rounds),
-            "--max-stall-rounds", str(args.max_stall_rounds)]
-    # 份额是本项目自己的上限，整机额度由批次统一给（见 spawn_project 的说明）
-    cmd += ["--machine-parallel", str(args.parallel)]
-    cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
-               else "--no-auto-parallel")
-    cmd += ["--parallel-ceiling", str(max(1, share))]
-    for key in SUP.BUDGET_DEFAULTS:
-        value = getattr(args, key, None)
-        if value:
-            cmd += [f"--{key.replace('_', '-')}", str(value)]
-    cmd += ["--execute", "--confirm", "SUPERVISE"]
+    cmd = project_command(project, args, numbers, share)
 
     if log_path is None:
         proc = subprocess.Popen(cmd, cwd=str(project), stdout=subprocess.DEVNULL,
@@ -345,7 +388,10 @@ def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
                 handle.close()
             except OSError:
                 pass
-        final = project_state(entry["project"], entry["numbers"])
+        final = project_state(
+            entry["project"], entry["numbers"],
+            require_submit=bool(getattr(args, "auto_submit", False)),
+        )
         record = {
             "project": name,
             "exit_code": code,
@@ -357,6 +403,8 @@ def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
             "reason_todo": final.get("reason_todo", {}),
             "reason_gate": reason_gate_state(entry["project"]),
             "result_rows": final["result_rows"],
+            "submitted_rows": final["submitted_rows"],
+            "submission_done": final["submission_done"],
         }
         summary["projects"].append(record)
         C.write_json(summary_path, summary)
@@ -369,7 +417,10 @@ def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
             for name, entry in list(active.items()):
                 # 每个项目还剩多少侧要实时刷：额度就是按这个算的，
                 # 项目从"还剩 30 侧"掉到"只剩 1 侧"时，剩下的额度要立刻让出来。
-                entry["pending"] = len(project_state(entry["project"], entry["numbers"])["pending_sides"])
+                entry["pending"] = len(project_state(
+                    entry["project"], entry["numbers"],
+                    require_submit=bool(getattr(args, "auto_submit", False)),
+                )["pending_sides"])
                 code = entry["proc"].poll()
                 if code is None:
                     continue
@@ -385,7 +436,10 @@ def overlap_batch(projects: list[Path], range_map: dict[str, str], args,
             while queue and not stop_launching:
                 project = queue[0]
                 numbers = numbers_for(project, args, range_map)
-                state = project_state(project, numbers)
+                state = project_state(
+                    project, numbers,
+                    require_submit=bool(getattr(args, "auto_submit", False)),
+                )
                 if args.skip_done and state["done"]:
                     print(f"[batch] {project.name} 两侧都已交付，跳过"
                           f"（理由待办 {len(state['reason_todo'].get('missing') or [])} 条）",
@@ -455,7 +509,10 @@ def dry_run_plan(root: Path, projects: list[Path], range_map: dict[str, str], ar
     planned = []
     for project in projects:
         numbers = numbers_for(project, args, range_map)
-        state = project_state(project, numbers)
+        state = project_state(
+            project, numbers,
+            require_submit=bool(getattr(args, "auto_submit", False)),
+        )
         planned.append({
             "project": project.name,
             "range": ",".join(str(n) for n in numbers) if numbers else "全部",
@@ -465,6 +522,9 @@ def dry_run_plan(root: Path, projects: list[Path], range_map: dict[str, str], ar
             "plans_missing": state["plans_missing"],
             "live_lock": state["live_lock"],
             "done": state["done"],
+            "submitted_rows": state["submitted_rows"],
+            "submission_done": state["submission_done"],
+            "auto_submit": bool(getattr(args, "auto_submit", False)),
         })
     return {"root": str(root), "dry_run": True, "projects": planned,
             "skipped_done": [p["project"] for p in planned if p["done"]],
@@ -484,7 +544,10 @@ def batch(args) -> dict:
     log_path: Path | None = None if args.already_logged else root / "runs" / "gsb-batch.log"
     summary_path = root / "runs" / "gsb-batch-summary.json"
     summary: dict = {"root": str(root), "started_at": C.now_iso(),
-                     "parallel": args.parallel, "projects": [], "skipped": []}
+                     "parallel": args.parallel,
+                     "mode": "flow-submit" if getattr(args, "auto_submit", False)
+                     else "supervise",
+                     "projects": [], "skipped": []}
 
     lock_path = root / "runs" / "gsb-batch.lock"
     lock_held = False
@@ -505,13 +568,19 @@ def batch(args) -> dict:
                 C.die(f"有项目退出码 {failure}，--stop-on-error 要求就此停下")
             summary["finished_at"] = C.now_iso()
             summary["remaining"] = {
-                p.name: len(project_state(p, numbers_for(p, args, range_map))["pending_sides"])
+                p.name: len(project_state(
+                    p, numbers_for(p, args, range_map),
+                    require_submit=bool(getattr(args, "auto_submit", False)),
+                )["pending_sides"])
                 for p in projects}
             C.write_json(summary_path, summary)
             return summary
         for project in projects:
             numbers = numbers_for(project, args, range_map)
-            state = project_state(project, numbers)
+            state = project_state(
+                project, numbers,
+                require_submit=bool(getattr(args, "auto_submit", False)),
+            )
             if args.skip_done and state["done"]:
                 message = (f"[batch] {project.name} 两侧都已交付，跳过"
                            f"（理由待办 {len(state['reason_todo'].get('missing') or [])} 条）")
@@ -526,7 +595,10 @@ def batch(args) -> dict:
                   f"缺录屏 {len(state['missing_recordings'])} 条", flush=True)
             started = time.time()
             code = run_project(project, args, numbers, log_path)
-            final = project_state(project, numbers)
+            final = project_state(
+                project, numbers,
+                require_submit=bool(getattr(args, "auto_submit", False)),
+            )
             entry = {
                 "project": project.name,
                 "exit_code": code,
@@ -536,6 +608,8 @@ def batch(args) -> dict:
                 "reason_todo": final.get("reason_todo", {}),
                 "reason_gate": reason_gate_state(project),
                 "result_rows": final["result_rows"],
+                "submitted_rows": final["submitted_rows"],
+                "submission_done": final["submission_done"],
             }
             summary["projects"].append(entry)
             print(f"[batch] {project.name} 这一轮结束：exit={code}，"
@@ -551,8 +625,12 @@ def batch(args) -> dict:
             C.release_lock(lock_path)
 
     summary["finished_at"] = C.now_iso()
-    summary["remaining"] = {p.name: len(project_state(p, numbers_for(p, args, range_map))["pending_sides"])
-                            for p in projects}
+    summary["remaining"] = {
+        p.name: len(project_state(
+            p, numbers_for(p, args, range_map),
+            require_submit=bool(getattr(args, "auto_submit", False)),
+        )["pending_sides"])
+        for p in projects}
     C.write_json(summary_path, summary)
     return summary
 
@@ -601,6 +679,19 @@ def cmd_run(args) -> None:
                 "--gap-seconds", str(args.gap_seconds)]
         argv.append("--auto-parallel" if getattr(args, "auto_parallel", True)
                     else "--no-auto-parallel")
+        if getattr(args, "auto_submit", False):
+            argv += [
+                "--auto-submit",
+                "--submit-window", str(args.submit_window),
+                "--probe-count", str(args.probe_count),
+                "--submit-mode", args.submit_mode,
+                "--review-window", str(args.review_window),
+                "--flow-poll-seconds", str(args.flow_poll_seconds),
+                "--flow-max-hours", str(args.flow_max_hours),
+                "--probe-timeout", str(args.probe_timeout),
+            ]
+            if getattr(args, "flow_no_llm_review", False):
+                argv.append("--flow-no-llm-review")
         if getattr(args, "parallel_ceiling", 0):
             argv += ["--parallel-ceiling", str(args.parallel_ceiling)]
         if args.range:
@@ -685,6 +776,24 @@ def build_parser() -> argparse.ArgumentParser:
         for key, default in SUP.BUDGET_DEFAULTS.items():
             p.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
                            help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
+        p.add_argument("--auto-submit", action="store_true",
+                       help="项目内部改用 gsb_flow.py：边生产边验收并窗口式提交平台")
+        p.add_argument("--submit-window", type=int, default=5,
+                       help="账号级同时待质检窗口，默认 5")
+        p.add_argument("--probe-count", type=int, default=10,
+                       help="滚动提交的探路候选数，默认 10")
+        p.add_argument("--submit-mode", choices=("guarded", "drain", "strict"),
+                       default="drain", help="gsb_submit.py 的提交模式")
+        p.add_argument("--review-window", type=int, default=10,
+                       help="每个项目每轮最多自动复核多少条")
+        p.add_argument("--flow-poll-seconds", type=int, default=30,
+                       help="滚动编排检查生产与提交状态的间隔")
+        p.add_argument("--flow-max-hours", type=float, default=12.0,
+                       help="单个项目滚动编排的墙钟上限")
+        p.add_argument("--probe-timeout", type=int, default=1800,
+                       help="探路等待质检结论的秒数上限")
+        p.add_argument("--flow-no-llm-review", action="store_true",
+                       help="滚动编排里的理由逐句复核退回纯规则模式")
         if name == "run":
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")

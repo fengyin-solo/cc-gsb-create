@@ -1,5 +1,48 @@
 # 变更记录
 
+## 2026-09-27 明确默认手动提交，滚动提交改为显式可选模式
+
+- 默认工作流恢复并明确为：先完成整批生产、录屏、验收和本地结果表，用户检查后再
+  明确要求提交平台。
+- `gsb_flow.py run --auto-submit` 与 `gsb_batch.py run --auto-submit` 是独立的可选
+  模式，用于“一边开展任务，一边质检，一边提交平台”；不加 `--auto-submit` 时不写平台。
+- `SKILL.md`、`references/rolling-flow.md` 与命令示例同步区分默认流程和可选滚动模式，
+  避免把滚动提交当成默认入口。
+- 修复滚动编排恢复边界：清空结果表提交状态后可以重新推导阶段；换 `--range` 继续跑时
+  不会沿用旧范围的探路窗口；`resume` 必须带 `--confirm FLOW`；`repair` 不与活动 flow
+  并发，`recover` 在 flow 或孤儿 producer 仍活跃时拒绝清理容器。
+
+## 2026-09-27 多项目滚动提交与增量状态落盘
+
+- `gsb_batch.py` 新增 `--auto-submit`：多项目批次里的每个项目改用 `gsb_flow.py`，
+  多个项目的生产额度仍按 `--parallel` 共享，平台提交窗口按账号串行。
+- 多项目完成判定在滚动提交模式下同时要求范围内结果行已有提交状态；
+  `runs/flow/flow.lock` 也纳入项目活锁检查，防止 supervise 与 flow 同项目并跑。
+- `gsb_batch.py` 把 `--submit-window`、`--probe-count`、`--submit-mode`、
+  `--review-window`、`--flow-poll-seconds`、`--flow-max-hours`、`--probe-timeout`
+  和 runner 预算参数透传给滚动编排。
+- `gsb_flow.py` 只在任务快照变化时写单任务状态和汇总状态；`previous_phase` 在阶段
+  未变化时保持原值，避免空转批次反复刷新磁盘。
+- `gsb_flow.py` 新增 runner 预算、整机并发和项目并发上限透传，便于作为
+  `gsb_batch.py` 的子编排运行。
+
+## 2026-09-27 新增滚动编排：边生产边验收，窗口式提交平台
+
+- 新增 `scripts/gsb_flow.py`，把 `pipeline` 生产、录屏/事实卡、理由与完整性复核、
+  结果落表和 `gsb_submit.py` 窗口提交串成状态机。后台 `pipeline` 继续生产时，主循环
+  只推进已经满足前置条件的记录，不再等整批生产完才开始提交。
+- 每条数据必须 A/B 两侧 pushed、证据齐全、理由与完整性源文件已写、两项逐句复核
+  0 可疑句、结果行校验通过、平台 preview `will_submit` 为真，才进入账号级窗口队列。
+- 新增探路与稳定提交顺序：`submit-order.json` 持久化编号顺序；前 `probe-count`
+  条先按 `submit-window` 试投，探路未出终态不继续新建，打回达到一半立即停止；
+  开窗前读取全账号 `qc-status`，多个项目共享同一个在途窗口。
+- 新增状态推导和恢复命令 `status` / `plan` / `report` / `resume` / `qc` /
+  `repair` / `recover`；generation 由提示词、repo、base commit 计算，旧代际自动
+  `superseded`，`recover` 只回收死进程锁。
+- 修正 `未通过` 被当成 `通过` 的终态误判；`round-1.meta.json` 不再被误列为作者必填；
+  review 文件缺失会进入自动复核阶段，而不是一律 `blocked_author`。
+- `SKILL.md` 与 `references/rolling-flow.md` 补充四通道、状态机和显式平台提交授权口径。
+
 ## 2026-09-27 GSB 理由不许写改动次数
 
 - `gsb_reason.py` 新增 `EDIT_COUNT_PATTERNS`：`同一个文件改了 3 次`、`某处返工两次`、

@@ -258,6 +258,84 @@ def test_skill_documents_batch_entry_point() -> None:
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert "gsb_batch.py" in skill
     assert "多项目批量" in skill
+    assert "--auto-submit" in skill
+
+
+def test_auto_submit_project_uses_flow_command(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    project = _make_project(root, "cc-01642", ["016421-codegen-1"])
+    args = B.build_parser().parse_args([
+        "run", "--root", str(root), "--projects", "cc-01642",
+        "--parallel", "6", "--auto-submit", "--submit-window", "3",
+        "--probe-count", "8", "--submit-mode", "drain",
+        "--review-window", "4", "--flow-poll-seconds", "7",
+        "--flow-max-hours", "9", "--probe-timeout", "600",
+    ])
+
+    cmd = B.project_command(project, args, [1], 2)
+
+    assert cmd[1] == str(B.FLOW)
+    assert "--auto-submit" in cmd
+    assert cmd[cmd.index("--submit-window") + 1] == "3"
+    assert cmd[cmd.index("--parallel") + 1] == "2"
+    assert cmd[cmd.index("--parallel-ceiling") + 1] == "2"
+    assert cmd[-2:] == ["--confirm", "FLOW"]
+
+
+def test_batch_auto_submit_is_opt_in(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    _make_project(root, "cc-01642", ["016421-codegen-1"])
+    args = B.build_parser().parse_args([
+        "run", "--root", str(root), "--projects", "all",
+    ])
+
+    assert args.auto_submit is False
+    assert B.project_command(root / "cc-01642", args, [1], 6)[1] == str(B.SUPERVISE)
+
+
+def test_auto_submit_project_done_requires_result_rows(tmp_path: Path) -> None:
+    import openpyxl
+
+    root = tmp_path / "ccGsb"
+    project = _make_project(root, "cc-01642", ["016421-codegen-1"], pushed=True)
+    local_done = B.project_state(project, None)
+    assert local_done["done"] is True
+    assert local_done["submission_done"] is False
+    assert B.project_state(project, None, require_submit=True)["done"] is False
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.RESULT_SHEET
+    ws.append(["编号", "子文件夹名称", "提交状态"])
+    ws.append([1, "016421-codegen-1", "已提交 #10（已提交）"])
+    wb.save(project / C.RESULT_NAME)
+
+    submitted = B.project_state(project, None, require_submit=True)
+    assert submitted["submitted_rows"] == 1
+    assert submitted["submission_done"] is True
+    assert submitted["done"] is True
+
+
+def test_batch_recognizes_flow_lock_as_live(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    project = _make_project(root, "cc-01642", ["016421-codegen-1"])
+    C.write_json(project / "runs" / "flow" / "flow.lock",
+                 {"pid": 1, "label": "gsb-flow", "started_at": C.now_iso()})
+
+    lock = B.live_lock(project)
+
+    assert lock and lock["lock"] == "flow/flow.lock"
+
+
+def test_batch_recognizes_orphan_flow_producer_as_live(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    project = _make_project(root, "cc-01642", ["016421-codegen-1"])
+    C.write_json(project / "runs" / "flow" / "producer.json",
+                 {"pid": 1, "state": "running", "started_at": C.now_iso()})
+
+    lock = B.live_lock(project)
+
+    assert lock and lock["lock"] == "flow/producer.json"
 
 
 def test_claude_parallel_defaults_follow_measured_capacity() -> None:
@@ -292,3 +370,31 @@ def test_detach_child_does_not_log_twice(tmp_path: Path, capsys) -> None:
     assert "--already-logged" in spawned["argv"]
     assert spawned["argv"][-2:] == ["--confirm", "BATCH"]
     assert not (root / "runs" / "gsb-batch.lock").exists()   # 父进程不占锁
+
+
+def test_detach_keeps_auto_submit_mode(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    _make_project(root, "cc-01642", ["016421-codegen-1"])
+    spawned: dict = {}
+
+    class FakeProc:
+        pid = 4242
+
+    def fake_popen(argv, **kwargs):
+        spawned["argv"] = argv
+        return FakeProc()
+
+    original = B.subprocess.Popen
+    B.subprocess.Popen = fake_popen  # type: ignore[assignment]
+    try:
+        args = B.build_parser().parse_args([
+            "run", "--root", str(root), "--projects", "all", "--detach",
+            "--auto-submit", "--submit-window", "4",
+            "--execute", "--confirm", "BATCH",
+        ])
+        B.cmd_run(args)
+    finally:
+        B.subprocess.Popen = original  # type: ignore[assignment]
+
+    assert "--auto-submit" in spawned["argv"]
+    assert spawned["argv"][spawned["argv"].index("--submit-window") + 1] == "4"

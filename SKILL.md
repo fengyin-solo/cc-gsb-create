@@ -1,6 +1,6 @@
 ---
 name: cc-gsb-create
-description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前强制销毁并重建容器，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel；无代码变更的轮次重跑，代码理解类任务跳过，不做修复轮、不提交平台。也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
+description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前强制销毁并重建容器，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel。默认先把整批跑完、人工验收并落本地结果表，用户明确要求后再提交平台；另有一个显式开启的可选模式，可以在生产过程中滚动验收并窗口式提交。无代码变更的轮次重跑，代码理解类任务跳过，不做模型修复轮；也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
 ---
 
 # CC GSB Pair-wise 数据生产
@@ -13,10 +13,24 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 
 出题、建仓库、建 A/B 分支、生成提示词由 `$gsb-prompt-create` 完成，本 skill 从跑开始。
 
+## 运行模式
+
+默认流程保持不变：
+
+1. 用 `gsb_runner.py pipeline` / `gsb_supervise.py` 或 `gsb_batch.py` 把题目跑到
+   A/B 推送、录屏、验收、事实卡和本地结果表完成；
+2. 人工检查理由、完整性与结果表；
+3. 用户明确说「请帮我批量提交数据」后，再运行 `gsb_submit.py` 提交平台。
+
+只有用户明确要「一边开展任务，一边质检，一边提交平台」时，才使用可选的滚动模式：
+`gsb_flow.py run --auto-submit`，多项目则用
+`gsb_batch.py run --auto-submit`。`--auto-submit` 不是默认值，不加时不会写平台。
+
 ## 边界
 
 - **代码理解类任务跳过**：不建容器、不跑、不录屏、不占结果表行，只在提示词工作簿的状态列留痕。
-- **只跑首轮**：没有修复轮，不生成修复提示词，不存在第二轮。
+- **只跑首轮**：没有模型修复轮，不生成修复提示词，不存在第二轮。平台质检判为
+  `可返修` 时改的是结果表里的证据与说明，不是重新跑模型。
 - **没有任何代码变更的轮次不算有效数据**：重置工作区后重跑，同一侧最多 3 次，超过按异常报给用户。
 - **产物快照必须推得上去**：push 之前预检、push 之后回读比对远端 SHA，失败就重试并报错。
 - 结果表先落本地 Excel，轨迹与录屏先填本地绝对路径；提交时才把这两个文件传到平台换成平台链接。
@@ -83,8 +97,11 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
   查重（>= 24 字直接拦，12 到 23 字提示）。口径见
   [references/integrity-rubric.md](references/integrity-rubric.md) 与
   [references/integrity-samples.md](references/integrity-samples.md)。
-- **只有用户明确说「请帮我批量提交数据」才提交**，平时不自动提；提交走平台的 GSB 专用模块，
-  不是旧的满意度表单，接口与字段口径见 [references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)。
+- **默认不自动提交平台**。只有用户明确授权批量提交才提交：可以直接说「请帮我批量提交数据」，也可以在认可
+  `gsb_flow.py run --auto-submit ... --execute --confirm FLOW` 后由本次 `--auto-submit`
+  代表这一批的授权。`--auto-submit` 只负责放行平台写操作，不绕过任何本地质量闸门。
+  默认流程和普通 `gsb_flow.py run` 都不建单；接口与字段口径见
+  [references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md)。
 
 ## 目录与仓库约定
 
@@ -234,11 +251,82 @@ python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
   --parallel 6 --detach --execute --confirm RUN
 ```
 
+## 可选滚动模式：一边生产，一边验收，一边窗口提交
+
+默认到本地结果表为止，继续用上面的 `gsb_supervise.py`。只有当用户明确要一边生产、
+一边验收、一边提交平台时，才用 `gsb_flow.py` 把生产、录屏/事实卡、理由与完整性复核、
+结果落表和平台提交串成一条状态机。它不会等整批跑完才处理：后台 `pipeline` 继续生产，
+主循环只推进已经满足前置条件的那几条。
+
+```bash
+python3 scripts/gsb_flow.py run \
+  --parent "$PARENT" \
+  --range 1-36 \
+  --parallel 6 \
+  --auto-submit \
+  --submit-window 5 \
+  --probe-count 10 \
+  --submit-mode drain \
+  --execute --confirm FLOW
+```
+
+生产通道由后台 `gsb_runner.py pipeline` 负责，和原守护一样单侧推完就录屏、页面验收，
+两侧齐了再生成事实卡；编排层先挂住这个子进程，不会重复起录屏或验收。验收通道只处理
+`local_review`：绑定原始轨迹事件、跑理由逐句复核、跑完整性复核，再调用结果表校验与
+`append`。作者还没写 `round-1.reason.json` 或 `round-1.integrity.json` 时只报
+`blocked_author`，不会拿空文件硬提。每轮最多复核 `--review-window` 条（默认 10），
+让先完成的记录尽快进入提交队列，不被后面几十条长复核挡住。
+
+一条数据必须同时满足以下条件才进入提交队列：
+
+1. A、B 两侧状态都是 `pushed`；
+2. 两侧录屏、验收与事实卡齐全；
+3. 理由、完整性描述已写，理由与完整性逐句复核都没有可疑句；
+4. `gsb_result.validate_row()` 通过，结果行已落表；
+5. `gsb_submit.py preview` 的 `will_submit` 为真。
+
+提交通道是账号级窗口队列，不是“每完成一条立即伸手去提”。默认最多 5 条待质检；
+先从前 `probe-count` 条里取一个 `submit-window` 试投，等这窗口出终态；探路打回达到
+一半就停止滚动并报警，全部通过才继续提探路剩余条目和后续数据。`drain` 不等待平台
+质检结论，适合平台积压；窗口容量按 `qc-status` 给出的全账号在途数计算，不是只看
+当前项目，多个项目并排时也不会各自占满一份。`strict` / `guarded` 仍可用底层
+[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md) 的背压。
+
+运行状态落在 `<父目录>/runs/flow/`：
+
+- `state.json`：这次范围里每条数据的阶段快照；
+- `tasks/<folder>.json`：单条 generation、证据、quality、平台状态；
+- `submit-order.json`：稳定的滚动提交顺序，新完成的数据只追加；
+- `probe.json`：探路窗口、已提交编号与是否关闭；
+- `producer.json`：后台生产进程，flow 重启后能认领；
+- `journal.jsonl`：阶段迁移和生产启动事件。
+
+常用恢复命令：
+
+```bash
+python3 scripts/gsb_flow.py status --parent "$PARENT" --range 1-36
+python3 scripts/gsb_flow.py report --parent "$PARENT" --range 1-36
+python3 scripts/gsb_flow.py resume --parent "$PARENT" --range 1-36 \
+  --auto-submit --submit-mode drain --execute --confirm FLOW
+python3 scripts/gsb_flow.py qc --parent "$PARENT" --range 1-36 --execute
+python3 scripts/gsb_flow.py repair --parent "$PARENT" --range 1-36 \
+  --execute
+python3 scripts/gsb_flow.py recover --parent "$PARENT" --execute
+```
+
+`generation` 由提示词、基准提交和 repo 三者计算。提示词或基准变更后，
+非终态旧记录会标成 `superseded`，避免把旧证据带进新题。`recover` 只回收已经死掉的
+flow 锁和残留容器，不碰活着的生产进程。同一项目不要同时再起 `gsb_supervise.py`、
+`gsb_runner.py pipeline` 或第二个 `gsb_flow.py run`。完整状态机和失败分流见
+[references/rolling-flow.md](references/rolling-flow.md)。
+
 ## 多项目批量（在项目父级目录下按额度叠着跑）
 
 两个层次的名字先分清：`--parent` 是**一个项目**（`solo-create-prompts.xlsx` 所在的那层），
 `--root` 是**项目的父级目录**（例如 `ccGsb/`，里面是 `cc-01642/`、`cc-02051/`）。
-单项目还是用 `gsb_supervise.py`；一次把好几个项目排队跑完用 `gsb_batch.py`：
+默认本地生产或多项目排队仍用 `gsb_supervise.py` / `gsb_batch.py`；只有用户明确要
+单个项目或多项目滚动提交平台时，才用上一节的 `gsb_flow.py` 或下面的
+`gsb_batch.py --auto-submit`：
 
 ```bash
 ROOT="/path/to/ccGsb"
@@ -248,6 +336,10 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects cc-01642,cc-02051 
   --parallel 6 --detach --execute --confirm BATCH
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
   --parallel 6 --detach --execute --confirm BATCH     # 父级目录下全部项目
+# 可选：多项目一边生产一边滚动提交；不加 --auto-submit 时仍只跑到本地结果表
+python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
+  --parallel 6 --auto-submit --submit-window 5 --probe-count 10 \
+  --submit-mode drain --detach --execute --confirm BATCH
 ```
 
 - 顺序就是 `--projects` 给的顺序（不写 = 父级目录下全部项目，按目录名排序）；
@@ -266,6 +358,12 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
   某个项目上已经有别的守护或录屏在跑时，默认最多等 10 分钟（`--wait-live-minutes`）。
 - 已经全部交付的项目默认跳过，`--no-skip-done` 才重排；`--stop-on-error` 让某个项目失败后
   不再跑后面的项目（默认是记下退出码继续排下一个）。
+- 只有显式加 `--auto-submit` 后，每个项目内部才改用 `gsb_flow.py`，项目之间仍共享 `--parallel`
+  生产额度和账号级提交窗口。flow 的共享调度锁会把多个项目的“读 QC 状态、preview、建单”
+  串起来；已交付判定也要求结果表里的记录已经有提交状态，不再只看两侧 pushed 和录屏。
+- `--flow-poll-seconds`、`--flow-max-hours`、`--review-window`、`--probe-timeout`
+  分别控制滚动检查频率、单项目墙钟上限、每轮自动复核条数和探路等待时间；
+  `--timeout` 等 runner 预算参数会继续透传到项目内部的 `pipeline`。
 - 每个项目的 `solo-create-prompts.xlsx`、`gsb-task-repos.json`、`solo-gsb-result.xlsx`、
   `.gsb-runtime/`、录屏方案都各归各的；父级目录只多三样：
   `runs/gsb-batch.lock`、`runs/gsb-batch.log`、`runs/gsb-batch-summary.json`。
