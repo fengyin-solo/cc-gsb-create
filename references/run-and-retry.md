@@ -40,13 +40,13 @@
 
 ## 并发：令牌池
 
-全局同时跑 claude 的容器默认从 6 起，一个任务的两侧各占一个令牌。
+全局同时跑 claude 的容器默认从 4 起，一个任务的两侧各占一个令牌。
 其余环节按下面的上限并起来：
 
 | 环节 | 占令牌 | 并行度 |
 |---|---|---|
 | seed（rsync + 校验） | 否 | 6 |
-| 跑 claude | 是 | 单 Key 固定上限 6；异常按 1 递减，稳定后恢复到 6 |
+| 跑 claude | 是 | 单 Key 固定上限 4；异常按 1 递减，稳定后恢复到 4 |
 | 采集轨迹 + 校验 | 否 | 6 |
 | 提交推送 + 回读 | 否 | 4 |
 | 装依赖 + 构建 | 否 | 2 |
@@ -200,7 +200,7 @@ throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
 
 | 类型 | 判据 | 处理 |
 |---|---|---|
-| 限流 / 网关压力 | 429 / `max_parallel_requests` / `RateLimitError` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502 / 503 / 504） | 不是网关挂了：**整机并发降一档**（6→4→3→2），这一侧按档位放大抖动退避后重排；安静 3 分钟后每档慢慢放回。不停批、不算模型失败次数 |
+| 限流 / 网关压力 | 429 / `max_parallel_requests` / `RateLimitError` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502 / 503 / 504） | 不是网关挂了：**整机并发降一档**（4→3→2→1），这一侧按档位放大抖动退避后重排；安静 3 分钟后每档慢慢放回。不停批、不算模型失败次数 |
 | 基础设施 | TLS / SSL_ERROR / 401 / 403 / 网关不可达 / 镜像拉不到 / 全程没有工具调用且重试刷满 | 不算模型失败次数：同样先降一档并发，这一侧按原轮次重排队；暂停开新轮、每 45 秒探活一次，**连续 2 次真实生成探活通过**才算恢复、且恢复时再降一档继续；**最多冻 10 分钟**，到点直接继续排队（不再把剩下的侧一次性 `deferred`） |
 | 推送 | `push_failed`（预检、推送、回读失败） | 只重推，不重跑模型；**回读失败（推送已发出但读不到）不计失败次数**，只复核一次；连续 4 次真失败才转 `deferred` 等 `resume` |
 | 模型 | `timeout` / `stalled` / `no_changes` / 非基础设施的 `environment_failed` | 排到队尾重试；同类指纹连续 2 次就熔断这一侧转 `deferred` |
@@ -235,7 +235,7 @@ python3 scripts/gsb_runner.py status --parent "$PARENT" --watch
 
 ```bash
 python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
-  --parallel 6 --execute --confirm SUPERVISE
+  --parallel 4 --execute --confirm SUPERVISE
 # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 ```
 
@@ -245,8 +245,8 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 两个 recorder 抢同一个屏幕只会两边都变慢。
 
 同一把 key 同一时间只跑一个批次。网关的并发额度按 key 在多个批次/项目之间共享，
-默认按 6 路跑，`--auto-parallel` 开启后最高仍然是 6；单 Key 不再尝试升到 7 或 8。
-若实际撞到 429 或网关 5xx，调度器每次 -1 并退避重排，稳定后再回到 6。
+默认按 4 路跑，`--auto-parallel` 开启后最高仍然是 4；单 Key 不再尝试升到 5 或更高。
+若实际撞到 429 或网关 5xx，调度器每次 -1 并退避重排，稳定后再回到 4。
 
 **额度状态是整机共享的**（2026-09-21）：并发档位与整机槽位都落在
 `~/.codex/cc-gsb-create/runtime/`（按网关 + key 文件命名，`CC_GSB_RUNTIME_HOME` 可改），
@@ -274,11 +274,11 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 结论：**1–2 路稳定，3 路起抖（同一档位复测有时全过、有时掉三分之一），4 路以上掉一半到四分之三**。
 失败形态两次一致，都是 5.0 秒 SSL 连接被掐断（排队超时）或长时间无响应，不是 429 报文。
 空载那次反而比带载那次略差，说明这个上限由网关侧共享模型组的当下容量决定、会随时间漂移，
-默认并发是 6（`gsb_common.DEFAULT_PARALLEL`）。单 Key 硬上限也是 6；auto 模式只做
-“降到 5/4 后恢复回 6”，不再向上探到 7 或 8。任何限流都会清空连续成功计数并 -1。
+默认并发是 4（`gsb_common.DEFAULT_PARALLEL`）。单 Key 硬上限也是 4；auto 模式只做
+“降到 3/2 后恢复回 4”，不再向上探到 5 或更高。任何限流都会清空连续成功计数并 -1。
 要固定并发用 `--no-auto-parallel`；多项目共享时 `--parallel-ceiling` 会限制到
 本项目拿到的份额，避免一个项目探满整机额度。`machine-parallel.json` 里的整机政策
-始终是硬上限：政策若低于 6，本批次就从政策值起跑，auto 也不会再升过政策。
+始终是硬上限：政策若低于 4，本批次就从政策值起跑，auto 也不会再升过政策。
 
 调度队列按任务类型的预期耗时做长任务优先：工程化、重构先起，代码生成后置，提示词更长
 的同类型任务优先。A、B 仍绑定在同一条任务生命周期里。录屏使用 A / B 两条侧队列并行，
@@ -336,7 +336,7 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 
 ```bash
 python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
-  --parallel 6 --detach --execute --confirm RUN
+  --parallel 4 --detach --execute --confirm RUN
 ```
 
 `resume` 只挑状态不是 `pushed` 的侧，先打印要补哪些，再走同一套滚动调度；

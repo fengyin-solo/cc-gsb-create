@@ -73,11 +73,11 @@ PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 �
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
 AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
 AUTO_RAMP_COOLDOWN_SECONDS = 900         # 升档后至少稳定这么久才允许继续升
-AUTO_PARALLEL_CEILING = 6                # 单 Key 稳定档最多 6，不再探到 8
-# 默认并发：口径与依据在 gsb_common.DEFAULT_PARALLEL。上限单独管，显式要更高才给。
+AUTO_PARALLEL_CEILING = 4                # 单 Key 稳定档最多 4，不再向上探
+# 默认并发与硬上限都统一为 4：口径与依据在 gsb_common.DEFAULT_PARALLEL。
 # 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
-GATEWAY_CONCURRENCY_CEILING = 6
+GATEWAY_CONCURRENCY_CEILING = 4
 GATEWAY_SIGNAL_GRACE_SECONDS = 180       # 最近有重试/限流信号时，不判真实 stalled
 GATEWAY_WAIT_MAX_SECONDS = 30 * 60       # 单次限流等待上限，保持进程现场不从头重跑
 GATEWAY_WAIT_TOTAL_MAX_SECONDS = 45 * 60 # 单次尝试累计等待上限，避免反复恢复卡死
@@ -2070,7 +2070,7 @@ class GatewayPressure:
     记了 18 次限流、cc-01709 记了 11 次，两个文件互不知情）。项目目录下仍然同步
     一份，`status` 与老口径读得到。
 
-    `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 5 或 6。
+    `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 3 或 4。
     本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
     """
 
@@ -2893,13 +2893,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
         p.add_argument("--machine-parallel", type=int, default=0,
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
-                            "所有项目共用这一份，不再由各项目自己定 5/6）")
+                            "所有项目共用这一份，不再由各项目自己定 3/4）")
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 6 起跑；单 Key 最高仍为 6，撞限流按 1 回落（默认开）")
+                       help="默认从 4 起跑；单 Key 最高仍为 4，撞限流按 1 回落（默认开）")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,
-                       help="auto 模式允许探到的上限；0=硬上限 6。多项目共享时传本项目份额")
+                       help="auto 模式允许探到的上限；0=硬上限 4。多项目共享时传本项目份额")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")
         p.add_argument("--allow-t2-assets", action="store_true",

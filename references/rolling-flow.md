@@ -149,7 +149,7 @@ flow 或孤儿 producer 还在运行时，`recover` 会拒绝清理容器。
 
 ```bash
 python3 scripts/gsb_batch.py run --root <ROOT> --projects all \
-  --parallel 6 --auto-submit --submit-window 5 --probe-count 10 \
+  --parallel 4 --auto-submit --submit-window 5 --probe-count 10 \
   --submit-mode drain --execute --confirm BATCH
 ```
 

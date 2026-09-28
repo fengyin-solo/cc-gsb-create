@@ -159,7 +159,7 @@ def test_overlap_gives_spare_slots_to_next_project(tmp_path: Path) -> None:
 
     args = B.build_parser().parse_args([
         "run", "--root", str(root), "--projects", "cc-01642,cc-02051",
-        "--parallel", "6", "--poll-seconds", "0.05", "--gap-seconds", "0",
+        "--parallel", "4", "--poll-seconds", "0.05", "--gap-seconds", "0",
         "--execute", "--confirm", "BATCH"])
     original = B.spawn_project
     B.spawn_project = fake_spawn  # type: ignore[assignment]
@@ -168,10 +168,10 @@ def test_overlap_gives_spare_slots_to_next_project(tmp_path: Path) -> None:
     finally:
         B.spawn_project = original  # type: ignore[assignment]
 
-    # 第一个项目还剩 2 侧 → 最多占 2 个额度，第二个项目应立刻拿到剩下的 4 个
-    assert launched == [("cc-01642", 6), ("cc-02051", 4)]
+    # 第一个项目还剩 2 侧 → 最多占 2 个额度，第二个项目应立刻拿到剩下的 2 个
+    assert launched == [("cc-01642", 4), ("cc-02051", 2)]
     assert active_at_launch == [False, True]
-    assert [p["share"] for p in summary["projects"]] == [6, 4]
+    assert [p["share"] for p in summary["projects"]] == [4, 2]
     assert [p["overlapped"] for p in summary["projects"]] == [False, True]
 
 
@@ -193,7 +193,7 @@ def test_no_overlap_keeps_old_serial_order(tmp_path: Path) -> None:
 
     args = B.build_parser().parse_args([
         "run", "--root", str(root), "--projects", "cc-01642,cc-02051",
-        "--parallel", "6", "--no-overlap", "--gap-seconds", "0",
+        "--parallel", "4", "--no-overlap", "--gap-seconds", "0",
         "--execute", "--confirm", "BATCH"])
     original_run, original_spawn = B.run_project, B.spawn_project
     B.run_project = fake_run        # type: ignore[assignment]
@@ -209,10 +209,10 @@ def test_no_overlap_keeps_old_serial_order(tmp_path: Path) -> None:
 
 
 def test_free_slots_counts_tail_project_as_one() -> None:
-    active = {"a": {"share": 6, "pending": 1}, "b": {"share": 5, "pending": 40}}
-    assert B.free_slots(active, 6) == 0          # 1 + 5 已经占满
+    active = {"a": {"share": 4, "pending": 1}, "b": {"share": 3, "pending": 40}}
+    assert B.free_slots(active, 4) == 0          # 1 + 3 已经占满
     del active["b"]
-    assert B.free_slots(active, 6) == 5          # 只剩 1 侧的项目只占 1 个额度
+    assert B.free_slots(active, 4) == 3          # 只剩 1 侧的项目只占 1 个额度
 
 
 def test_batch_refuses_second_batch_on_same_key(tmp_path: Path) -> None:
@@ -266,7 +266,7 @@ def test_auto_submit_project_uses_flow_command(tmp_path: Path) -> None:
     project = _make_project(root, "cc-01642", ["016421-codegen-1"])
     args = B.build_parser().parse_args([
         "run", "--root", str(root), "--projects", "cc-01642",
-        "--parallel", "6", "--auto-submit", "--submit-window", "3",
+        "--parallel", "4", "--auto-submit", "--submit-window", "3",
         "--probe-count", "8", "--submit-mode", "drain",
         "--review-window", "4", "--flow-poll-seconds", "7",
         "--flow-max-hours", "9", "--probe-timeout", "600",
@@ -291,7 +291,7 @@ def test_batch_auto_submit_is_opt_in(tmp_path: Path) -> None:
     ])
 
     assert args.auto_submit is False
-    assert B.project_command(root / "cc-01642", args, [1], 6)[1] == str(B.SUPERVISE)
+    assert B.project_command(root / "cc-01642", args, [1], 4)[1] == str(B.SUPERVISE)
 
 
 def test_rolling_local_uses_flow_without_platform_submit(tmp_path: Path) -> None:
@@ -355,7 +355,7 @@ def test_batch_recognizes_orphan_flow_producer_as_live(tmp_path: Path) -> None:
 
 def test_claude_parallel_defaults_follow_measured_capacity() -> None:
     """批次的默认额度跟稳定档常量走，别各写一份。"""
-    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == C.DEFAULT_PARALLEL == 6
+    assert B.build_parser().parse_args(["plan", "--root", "."]).parallel == C.DEFAULT_PARALLEL == 4
     assert SUP.build_parser().parse_args(["--parent", "."]).parallel == C.DEFAULT_PARALLEL
 
 

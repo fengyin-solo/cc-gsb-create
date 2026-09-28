@@ -8,7 +8,7 @@
 
 用法：
   python3 scripts/gsb_supervise.py --parent <父目录> --range 1-26 \
-      --parallel 6 --execute --confirm SUPERVISE
+      --parallel 4 --execute --confirm SUPERVISE
   # 后台跑：加 --detach，日志落在 <父目录>/runs/gsb-supervise.log
 
 每一轮的节拍：
@@ -434,11 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--machine-parallel", type=int, default=0,
                         help="整机共享的网关并发额度（透传给 pipeline；0=沿用整机档位文件里的）")
     parser.add_argument("--auto-parallel", action="store_true", default=True,
-                        help="默认从 6 起跑；单 Key 最高仍为 6（默认开）")
+                        help="默认从 4 起跑；单 Key 最高仍为 4（默认开）")
     parser.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                         help="固定使用 --parallel，不自动向上探档")
     parser.add_argument("--parallel-ceiling", type=int, default=0,
-                        help="auto 模式上限；0=硬上限 6。多项目共享时传本项目份额")
+                        help="auto 模式上限；0=硬上限 4。多项目共享时传本项目份额")
     parser.add_argument("--no-machine-lease", action="store_true",
                         help="不参与整机槽位占位（只在排查时用）")
     for key, default in BUDGET_DEFAULTS.items():

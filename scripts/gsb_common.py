@@ -36,11 +36,11 @@ RESULT_SHEET = "gsb"
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
-# 模型并发默认起点：6 路。
+# 模型并发默认起点：4 路。
 #
-# 单 Key 固定稳定档为 6：撞限流或网关 5xx 时按 1 递减，稳定后恢复到 6，
-# 不再向上探到 7 或 8。实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
-DEFAULT_PARALLEL = 6
+# 单 Key 固定稳定档为 4：撞限流或网关 5xx 时按 1 递减，稳定后恢复到 4，
+# 不再向上探到 5 或更高。实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
+DEFAULT_PARALLEL = 4
 
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
 # 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。

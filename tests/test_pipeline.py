@@ -1167,57 +1167,57 @@ def test_classify_failure_marks_throttle_not_infra() -> None:
 
 def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) -> None:
     parent = tmp_path / "parent"
-    pressure = RUN.GatewayPressure(parent, 6)
-    assert pressure.parallel == 6
+    pressure = RUN.GatewayPressure(parent, 4)
+    assert pressure.parallel == 4
     monkeypatch.setattr(RUN, "THROTTLE_COOLDOWN_SECONDS", 0)
-    first = pressure.throttle(limit=6)
-    assert first["parallel"] < 6
-    assert first["limit"] == 6
+    first = pressure.throttle(limit=4)
+    assert first["parallel"] < 4
+    assert first["limit"] == 4
     assert pressure.relax() is True
-    assert pressure.parallel == 6
+    assert pressure.parallel == 4
     # 档位落盘，换进程不会又拉满
     assert RUN.pressure_path(parent).exists()
 
 
 def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
-    """单 Key 稳定档固定最多 6：连续成功不再向上探，撞限流仍按 1 递减。"""
-    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True)
+    """单 Key 稳定档固定最多 4：连续成功不再向上探，撞限流仍按 1 递减。"""
+    pressure = RUN.GatewayPressure(tmp_path, 4, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
 
     for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
         pressure.note_success()
 
-    assert pressure.base == 6 and pressure.parallel == 6
-    assert pressure.capacity == 6
-    pressure.throttle(source="test")
-    assert pressure.base == 5 and pressure.parallel == 5
-    pressure.throttle(source="test")
     assert pressure.base == 4 and pressure.parallel == 4
+    assert pressure.capacity == 4
+    pressure.throttle(source="test")
+    assert pressure.base == 3 and pressure.parallel == 3
+    pressure.throttle(source="test")
+    assert pressure.base == 2 and pressure.parallel == 2
 
 
 def test_auto_parallel_ignores_stale_low_snapshot(tmp_path: Path) -> None:
-    """新批次必须从 6 起步，不继承上一次已经降到 2 的旧档。"""
+    """新批次必须从 4 起步，不继承上一次已经降到 2 的旧档。"""
     shared = tmp_path / "shared-pressure.json"
     C.write_json(shared, {"base_parallel": 2, "level": 2, "last_throttle": time.time()})
 
-    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True, shared_path=shared)
+    pressure = RUN.GatewayPressure(tmp_path, 4, auto_parallel=True, shared_path=shared)
 
-    assert pressure.base == 6 and pressure.parallel == 6
+    assert pressure.base == 4 and pressure.parallel == 4
 
 
 def test_auto_parallel_respects_shared_machine_policy(tmp_path: Path) -> None:
-    """auto 不能突破整机共享政策：政策 4 时从 4 起，最高也只能是 4。"""
-    C.write_machine_parallel(4, note="测试")
+    """auto 不能突破整机共享政策：政策 3 时从 3 起，最高也只能是 3。"""
+    C.write_machine_parallel(3, note="测试")
 
-    pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True)
+    pressure = RUN.GatewayPressure(tmp_path, 4, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
     for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
         pressure.note_success()
 
-    assert pressure.auto_ceiling == 4
-    assert pressure.base == 4 and pressure.parallel == 4
+    assert pressure.auto_ceiling == 3
+    assert pressure.base == 3 and pressure.parallel == 3
 
 
 def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
@@ -1245,29 +1245,29 @@ def test_gateway_pressure_is_shared_across_projects(tmp_path: Path) -> None:
     """同一把 key 的档位整机共享：一个项目降档，另一个项目立刻看到。"""
     parent_a = tmp_path / "cc-01709"
     parent_b = tmp_path / "cc-01685"
-    a = RUN.GatewayPressure(parent_a, 6)
-    assert a.parallel == 6
+    a = RUN.GatewayPressure(parent_a, 4)
+    assert a.parallel == 4
     a.throttle(source="throttle|5xx_error_status")
-    b = RUN.GatewayPressure(parent_b, 6)
-    assert b.parallel == a.parallel < 6          # 另一个项目接手时已经是降档状态
+    b = RUN.GatewayPressure(parent_b, 4)
+    assert b.parallel == a.parallel < 4          # 另一个项目接手时已经是降档状态
     assert b.throttle_hits == 1
-    assert C.read_json(C.shared_pressure_path(), {})["base_parallel"] == 6
+    assert C.read_json(C.shared_pressure_path(), {})["base_parallel"] == 4
     # 项目内仍然镜像一份，status 与老口径读得到
     assert C.read_json(RUN.pressure_path(parent_b), {})["parallel"] == b.parallel
 
 
 def test_gateway_pressure_machine_base_wins_over_cli(tmp_path: Path) -> None:
-    """base 由整机定：项目自己传 5 或 6 只是自己那道上限。"""
+    """base 由整机定：项目自己传 3 或 4 只是自己那道上限。"""
     parent = tmp_path / "cc-01709"
-    first = RUN.GatewayPressure(parent, 6, machine_parallel=5)
-    assert first.base == 5 and first.parallel == 5
+    first = RUN.GatewayPressure(parent, 4, machine_parallel=4)
+    assert first.base == 4 and first.parallel == 4
     second = RUN.GatewayPressure(tmp_path / "cc-01685", 3)
-    assert second.base == 5                      # 沿用整机基准，不用自己的 3
-    assert second.parallel == 5
+    assert second.base == 4                      # 沿用整机基准，不用自己的 3
+    assert second.parallel == 4
     assert second.capacity == 3                  # 但自己只许开 3 路
-    assert first.capacity == 5
+    assert first.capacity == 4
     # --machine-parallel 落到整机政策文件，别的进程也按它算
-    assert C.read_machine_parallel() == 5
+    assert C.read_machine_parallel() == 4
     assert C.machine_parallel_path().exists()
 
 
@@ -1369,7 +1369,7 @@ def test_infra_failure_also_steps_parallel_down(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(RUN, "probe_gateway_quick", lambda args: {"ok": True})
     monkeypatch.setattr(RUN, "INFRA_PROBE_SECONDS", 0)
     monkeypatch.setattr(RUN, "PAUSE_POLL_SECONDS", 0.05)
-    RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=4), post=True)
     pressure = C.read_json(C.shared_pressure_path(), {}) or {}
     assert pressure["throttle_hits"] >= 1
     assert any("infra" in key for key in pressure["hits_by_source"])
@@ -1385,12 +1385,12 @@ def test_scheduler_throttle_lowers_parallel_without_pausing(tmp_path: Path, monk
         ],
     })
     monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
-    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=4), post=True)
     assert "t1-A" in batch["results"]
     assert batch["deferred"] == {}
     pressure = C.read_json(RUN.pressure_path(parent), {}) or {}
     assert pressure["throttle_hits"] == 1
-    assert pressure["parallel"] < 6
+    assert pressure["parallel"] < 4
 
 
 def test_throttle_retries_do_not_consume_model_attempts(tmp_path: Path, monkeypatch) -> None:
@@ -1406,7 +1406,7 @@ def test_throttle_retries_do_not_consume_model_attempts(tmp_path: Path, monkeypa
     })
     monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
 
-    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=4), post=True)
 
     assert "t1-A" in batch["results"]
     assert batch["deferred"] == {}
@@ -3592,11 +3592,11 @@ def test_claude_slots_bound_concurrency() -> None:
     assert slots.try_acquire() is True
 
 
-def test_runner_parallel_default_is_six() -> None:
-    """默认从 6 起跑；单 Key 的硬上限也是 6。"""
+def test_runner_parallel_default_is_four() -> None:
+    """默认从 4 起跑；单 Key 的硬上限也是 4。"""
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
-    assert args.parallel == 6 == C.DEFAULT_PARALLEL
-    assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
+    assert args.parallel == 4 == C.DEFAULT_PARALLEL
+    assert RUN.GATEWAY_CONCURRENCY_CEILING == 4
 
 
 def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
