@@ -60,6 +60,11 @@ gsb_result.py append --execute --confirm APPEND
 `round-1.meta.json` 是可选的难度 / profile 覆盖项，不是作者必填文件。每轮最多从
 `local_review` 里取 `--review-window` 条（默认 10），避免一次长复核挡住第一批评审。
 
+滚动模式默认启用 `--auto-author`。事实卡生成后，`gsb_author.py draft` 会用一个独立的
+验收模型分别生成 `round-1.reason.json` 与 `round-1.integrity.json` 草稿，再交回
+`check` / `review` 做严格复核。该模型调用不进入 A/B 的 Claude 会话，也不会追加用户消息；
+只在源文件缺失时写入，已有作者稿件不会被覆盖。需要完全手写时用 `--no-auto-author`。
+
 ### 提交
 
 只有 `ready_submit` 的记录可以进入窗口。`submit-order.json` 保存稳定顺序：旧记录保持

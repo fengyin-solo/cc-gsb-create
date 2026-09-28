@@ -38,9 +38,8 @@ DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 
 # 模型并发默认起点：6 路。
 #
-# auto 模式从 6 起步；每连续稳定一批才 +1，最多到 8。一旦撞限流或网关 5xx，
-# 立即 -1，避免原来按比例降档时直接从 6 砍到 4。实际硬上限仍由
-# gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
+# 单 Key 固定稳定档为 6：撞限流或网关 5xx 时按 1 递减，稳定后恢复到 6，
+# 不再向上探到 7 或 8。实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
 DEFAULT_PARALLEL = 6
 
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
@@ -501,7 +500,7 @@ CLAUDE_FLAGS = [
 ]
 PRINT_FLAGS = ["-p", "--output-format", "stream-json", "--verbose"]
 
-MAX_ATTEMPTS_PER_SIDE = 5
+MAX_ATTEMPTS_PER_SIDE = 3
 MAX_NOCHANGE_ATTEMPTS = 3
 
 

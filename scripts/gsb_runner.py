@@ -44,8 +44,8 @@ DEFAULT_FIRST_TIMEOUT = 60 * 60          # 每侧每轮硬上限
 DEFAULT_RETRY_TIMEOUT = 60 * 60          # 重试轮同样额度：轮次不说明还剩多少活
 DEFAULT_STALL_MINUTES = 8                # 这么久没有干活事件就判卡住
 DEFAULT_RETRY_BUDGET = 15                # 连续这么多次 api_retry 都没有落地动作才判网关不可用
-DEFAULT_SIDE_BUDGET_MINUTES = 120        # 单侧累计墙钟预算，超了转 deferred（够两轮整额）
-DEFAULT_BATCH_BUDGET_MINUTES = 360       # 整批墙钟预算，到点只收尾不开新轮
+DEFAULT_SIDE_BUDGET_MINUTES = 75         # 单侧累计墙钟预算；成功侧 P90 约 46 分钟
+DEFAULT_BATCH_BUDGET_MINUTES = 420       # 整批墙钟预算，给 30 多条数据留 7 小时
 INFRA_PAUSE_MAX_SECONDS = 10 * 60        # 网关不可达时最多冻这么久，别把整批按小时冻住
 INFRA_PROBE_SECONDS = 45                 # 等待期间的探活间隔
 INFRA_PROBE_OK_STREAK = 2                # 连续探活通过这么多次才认为网关真的回来了
@@ -57,6 +57,7 @@ HEARTBEAT_SECONDS = 30                   # 心跳落盘间隔
 PAUSE_POLL_SECONDS = 5                   # 暂停期间的轮询间隔
 MAX_SAME_FAILURE = 2                     # 同类失败连续这么多次就熔断这一侧
 MAX_PUSH_RETRIES = 4                     # 推送反复失败就停手，别无限重推
+MAX_THROTTLE_ROUNDS = 8                  # 限流连续重排这么多轮才 defer，不占模型尝试次数
 # 2026-09-21 实测：网关 5xx 常在判失败之后才刷进流里（cc-01709 有 10 次尝试被判成
 # model|stalled，可归档流尾部 40KB 里明明有 "error_status":504，最后一次只在文件尾
 # 前 123 字节）。连撞两次同类失败就熔断这一侧，所以杀完残留要等它落盘再判一次。
@@ -71,12 +72,16 @@ THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放�
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
 AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
-AUTO_RAMP_COOLDOWN_SECONDS = 600         # 升档后至少稳定这么久才允许继续升
-AUTO_PARALLEL_CEILING = 8                # auto 从默认 6 起，最高探到 8
+AUTO_RAMP_COOLDOWN_SECONDS = 900         # 升档后至少稳定这么久才允许继续升
+AUTO_PARALLEL_CEILING = 6                # 单 Key 稳定档最多 6，不再探到 8
 # 默认并发：口径与依据在 gsb_common.DEFAULT_PARALLEL。上限单独管，显式要更高才给。
 # 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
-GATEWAY_CONCURRENCY_CEILING = 8
+GATEWAY_CONCURRENCY_CEILING = 6
+GATEWAY_SIGNAL_GRACE_SECONDS = 180       # 最近有重试/限流信号时，不判真实 stalled
+GATEWAY_WAIT_MAX_SECONDS = 30 * 60       # 单次限流等待上限，保持进程现场不从头重跑
+GATEWAY_WAIT_TOTAL_MAX_SECONDS = 45 * 60 # 单次尝试累计等待上限，避免反复恢复卡死
+GATEWAY_WAIT_POLL_SECONDS = 30
 
 # 网关自己吐的 5xx 与 429 是同一类现场：这份额度现在不够用。
 #
@@ -572,6 +577,8 @@ class StreamWatcher:
         self.retries_since_progress = 0
         self.throttled = 0
         self.bytes = 0
+        self.last_retry_at = 0.0
+        self.last_throttle_at = 0.0
 
     def poll(self) -> None:
         try:
@@ -595,9 +602,12 @@ class StreamWatcher:
         retries = text.count('"subtype":"api_retry"')
         self.retries += retries
         self.retries_since_progress += retries
+        if retries:
+            self.last_retry_at = time.time()
         lowered = text.lower()
         if any(token in lowered for token in self.THROTTLE_TOKENS):
             self.throttled += 1
+            self.last_throttle_at = time.time()
         if any(token in text for token in self.PROGRESS_TOKENS):
             self.last_progress = time.time()
         # thinking 一直刷但没有任何落地动作，是另一种卡住
@@ -606,18 +616,34 @@ class StreamWatcher:
             # 有落地动作就说明网关还在供模型干活，连续重试计数清零
             self.retries_since_progress = 0
 
+    def gateway_signal_recent(self, now: float | None = None,
+                              grace_seconds: int = GATEWAY_SIGNAL_GRACE_SECONDS) -> bool:
+        """最近有没有明确的网关重试/限流信号。
+
+        有信号时不能按普通 stalled 处理；否则恰好卡在 429/504 重试等待里的进程
+        会被杀容器并从头重跑。
+        """
+        now = time.time() if now is None else now
+        latest = max(self.last_retry_at, self.last_throttle_at)
+        return bool(latest and now - latest <= max(1, int(grace_seconds)))
+
     def snapshot(self, started: float) -> dict:
         now = time.time()
         return {"elapsed": round(now - started, 1), "idle": round(now - self.last_progress, 1),
                 "idle_tool": round(now - self.last_tool_progress, 1),
                 "tool_uses": self.tool_uses, "retries": self.retries,
                 "retries_since_progress": self.retries_since_progress,
-                "throttled": self.throttled, "stream_bytes": self.bytes}
+                "throttled": self.throttled, "stream_bytes": self.bytes,
+                "last_retry_age": (round(now - self.last_retry_at, 1)
+                                   if self.last_retry_at else None),
+                "last_throttle_age": (round(now - self.last_throttle_at, 1)
+                                      if self.last_throttle_at else None)}
 
 
 def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float | None = None,
               stall_seconds: int = 0, retry_budget: int = 0,
-              tool_stall_seconds: int = 0, progress_hook=None) -> dict:
+              tool_stall_seconds: int = 0, progress_hook=None,
+              start_offset: int = 0) -> dict:
     """等这一侧跑完。
 
     `since` 是本次启动的时间戳：比它旧的 round-1.exitcode 属于上一轮残留的进程，
@@ -635,30 +661,109 @@ def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float
     started = time.time()
     deadline = started + timeout
     watcher = StreamWatcher(paths["stream"])
+    watcher.offset = max(0, int(start_offset))
     while time.time() < deadline:
         watcher.poll()
+        now = time.time()
         if progress_hook:
             progress_hook(watcher.snapshot(started))
         if paths["exitcode"].exists() and (since is None or paths["exitcode"].stat().st_mtime >= since):
             text = paths["exitcode"].read_text(encoding="utf-8").strip() or "-1"
             return {"folder": folder, "side": side, "exit_code": int(text),
-                   "progress": watcher.snapshot(started)}
-        if stall_seconds and time.time() - watcher.last_progress > stall_seconds:
+                   "progress": watcher.snapshot(started), "offset": watcher.offset}
+        gateway_recent = watcher.gateway_signal_recent(now)
+        if (stall_seconds and now - watcher.last_progress > stall_seconds
+                and not gateway_recent):
             return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
-                    "progress": watcher.snapshot(started)}
-        if tool_stall_seconds and time.time() - watcher.last_tool_progress > tool_stall_seconds:
+                    "progress": watcher.snapshot(started), "offset": watcher.offset}
+        if (tool_stall_seconds and now - watcher.last_tool_progress > tool_stall_seconds
+                and not gateway_recent):
             return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
-                    "stall_reason": "thinking_only", "progress": watcher.snapshot(started)}
+                    "stall_reason": "thinking_only", "progress": watcher.snapshot(started),
+                    "offset": watcher.offset}
         if retry_budget and watcher.retries >= retry_budget:
             # 老口径：整轮累计，留在这里只为兼容显式传 retry_budget 的老调用
             if watcher.retries_since_progress >= retry_budget:
                 return {"folder": folder, "side": side, "exit_code": None,
                         "gateway_degraded": True,
                         "throttled": bool(watcher.throttled),
-                        "progress": watcher.snapshot(started)}
+                        "progress": watcher.snapshot(started), "offset": watcher.offset}
         time.sleep(5)
     return {"folder": folder, "side": side, "exit_code": None, "timeout": True,
-            "progress": watcher.snapshot(started)}
+            "progress": watcher.snapshot(started), "offset": watcher.offset,
+            "gateway_recent": watcher.gateway_signal_recent()}
+
+
+def wait_gateway_recovery(args, *, max_seconds: int = GATEWAY_WAIT_MAX_SECONDS,
+                          poll_seconds: int = GATEWAY_WAIT_POLL_SECONDS,
+                          probe=None, sleeper=time.sleep) -> dict:
+    """限流/网关故障期间保持当前尝试现场，连续探活通过后再继续同一进程。"""
+    probe = probe or probe_gateway_quick
+    started = time.time()
+    streak = 0
+    probes: list[dict] = []
+    while time.time() - started < max(1, int(max_seconds)):
+        result = probe(args)
+        probes.append(result)
+        if result.get("ok"):
+            streak += 1
+            if streak >= INFRA_PROBE_OK_STREAK:
+                return {"recovered": True, "seconds": round(time.time() - started, 1),
+                        "probes": probes[-8:]}
+        else:
+            streak = 0
+        sleeper(max(1, int(poll_seconds)))
+    return {"recovered": False, "seconds": round(time.time() - started, 1),
+            "probes": probes[-8:]}
+
+
+def wait_side_with_gateway_recovery(parent: Path, task: dict, side: str, *,
+                                    timeout: int, since: float | None,
+                                    stall_seconds: int, tool_stall_seconds: int,
+                                    retry_budget: int, progress_hook=None,
+                                    args, on_gateway_wait=None,
+                                    on_gateway_resume=None) -> dict:
+    """观察同一个 Claude 进程；限流时暂停探活，不销毁容器、不重跑模型。"""
+    deadline = time.time() + max(1, int(timeout))
+    offset = 0
+    waits: list[dict] = []
+    total_wait = 0.0
+    while True:
+        remaining = max(1, int(deadline - time.time()))
+        finished = wait_side(
+            parent, task, side, timeout=remaining, since=since,
+            stall_seconds=stall_seconds, retry_budget=retry_budget,
+            tool_stall_seconds=tool_stall_seconds, progress_hook=progress_hook,
+            start_offset=offset,
+        )
+        if not finished.get("gateway_degraded"):
+            if waits:
+                finished["gateway_waits"] = waits
+            return finished
+        print(f"[{task['子文件夹名称']}-{side}] 网关连续重试，保留当前进程等待恢复"
+              f"（已跑 {(finished.get('progress') or {}).get('elapsed', 0)}s）", flush=True)
+        if on_gateway_wait:
+            on_gateway_wait()
+        recovery = wait_gateway_recovery(args)
+        waits.append(recovery)
+        if not recovery.get("recovered"):
+            finished["gateway_wait_exhausted"] = True
+            finished["gateway_waits"] = waits
+            return finished
+        total_wait += float(recovery.get("seconds") or 0.0)
+        if total_wait > GATEWAY_WAIT_TOTAL_MAX_SECONDS:
+            finished["gateway_wait_exhausted"] = True
+            finished["gateway_waits"] = waits
+            return finished
+        if on_gateway_resume and not on_gateway_resume():
+            finished["gateway_wait_exhausted"] = True
+            finished["gateway_waits"] = waits
+            return finished
+        wait_seconds = float(recovery.get("seconds") or 0.0)
+        deadline += wait_seconds
+        offset = int(finished.get("offset") or 0)
+        print(f"[{task['子文件夹名称']}-{side}] 网关恢复，继续观察原进程"
+              f"（等待 {wait_seconds:.0f}s）", flush=True)
 
 
 def workspace_changed(parent: Path, folder: str, side: str) -> bool:
@@ -1147,7 +1252,6 @@ def flush_task_push(parent: Path, task: dict, *, execute: bool = True,
         return results
     finally:
         C.release_lock(lock_path)
-    return out
 
 
 def read_remote_sha(workspace: Path, branch: str) -> dict:
@@ -1296,6 +1400,35 @@ def _side_units(tasks: list[dict], sides: tuple[str, ...]) -> list[tuple[dict, s
     return [(task, side) for task in tasks for side in sides]
 
 
+TASK_PRIORITY_WEIGHTS = {
+    "工程化": 5,
+    "代码重构": 4,
+    "重构": 4,
+    "功能迭代": 3,
+    "Feature迭代": 3,
+    "feature迭代": 3,
+    "缺陷修复": 2,
+    "Bug修复": 2,
+    "代码生成": 1,
+}
+
+
+def task_priority(task: dict) -> tuple[int, int, int]:
+    """长任务优先：类型先分级，再用提示词长度和编号保持稳定顺序。"""
+    task_type = str(task.get("任务类型") or "").strip()
+    weight = TASK_PRIORITY_WEIGHTS.get(task_type, 2)
+    prompt_len = len(str(task.get("提示词") or ""))
+    try:
+        number = int(task.get("编号") or 0)
+    except (TypeError, ValueError):
+        number = 0
+    return weight, prompt_len, -number
+
+
+def ordered_tasks(tasks: list[dict]) -> list[dict]:
+    return sorted(tasks, key=task_priority, reverse=True)
+
+
 def _q(text: str) -> str:
     return "'" + str(text).replace("'", "'\\''") + "'"
 
@@ -1308,7 +1441,6 @@ def cmd_status(args) -> None:
     report = []
     for task in tasks:
         folder = task["子文件夹名称"]
-        paths = C.task_paths(parent, folder)
         item = {
             "编号": task["编号"], "folder": folder, "任务类型": task["任务类型"],
             "跳过": C.is_skipped(task),
@@ -1507,6 +1639,25 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         "settled": settled,
         "container_reset": container_reset,
     }
+    slot_held = slots is not None
+
+    def release_slot_for_gateway_wait() -> None:
+        nonlocal slot_held
+        if slots is not None and slot_held:
+            slots.release()
+            slot_held = False
+            record["gateway_slot_released"] = int(record.get("gateway_slot_released") or 0) + 1
+
+    def reclaim_slot_after_gateway() -> bool:
+        nonlocal slot_held
+        if slots is None or slot_held:
+            return True
+        while not slots.try_acquire(machine_limit=slots.limit):
+            time.sleep(5)
+        slot_held = True
+        record["gateway_slot_reacquired"] = int(record.get("gateway_slot_reacquired") or 0) + 1
+        return True
+
     hook = None
     if board:
         board.set(folder, side, {"attempt": attempt, "phase": "running", "started_at": C.now_iso(),
@@ -1520,11 +1671,15 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         launch = launch_side(parent, task, side, image=args.image, key_file=key_file)
         record.update(launch)
         print(f"[{folder}-{side}] 第 {attempt} 轮起跑 {C.now_iso()}", flush=True)
-        finished = wait_side(parent, task, side, timeout=timeout,
-                            since=launch.get("launched_at"),
-                            stall_seconds=max(0, args.stall_minutes) * 60,
-                            tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
-                            retry_budget=max(0, args.retry_budget), progress_hook=hook)
+        finished = wait_side_with_gateway_recovery(
+            parent, task, side, timeout=timeout,
+            since=launch.get("launched_at"),
+            stall_seconds=max(0, args.stall_minutes) * 60,
+            tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
+            retry_budget=max(0, args.retry_budget), progress_hook=hook, args=args,
+            on_gateway_wait=release_slot_for_gateway_wait,
+            on_gateway_resume=reclaim_slot_after_gateway,
+        )
         grace = timeout_grace_seconds(finished, post=post)
         if grace:
             # 到点掐掉时如果这一侧还在出进展，给它一次宽限：整侧重跑一次平均要
@@ -1534,13 +1689,17 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
             print(f"[{folder}-{side}] 撞到一轮上限但还在出进展（空闲 "
                   f"{(finished.get('progress') or {}).get('idle')}s），"
                   f"宽限 {grace // 60} 分钟再等一次", flush=True)
-            finished = wait_side(parent, task, side, timeout=grace,
-                                 since=launch.get("launched_at"),
-                                 stall_seconds=max(0, args.stall_minutes) * 60,
-                                 tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
-                                 retry_budget=max(0, args.retry_budget), progress_hook=hook)
+            finished = wait_side_with_gateway_recovery(
+                parent, task, side, timeout=grace,
+                since=launch.get("launched_at"),
+                stall_seconds=max(0, args.stall_minutes) * 60,
+                tool_stall_seconds=max(0, args.stall_minutes) * 60 * 2,
+                retry_budget=max(0, args.retry_budget), progress_hook=hook, args=args,
+                on_gateway_wait=release_slot_for_gateway_wait,
+                on_gateway_resume=reclaim_slot_after_gateway,
+            )
     finally:
-        if slots is not None:
+        if slots is not None and slot_held:
             # 模型跑完了（或者这一轮炸了）：收轨迹、提交、推送都走网络，
             # 不该继续占着模型并发。异常路径也要还，否则槽位会漏。
             slots.release()
@@ -1668,8 +1827,8 @@ def resume_action(probe: dict, *, cause: str, ok_streak: int, now: float,
 class DownstreamRunner:
     """推送完成后滚动执行：录屏 → 事实卡 → 待写清单。
 
-    跑在自己的线程里、串行执行，不跟 claude 抢并发（录屏本来就要求串行）。
-    一侧录屏失败只记下来继续下一个，不让整批停在半路。
+    每条侧各一个 worker：A / B 可以并行录屏，同一侧仍然严格串行，避免两个录制
+    进程抢同一组端口和浏览器资源。一侧录屏失败只记下来继续下一个。
     """
 
     def __init__(self, parent: Path, tasks: dict, args) -> None:
@@ -1681,7 +1840,9 @@ class DownstreamRunner:
         self.reason_ready: list[dict] = []
         self._pushed: dict[str, set[str]] = {}
         self._queued: set[tuple[str, str]] = set()
-        self._queue: deque[tuple[str, str]] = deque()
+        self._queues: dict[str, deque[tuple[str, str]]] = {
+            side: deque() for side in C.SIDES
+        }
         self._recorded_sides: dict[str, set[str]] = {}
         self._facts_done: set[str] = set()
         self._side_results: dict[tuple[str, str], dict] = {}
@@ -1692,17 +1853,22 @@ class DownstreamRunner:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._threads = {
+            side: threading.Thread(target=self._loop, args=(side,), daemon=True)
+            for side in C.SIDES
+        }
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
 
     def start(self) -> None:
-        self._thread.start()
+        for thread in self._threads.values():
+            thread.start()
         self._accept_thread.start()
 
     def stop(self, timeout: float = 1800.0) -> None:
         self._stop.set()
         self._wake.set()
-        self._thread.join(timeout=timeout)
+        for thread in self._threads.values():
+            thread.join(timeout=timeout)
 
     def note_pushed(self, folder: str, side: str) -> None:
         """记下这一侧已经落地，并立刻把它排进单侧下游队列。
@@ -1734,11 +1900,11 @@ class DownstreamRunner:
                         self._accept_queue.append(peer)
                     if peer not in self._queued:
                         self._queued.add(peer)
-                        self._queue.append(peer)
+                        self._queues[other].append(peer)
             self._pushed[folder] = ready_sides
             if key not in self._queued:
                 self._queued.add(key)
-                self._queue.append(key)
+                self._queues[side].append(key)
         self._wake.set()
 
     def _accept_loop(self) -> None:
@@ -1777,23 +1943,25 @@ class DownstreamRunner:
     def pending_reason(self) -> list[dict]:
         return list(self.reason_ready)
 
-    def _loop(self) -> None:
+    def _loop(self, side: str) -> None:
         while True:
             with self._lock:
-                item = self._queue.popleft() if self._queue else None
+                item = self._queues[side].popleft() if self._queues[side] else None
             if item is None:
                 if self._stop.is_set():
                     return
                 self._wake.wait(5)
                 self._wake.clear()
                 continue
-            folder, side = item
+            folder, queued_side = item
             try:
-                self._process_side(folder, side)
+                self._process_side(folder, queued_side)
                 self._finish_folder(folder)
             except Exception as exc:  # noqa: BLE001 - 下游失败不能拖垮整批
-                self.results.append({"folder": folder, "side": side, "error": str(exc)[:300]})
-                print(f"[downstream] {folder}-{side} 处理失败：{str(exc)[:200]}", flush=True)
+                self.results.append({"folder": folder, "side": queued_side,
+                                     "error": str(exc)[:300]})
+                print(f"[downstream] {folder}-{queued_side} 处理失败："
+                      f"{str(exc)[:200]}", flush=True)
 
     def _process_side(self, folder: str, side: str) -> None:
         import gsb_recorder as REC
@@ -1843,6 +2011,8 @@ class DownstreamRunner:
             recorded = set(self._recorded_sides.get(folder) or set())
             if folder in self._facts_done or recorded < set(C.SIDES):
                 return
+            # 两个侧 worker 可能同时收尾；先占事实卡名额，避免重复构建。
+            self._facts_done.add(folder)
         task = self.tasks[folder]
         started = time.time()
         entry: dict = {"folder": folder, "recording": {}, "facts": ""}
@@ -1857,6 +2027,8 @@ class DownstreamRunner:
             self._write_reason_todo()
         except Exception as exc:  # noqa: BLE001
             entry["facts"] = f"failed: {str(exc)[:200]}"
+            with self._lock:
+                self._facts_done.discard(folder)
         try:
             # 这一条要是理由与复核都齐了，就当场写进结果表：验收完一条写一条，
             # 不等整批跑完（没写理由时这里只是个便宜的 no-op，跳过原因会记下来）。
@@ -1868,7 +2040,6 @@ class DownstreamRunner:
             entry["result_row"] = f"failed: {str(exc)[:160]}"
         entry["seconds"] = round(time.time() - started, 1)
         with self._lock:
-            self._facts_done.add(folder)
             self.results.append(entry)
         print(f"[downstream] {folder} 完成：{entry['recording']} {entry['facts']}", flush=True)
 
@@ -2080,7 +2251,16 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     no_change_rounds: dict[str, int] = {}
     fingerprints: dict[str, list[str]] = {}
     infra_rounds: dict[str, int] = {}
+    throttle_rounds: dict[str, int] = {}
     push_retries: dict[str, int] = {}
+    metrics = {
+        "model_attempts": 0,
+        "model_failures": 0,
+        "throttle_retries": 0,
+        "infra_retries": 0,
+        "gateway_waits": 0,
+        "gateway_wait_seconds": 0.0,
+    }
     pause_count = {"value": 0}
     pause = {"active": False, "until": 0.0, "last_probe": 0.0, "disabled": False,
              "cause": "", "ok_streak": 0}
@@ -2184,7 +2364,9 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     claude_slots = ClaudeSlots(slot_limit, lease_dir=lease_dir,
                                label=f"{parent.name}-{os.getpid()}")
     args.claude_slots = claude_slots
-    pool_capacity = max(1, slot_limit) + PUSH_WORKERS
+    # 网关等待会释放模型槽位但仍然占着一个 future worker；池子要同时容纳
+    # “等待中的侧”和重新跑起来的模型槽位，真正限流仍由 claude_slots 控制。
+    pool_capacity = max(1, slot_limit) * 2 + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
     try:
         while queue or running:
@@ -2270,14 +2452,19 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                               "verdict": "crashed", "error": str(exc)[:300], "ok": False,
                               "kind": "model", "fingerprint": f"crashed|{type(exc).__name__}"}
                 append_attempt_log(parent, task["子文件夹名称"], side, record)
-                side_seconds[key] = side_seconds.get(key, 0.0) + float(record.get("seconds") or 0.0)
-                if record.get("mode") != "push":
-                    attempts_used[key] = attempts_used.get(key, 0) + 1
+                waits = record.get("gateway_waits") or []
+                wait_seconds = sum(float(item.get("seconds") or 0.0) for item in waits)
+                side_seconds[key] = side_seconds.get(key, 0.0) + max(
+                    0.0, float(record.get("seconds") or 0.0) - wait_seconds)
+                metrics["gateway_waits"] += len(waits)
+                metrics["gateway_wait_seconds"] += wait_seconds
                 print(f"[{key}] 第 {info['attempt']} 轮结束：{record.get('verdict')} "
                       f"{record.get('seconds')}s", flush=True)
 
                 if record.get("ok"):
                     results[key] = record
+                    throttle_rounds.pop(key, None)
+                    infra_rounds.pop(key, None)
                     note_success = getattr(pressure, "note_success", None)
                     if callable(note_success):
                         ramp = note_success()
@@ -2336,6 +2523,12 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     requeue(task, side, info["attempt"] + 1, "push")
                     continue
                 if kind == "throttle":
+                    metrics["throttle_retries"] += 1
+                    throttle_rounds[key] = throttle_rounds.get(key, 0) + 1
+                    if throttle_rounds[key] >= MAX_THROTTLE_ROUNDS:
+                        defer(task, side,
+                              f"连续 {throttle_rounds[key]} 轮限流，先搁下等网关恢复")
+                        continue
                     snapshot = pressure.throttle(limit=record.get("gateway_limit"),
                                                  source=str(record.get("fingerprint") or ""))
                     print(f"[throttle] {key} 撞上网关压力（{record.get('fingerprint')}），"
@@ -2345,6 +2538,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                             scale=1 + int(snapshot.get("level") or 0))
                     continue
                 if kind == "infra":
+                    metrics["infra_retries"] += 1
                     # 真·断网也要收一档：网关已经在出问题，没道理继续拿满并发去撞。
                     # 安静够久 relax() 会自己放回去，不会一直缩着。
                     snapshot = pressure.throttle(source=f"infra|{record.get('fingerprint')}")
@@ -2375,6 +2569,9 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     continue
 
                 # 模型侧失败：同类连续多次就熔断，零改动另算
+                attempts_used[key] = attempts_used.get(key, 0) + 1
+                metrics["model_attempts"] += 1
+                metrics["model_failures"] += 1
                 seen = fingerprints.setdefault(key, [])
                 seen.append(str(record.get("fingerprint") or "?"))
                 if record.get("verdict") == "no_changes":
@@ -2414,6 +2611,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         "downstream": downstream_runner.results if downstream_runner else [],
         "reason_todo": downstream_runner.pending_reason() if downstream_runner else [],
         "seconds": round(time.time() - started, 1),
+        "metrics": metrics,
     }
 
 
@@ -2431,8 +2629,10 @@ def cmd_run(args) -> None:
     # --detach 只有和 --execute 一起才真的起后台；单独给 --detach 仍然只出计划
     if args.detach and args.execute:
         return _detach_self(args)
-    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
-             if not C.is_skipped(t)]
+    tasks = ordered_tasks([
+        t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+        if not C.is_skipped(t)
+    ])
     units, already = [], []
     for task, side in _side_units(tasks, C.SIDES):
         state = load_side_state(parent, task["子文件夹名称"], side)
@@ -2505,6 +2705,7 @@ def cmd_run(args) -> None:
                   "deferred": batch["deferred"],
                   "downstream": batch["downstream"],
                   "reason_todo": batch["reason_todo"],
+                  "metrics": batch["metrics"],
                   "failed": [r for r in results if not r.get("ok")],
                   "results": results})
 
@@ -2512,8 +2713,10 @@ def cmd_run(args) -> None:
 def cmd_resume(args) -> None:
     """只把没交付的侧重新排一遍：deferred / failed / no_changes 都会被捡回来。"""
     parent = Path(args.parent).expanduser().resolve()
-    tasks = [t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
-             if not C.is_skipped(t)]
+    tasks = ordered_tasks([
+        t for t in C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
+        if not C.is_skipped(t)
+    ])
     pending = []
     for task, side in _side_units(tasks, C.SIDES):
         state = load_side_state(parent, task["子文件夹名称"], side)
@@ -2692,11 +2895,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份，不再由各项目自己定 5/6）")
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 6 起跑，连续成功后最高探到 8；撞限流逐档回落（默认开）")
+                       help="默认从 6 起跑；单 Key 最高仍为 6，撞限流按 1 回落（默认开）")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,
-                       help="auto 模式允许探到的上限；0=最高 8。多项目共享时传本项目份额")
+                       help="auto 模式允许探到的上限；0=硬上限 6。多项目共享时传本项目份额")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")
         p.add_argument("--allow-t2-assets", action="store_true",

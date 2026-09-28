@@ -401,6 +401,27 @@ def test_run_flow_does_not_append_or_submit_author_blocked(tmp_path: Path, monke
     assert not any("preview" in command for command in runner.calls)
 
 
+def test_run_flow_can_generate_author_drafts(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project(tmp_path, ["001-flow"])
+    monkeypatch.setattr(F, "local_evidence", lambda parent, task: {"missing": []})
+    monkeypatch.setattr(F, "local_quality", lambda parent, task: {
+        "ok": False, "missing": ["round-1.reason.json"], "problems": [],
+    })
+    args = _args(
+        "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--auto-author", "--confirm", "FLOW",
+    )
+    runner = _FakeRunner()
+
+    assert args.auto_author is True and args.skip_author is False
+    result = F.run_flow(project, args, runner=runner, sleeper=lambda _: None)
+
+    assert any(
+        any("gsb_author.py" in str(part) for part in command)
+        for command in runner.calls
+    ), (runner.calls, result)
+
+
 def test_recover_reclaims_only_stale_flow_lock(tmp_path: Path, monkeypatch) -> None:
     project = _make_project(tmp_path, ["001-flow"])
     lock = F.lock_path(project)
@@ -505,11 +526,13 @@ def test_skill_documents_rolling_flow_contract() -> None:
 
     assert "gsb_flow.py run" in skill
     assert "--auto-submit" in skill and "--submit-window" in skill
+    assert "--auto-author" in skill
     assert "默认先把整批跑完" in skill
     assert "不是默认值" in skill
     assert "blocked_author" in skill and "blocked_author" in reference
     assert "submit-order.json" in skill and "submit-order.json" in reference
     assert "gsb_flow.py" in changelog
+    assert "gsb_author.py" in changelog
 
 
 def test_flow_auto_submit_is_opt_in(tmp_path: Path) -> None:

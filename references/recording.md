@@ -130,6 +130,10 @@ python3 scripts/gsb_recorder.py check --parent "$PARENT"
 构建缓存和 Chromium 互抢资源；窗口模式还额外抢屏幕与 Terminal 窗口。
 确认要并行再加 `--allow-concurrent`。
 
+`gsb_runner.py pipeline` 自带的下游队列是例外：A、B 各有一个录屏 worker，可以同时
+处理不同侧；同一侧仍严格串行。这样不会让两个进程抢同一个端口，也不会因为等待一侧而
+把另一侧拖到最后。
+
 **headless 模式不依赖屏幕解锁**：PTY 与无头浏览器都不调用 `screencapture`，锁屏时也能跑。
 只有显式切到 `--terminal-capture window` 时，`record_side` 才会在跑 setup 之前检查屏保状态，
 锁着直接报「先解锁再录屏」。
@@ -248,7 +252,7 @@ headless 模式没有窗口可关，收尾结果记 `window_closed: not_applicab
 
 ## 约束
 
-- 录屏串行：同一时刻只有一条记录在录，避免多个浏览器与服务抢 CPU。
+- 独立 `gsb_recorder.py run` 串行；pipeline 下游按 A/B 两条侧队列并行，同一侧串行。
 - 起服务用项目自己的启动命令，端口按 `5100 + 编号`（B 侧从 `5500 + 编号` 起），
   被占用就顺延到下一个空闲端口，只改启动参数，不动项目配置。
 - 录完把服务停干净并确认端口释放；只停自己起的进程组，不许按端口杀进程。

@@ -1,3 +1,3 @@
 interface:
   display_name: "CC GSB 数据生产"
-  short_description: "同题跑 A/B、推分支、录屏并写 GSB 理由；默认人工验收后手动提交，可显式开启滚动提交"
+  short_description: "单 Key 稳定跑 A/B、网关等待不重启、自动生成验收草稿；默认手动提交"

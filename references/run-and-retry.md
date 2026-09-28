@@ -46,7 +46,7 @@
 | 环节 | 占令牌 | 并行度 |
 |---|---|---|
 | seed（rsync + 校验） | 否 | 6 |
-| 跑 claude | 是 | 6 起步，auto 连续稳定后每次 +1，最高 8；异常每次 -1 |
+| 跑 claude | 是 | 单 Key 固定上限 6；异常按 1 递减，稳定后恢复到 6 |
 | 采集轨迹 + 校验 | 否 | 6 |
 | 提交推送 + 回读 | 否 | 4 |
 | 装依赖 + 构建 | 否 | 2 |
@@ -78,8 +78,8 @@
   到 3 次及以上），这一轮不算模型的差异，修好项目共用的运行环境再重跑，不要写成 GSB 理由。
   `gsb_reason.py check` 与 `gsb_result.py validate` 都会拦这种记录。
 
-同一侧总尝试次数上限 5。超过上限不要继续烧额度，把这一条标成异常报给用户，
-写清每轮尝试的退出码与改动状态。
+同一侧有效模型尝试上限 3。`throttle` / `infra` / `push` 重排不占这 3 次；
+超过模型上限不要继续烧额度，把这一条标成异常报给用户，写清每轮尝试的退出码与改动状态。
 
 ## 一轮结束时必须停干净
 
@@ -121,7 +121,7 @@ throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
 流式输出里连续出现 `api_retry` 且 `error_status` 是 401 / `authentication_failed`，
 或者直接打网关拿到 401，说明 `docker.env` 里的 key 在服务端已经不存在，
 不是模型的锅也不是能靠重跑绕开的问题。这时停下来报用户换 key，
-不要继续重跑把 5 次机会耗光。
+不要继续重跑把模型尝试机会耗光。
 
 `run` / `pipeline` 现在起容器之前会先用 key 打一次 1 token 的探活（`--skip-preflight` 可跳过）：
 
@@ -150,8 +150,8 @@ throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
 | `--retry-timeout` | 60 分钟 | 重试轮同样额度：第几轮不说明还剩多少活 |
 | `--stall-minutes` | 8 分钟 | 这么久没有任何 `assistant` / `tool_use` / `thinking_tokens` / `result` 事件就判卡住 |
 | `--retry-budget` | 15 次 | **距上次落地动作之后连续**这么多次 `api_retry` 才判网关这会儿不可用 |
-| `--side-budget-minutes` | 120 分钟 | 单侧累计墙钟预算，含重试；用尽转 `deferred` |
-| `--batch-budget-minutes` | 360 分钟 | 整批墙钟预算；到点不再开新轮，只收尾已完成的 |
+| `--side-budget-minutes` | 75 分钟 | 单侧累计墙钟预算，含重试；用尽转 `deferred` |
+| `--batch-budget-minutes` | 420 分钟 | 整批墙钟预算；到点不再开新轮，只收尾已完成的 |
 
 超时额度为什么给到 60 / 60（2026-09-19 用 cc-02051 的 51 次成功轮复算）：
 
@@ -171,11 +171,22 @@ throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
 `stalled` / `gateway_degraded` / `timeout`，并把耗时、工具调用次数、重试次数、空闲秒数
 一起记进 `runs/<侧>/attempts.jsonl` 与 `state.json`，方便事后看这一轮到底卡在哪。
 
+限流类 `gateway_degraded` 不再按失败轮处理。调度器保留当前 Claude 进程，按
+`GATEWAY_WAIT_POLL_SECONDS` 做真实生成探活；连续两次通过后继续观察原进程，最长等待
+单次 `GATEWAY_WAIT_MAX_SECONDS`（30 分钟），单次尝试累计等待上限
+`GATEWAY_WAIT_TOTAL_MAX_SECONDS`（45 分钟）。这段时间不销毁容器、不重铺工作区、
+不从头跑模型，且从单侧模型执行预算中扣除。
+只有没有任何重试/限流信号，并持续 `--stall-minutes` 没有事件时，才判真实 stalled。
+
+有效模型尝试上限是 3 次。`throttle`、`infra` 与 `push` 重排不消耗这 3 次，
+避免网关抖动把可靠任务误判成模型失败。
+
 还有一种卡住是 `stalled` + `stall_reason=thinking_only`：thinking 事件一直在刷，
 但 2 倍 stall 阈值（默认 16 分钟）内没有一次 `assistant` / `tool_use` / `result` 落地动作。
 2026-09-17 那轮出现过 4.2 万条 thinking 事件磨掉一小时的情况，光看"有没有事件"是看不出来的。
 
-单侧最坏墙钟 = 120 分钟预算封顶，而不是 5 轮 × 60 分钟。
+单侧最坏墙钟 = 75 分钟预算封顶，而不是 5 轮 × 60 分钟。网关连续重试时进入
+`gateway_wait`，保留当前 Claude 进程与容器，不再把进程杀掉后从头跑。
 
 `attempt` 只管"这是第几次尝试"（写进 `attempts.jsonl`、决定要不要清理归档），
 不再决定预算额度：2026-09-19 之前 infra / throttle 重排队沿用旧轮次号，152 次跑里
@@ -199,7 +210,7 @@ throttle / infra，并在 `attempts.jsonl` 里留 `reclassified` 说明。
 基础设施分支——只暂停 + 探活、全程不降并发，探针一过就满速重排，于是接着撞。
 根因是共享账号 TPM 打满：短探针 200、长请求 504，同一个原因的两副面孔。
 
-这样做的理由是 2026-09-17 的真实教训：当天网关 TLS 全断，几个侧各自连烧 5 次
+这样做的理由是 2026-09-17 的真实教训：当天网关 TLS 全断，几个侧各自连续空转多次
 `environment_failed`，每次约 4 分钟，全是空转；另一侧推送被 SSL 打断，
 旧实现会把 54 分钟的模型轮整轮作废重跑，实际只差一次 `git push`。
 
@@ -234,8 +245,8 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 两个 recorder 抢同一个屏幕只会两边都变慢。
 
 同一把 key 同一时间只跑一个批次。网关的并发额度按 key 在多个批次/项目之间共享，
-默认按 6 路跑，`--auto-parallel` 默认开启并在连续稳定后每次 +1，最高探到 8；
-若实际撞到 429 或网关 5xx，调度器每次 -1 并退避重排。
+默认按 6 路跑，`--auto-parallel` 开启后最高仍然是 6；单 Key 不再尝试升到 7 或 8。
+若实际撞到 429 或网关 5xx，调度器每次 -1 并退避重排，稳定后再回到 6。
 
 **额度状态是整机共享的**（2026-09-21）：并发档位与整机槽位都落在
 `~/.codex/cc-gsb-create/runtime/`（按网关 + key 文件命名，`CC_GSB_RUNTIME_HOME` 可改），
@@ -263,11 +274,15 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 结论：**1–2 路稳定，3 路起抖（同一档位复测有时全过、有时掉三分之一），4 路以上掉一半到四分之三**。
 失败形态两次一致，都是 5.0 秒 SSL 连接被掐断（排队超时）或长时间无响应，不是 429 报文。
 空载那次反而比带载那次略差，说明这个上限由网关侧共享模型组的当下容量决定、会随时间漂移，
-默认并发是 6（`gsb_common.DEFAULT_PARALLEL`）。auto 模式连续 6 个侧成功、且 10 分钟
-没有限流后，才允许把基准 +1，最多到 8；任何限流都会清空连续成功计数并 -1。
+默认并发是 6（`gsb_common.DEFAULT_PARALLEL`）。单 Key 硬上限也是 6；auto 模式只做
+“降到 5/4 后恢复回 6”，不再向上探到 7 或 8。任何限流都会清空连续成功计数并 -1。
 要固定并发用 `--no-auto-parallel`；多项目共享时 `--parallel-ceiling` 会限制到
 本项目拿到的份额，避免一个项目探满整机额度。`machine-parallel.json` 里的整机政策
 始终是硬上限：政策若低于 6，本批次就从政策值起跑，auto 也不会再升过政策。
+
+调度队列按任务类型的预期耗时做长任务优先：工程化、重构先起，代码生成后置，提示词更长
+的同类型任务优先。A、B 仍绑定在同一条任务生命周期里。录屏使用 A / B 两条侧队列并行，
+同一侧串行；这样不会为了缩短录屏尾部而让两个 worker 抢同一端口。
 
 另外两点：**非流式长生成必在 5 秒被切断**，任何探针都得走流式；
 降档梯子是事后兜底（要等一整侧被判死才动，而且 5 秒掐断这类失败在分类里归 infra，

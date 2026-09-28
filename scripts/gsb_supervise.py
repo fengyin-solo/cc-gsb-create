@@ -48,8 +48,8 @@ BUDGET_DEFAULTS = {
     "timeout": 60,
     "retry_timeout": 60,
     "stall_minutes": 8,
-    "side_budget_minutes": 120,
-    "batch_budget_minutes": 360,
+    "side_budget_minutes": 75,
+    "batch_budget_minutes": 420,
 }
 
 
@@ -434,11 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--machine-parallel", type=int, default=0,
                         help="整机共享的网关并发额度（透传给 pipeline；0=沿用整机档位文件里的）")
     parser.add_argument("--auto-parallel", action="store_true", default=True,
-                        help="默认从 6 起跑，连续成功后最高探到 8（默认开）")
+                        help="默认从 6 起跑；单 Key 最高仍为 6（默认开）")
     parser.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                         help="固定使用 --parallel，不自动向上探档")
     parser.add_argument("--parallel-ceiling", type=int, default=0,
-                        help="auto 模式上限；0=最高 8。多项目共享时传本项目份额")
+                        help="auto 模式上限；0=硬上限 6。多项目共享时传本项目份额")
     parser.add_argument("--no-machine-lease", action="store_true",
                         help="不参与整机槽位占位（只在排查时用）")
     for key, default in BUDGET_DEFAULTS.items():

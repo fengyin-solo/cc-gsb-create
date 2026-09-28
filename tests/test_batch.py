@@ -276,6 +276,7 @@ def test_auto_submit_project_uses_flow_command(tmp_path: Path) -> None:
 
     assert cmd[1] == str(B.FLOW)
     assert "--auto-submit" in cmd
+    assert "--auto-author" in cmd
     assert cmd[cmd.index("--submit-window") + 1] == "3"
     assert cmd[cmd.index("--parallel") + 1] == "2"
     assert cmd[cmd.index("--parallel-ceiling") + 1] == "2"
@@ -291,6 +292,20 @@ def test_batch_auto_submit_is_opt_in(tmp_path: Path) -> None:
 
     assert args.auto_submit is False
     assert B.project_command(root / "cc-01642", args, [1], 6)[1] == str(B.SUPERVISE)
+
+
+def test_rolling_local_uses_flow_without_platform_submit(tmp_path: Path) -> None:
+    root = tmp_path / "ccGsb"
+    project = _make_project(root, "cc-01642", ["016421-codegen-1"])
+    args = B.build_parser().parse_args([
+        "run", "--root", str(root), "--projects", "all", "--rolling-local",
+    ])
+
+    cmd = B.project_command(project, args, [1], 4)
+
+    assert cmd[1] == str(B.FLOW)
+    assert "--auto-submit" not in cmd
+    assert cmd[-2:] == ["--confirm", "FLOW"]
 
 
 def test_auto_submit_project_done_requires_result_rows(tmp_path: Path) -> None:

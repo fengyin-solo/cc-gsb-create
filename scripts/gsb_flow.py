@@ -40,6 +40,7 @@ REASON = SCRIPTS / "gsb_reason.py"
 INTEGRITY = SCRIPTS / "gsb_integrity.py"
 RESULT = SCRIPTS / "gsb_result.py"
 SUBMIT = SCRIPTS / "gsb_submit.py"
+AUTHOR = SCRIPTS / "gsb_author.py"
 
 FLOW_ROOT = "runs/flow"
 STATE_NAME = "state.json"
@@ -535,6 +536,19 @@ def _advance_once(parent: Path, args, *, runner, include_evidence: bool) -> tupl
         plan = plan_actions(parent, numbers, submit_window=args.submit_window,
                             probe_count=args.probe_count, execute=args.execute)
         actions = plan["actions"]
+    if (actions["blocked_author"] and args.auto_author
+            and not args.skip_author):
+        rng = _range_text(actions["blocked_author"])
+        results.append(runner([
+            sys.executable, str(AUTHOR), "draft",
+            "--parent", str(parent), "--range", rng,
+            "--workers", str(args.author_workers),
+            "--execute", "--confirm", "AUTHOR",
+        ] + (["--key-file", args.author_key_file] if args.author_key_file else []),
+            parent, execute=args.execute))
+        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
+                            probe_count=args.probe_count, execute=args.execute)
+        actions = plan["actions"]
     if actions["local_review"] and not args.skip_review:
         review_limit = max(1, int(getattr(args, "review_window", 10)))
         rng = _range_text(actions["local_review"][:review_limit])
@@ -577,6 +591,7 @@ def _has_actionable(plan: dict, args) -> bool:
     checks = (
         (actions["production"], not args.skip_produce),
         (actions["evidence"], not args.skip_evidence),
+        (actions["blocked_author"], args.auto_author and not args.skip_author),
         (actions["local_review"], not args.skip_review),
         (actions["ready_submit"], bool(args.auto_submit)),
     )
@@ -1029,6 +1044,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--skip-produce", action="store_true")
         p.add_argument("--skip-evidence", action="store_true")
         p.add_argument("--skip-review", action="store_true")
+        p.add_argument("--auto-author", action="store_true",
+                       help="事实卡完成后自动生成理由和完整性草稿")
+        p.add_argument("--skip-author", action="store_true",
+                       help="禁用自动草稿，只等待作者进程")
+        p.add_argument("--author-workers", type=int, default=2)
+        p.add_argument("--author-key-file", default="")
         p.add_argument("--skip-append", action="store_true")
         p.add_argument("--skip-probe", action="store_true")
         p.add_argument("--poll-seconds", type=int, default=30)

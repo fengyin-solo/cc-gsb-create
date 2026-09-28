@@ -12,7 +12,7 @@
 
 并发怎么分（2026-09-21 起）：
 
-1. `--parallel` 是**整个批次共享**的网关额度（默认 6，auto 连续稳定后最高探到 8，
+1. `--parallel` 是**整个批次共享**的网关额度（默认 6，单 Key 硬上限也是 6，
    多项目时每个项目不超过自己的份额）；
 2. 项目之间默认**按额度叠着跑**：下一个项目在还有剩余额度时就起，
    每个项目的额度 = 剩余额度 - 在跑项目已经可能占用的部分；
@@ -31,6 +31,9 @@
   python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
       --parallel 6 --execute --confirm BATCH         # 加 --detach 后台跑
+  python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
+      --parallel 6 --rolling-local --execute --confirm BATCH
+      # 本地滚动验收但不提交平台；跑完仍由用户手动发起提交
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
       --parallel 6 --auto-submit --submit-mode drain \
       --execute --confirm BATCH                      # 多项目滚动提交
@@ -249,13 +252,14 @@ def collision_check(projects: list[Path]) -> None:
 # ---------------------------------------------------------------- 跑
 
 def project_command(project: Path, args, numbers: list[int] | None, share: int) -> list[str]:
-    """构造单项目命令；auto-submit 时改用 gsb_flow，否则沿用 supervise。"""
-    if getattr(args, "auto_submit", False):
+    """构造单项目命令；滚动模式改用 gsb_flow，否则沿用 supervise。"""
+    rolling = (getattr(args, "auto_submit", False)
+               or getattr(args, "rolling_local", False))
+    if rolling:
         cmd = [
             sys.executable, str(FLOW), "run",
             "--parent", str(project),
             "--parallel", str(max(1, share)),
-            "--auto-submit",
             "--submit-window", str(args.submit_window),
             "--probe-count", str(args.probe_count),
             "--submit-mode", args.submit_mode,
@@ -268,6 +272,10 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
             "--machine-parallel", str(args.parallel),
             "--parallel-ceiling", str(max(1, share)),
         ]
+        if getattr(args, "auto_submit", False):
+            cmd.append("--auto-submit")
+        if getattr(args, "auto_author", True):
+            cmd.append("--auto-author")
         if numbers:
             cmd += ["--range", ",".join(str(n) for n in numbers)]
         cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
@@ -534,6 +542,8 @@ def dry_run_plan(root: Path, projects: list[Path], range_map: dict[str, str], ar
 
 def batch(args) -> dict:
     root = Path(args.root).expanduser().resolve()
+    if getattr(args, "auto_submit", False) and getattr(args, "rolling_local", False):
+        C.die("--auto-submit 与 --rolling-local 只能选一个")
     projects = select_projects(root, args.projects)
     range_map = parse_range_map(args.range_map)
     unknown = sorted(set(range_map) - {p.name for p in projects})
@@ -543,10 +553,12 @@ def batch(args) -> dict:
 
     log_path: Path | None = None if args.already_logged else root / "runs" / "gsb-batch.log"
     summary_path = root / "runs" / "gsb-batch-summary.json"
+    mode = ("flow-submit" if getattr(args, "auto_submit", False)
+            else "flow-local" if getattr(args, "rolling_local", False)
+            else "supervise")
     summary: dict = {"root": str(root), "started_at": C.now_iso(),
                      "parallel": args.parallel,
-                     "mode": "flow-submit" if getattr(args, "auto_submit", False)
-                     else "supervise",
+                     "mode": mode,
                      "projects": [], "skipped": []}
 
     lock_path = root / "runs" / "gsb-batch.lock"
@@ -690,6 +702,23 @@ def cmd_run(args) -> None:
                 "--flow-max-hours", str(args.flow_max_hours),
                 "--probe-timeout", str(args.probe_timeout),
             ]
+            if getattr(args, "auto_author", True):
+                argv.append("--auto-author")
+            else:
+                argv.append("--skip-author")
+            if getattr(args, "flow_no_llm_review", False):
+                argv.append("--flow-no-llm-review")
+        elif getattr(args, "rolling_local", False):
+            argv += [
+                "--rolling-local",
+                "--review-window", str(args.review_window),
+                "--flow-poll-seconds", str(args.flow_poll_seconds),
+                "--flow-max-hours", str(args.flow_max_hours),
+            ]
+            if getattr(args, "auto_author", True):
+                argv.append("--auto-author")
+            else:
+                argv.append("--skip-author")
             if getattr(args, "flow_no_llm_review", False):
                 argv.append("--flow-no-llm-review")
         if getattr(args, "parallel_ceiling", 0):
@@ -746,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 6 起跑；单项目最高探到 8，多项目不超过各自份额")
+                       help="默认从 6 起跑；单项目最高仍为 6，多项目不超过各自份额")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,
@@ -778,6 +807,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
         p.add_argument("--auto-submit", action="store_true",
                        help="项目内部改用 gsb_flow.py：边生产边验收并窗口式提交平台")
+        p.add_argument("--rolling-local", action="store_true",
+                       help="项目内部改用 gsb_flow.py：边生产边验收，但不提交平台")
         p.add_argument("--submit-window", type=int, default=5,
                        help="账号级同时待质检窗口，默认 5")
         p.add_argument("--probe-count", type=int, default=10,
@@ -794,6 +825,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="探路等待质检结论的秒数上限")
         p.add_argument("--flow-no-llm-review", action="store_true",
                        help="滚动编排里的理由逐句复核退回纯规则模式")
+        p.add_argument("--no-auto-author", dest="auto_author", action="store_false",
+                       default=True,
+                       help="滚动模式不自动生成理由和完整性草稿")
         if name == "run":
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")

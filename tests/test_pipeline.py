@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -944,7 +943,7 @@ def _make_pushable_parent(tmp_path: Path) -> tuple[Path, dict, Path, str]:
     _git(["commit", "-q", "-m", "base"], ws)
     base = _git(["rev-parse", "HEAD"], ws)
     _git(["remote", "add", "origin", str(bare)], ws)
-    _git(["push", "-q", "origin", f"HEAD:A"], ws)
+    _git(["push", "-q", "origin", "HEAD:A"], ws)
     C.write_json(parent / C.REPO_MANIFEST, {
         "owner": "fengyin-solo", "base_commit": base, "branch_a": "A", "branch_b": "B",
         "tasks": [{"folder": folder, "repo_url": f"https://github.com/fengyin-solo/{folder}"}],
@@ -1107,6 +1106,42 @@ def test_wait_side_still_flags_gateway_when_retries_are_consecutive(tmp_path: Pa
     assert out.get("gateway_degraded") is True
 
 
+def test_wait_side_keeps_process_alive_through_gateway_wait(
+    tmp_path: Path, monkeypatch
+) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    offsets: list[int] = []
+    calls: list[dict] = []
+
+    def fake_wait(parent_, task, side, **kwargs):
+        calls.append(kwargs)
+        offsets.append(kwargs.get("start_offset", 0))
+        if len(calls) == 1:
+            return {"gateway_degraded": True, "offset": 321, "progress": {"elapsed": 900}}
+        return {"exit_code": 0, "offset": 500, "progress": {"elapsed": 1000}}
+
+    monkeypatch.setattr(RUN, "wait_side", fake_wait)
+    monkeypatch.setattr(
+        RUN,
+        "wait_gateway_recovery",
+        lambda args, **kwargs: {"recovered": True, "seconds": 120,
+                                "probes": [{"ok": True}]},
+    )
+
+    events = []
+    out = RUN.wait_side_with_gateway_recovery(
+        parent, tasks[0], "A", timeout=60, since=0, stall_seconds=480,
+        tool_stall_seconds=960, retry_budget=15, args=_fake_args(),
+        on_gateway_wait=lambda: events.append("release"),
+        on_gateway_resume=lambda: events.append("reclaim") or True,
+    )
+
+    assert out["exit_code"] == 0
+    assert offsets == [0, 321]
+    assert out["gateway_waits"][0]["recovered"] is True
+    assert events == ["release", "reclaim"]
+
+
 def test_stream_watcher_marks_throttle(tmp_path: Path) -> None:
     stream = tmp_path / "stream.jsonl"
     stream.write_text(
@@ -1145,24 +1180,20 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
 
 
 def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
-    """auto 模式默认从 6 起跑，连续成功后升到 8，撞限流按 1 递减。"""
+    """单 Key 稳定档固定最多 6：连续成功不再向上探，撞限流仍按 1 递减。"""
     pressure = RUN.GatewayPressure(tmp_path, 6, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
 
-    for _ in range(RUN.AUTO_RAMP_SUCCESSES):
+    for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
         pressure.note_success()
 
-    assert pressure.base == 7 and pressure.parallel == 7
-    pressure.last_ramp = 0
-    for _ in range(RUN.AUTO_RAMP_SUCCESSES):
-        pressure.note_success()
-    assert pressure.base == 8 and pressure.parallel == 8
-    assert pressure.capacity == 8
-    pressure.throttle(source="test")
-    assert pressure.base == 7 and pressure.parallel == 7
-    pressure.throttle(source="test")
     assert pressure.base == 6 and pressure.parallel == 6
+    assert pressure.capacity == 6
+    pressure.throttle(source="test")
+    assert pressure.base == 5 and pressure.parallel == 5
+    pressure.throttle(source="test")
+    assert pressure.base == 4 and pressure.parallel == 4
 
 
 def test_auto_parallel_ignores_stale_low_snapshot(tmp_path: Path) -> None:
@@ -1360,6 +1391,26 @@ def test_scheduler_throttle_lowers_parallel_without_pausing(tmp_path: Path, monk
     pressure = C.read_json(RUN.pressure_path(parent), {}) or {}
     assert pressure["throttle_hits"] == 1
     assert pressure["parallel"] < 6
+
+
+def test_throttle_retries_do_not_consume_model_attempts(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    calls = _patch_scheduler(monkeypatch, {
+        ("t1-A", 1): {"verdict": "gateway_degraded", "kind": "throttle",
+                      "fingerprint": "throttle|max_parallel_requests"},
+        ("t1-A", 2): {"verdict": "gateway_degraded", "kind": "throttle",
+                      "fingerprint": "throttle|max_parallel_requests"},
+        ("t1-A", 3): {"verdict": "gateway_degraded", "kind": "throttle",
+                      "fingerprint": "throttle|max_parallel_requests"},
+        ("t1-A", 4): {"ok": True, "verdict": "pushed"},
+    })
+    monkeypatch.setattr(RUN, "REQUEUE_JITTER_SECONDS", (0, 0))
+
+    batch = RUN.run_batch(parent, [(tasks[0], "A")], _fake_args(parallel=6), post=True)
+
+    assert "t1-A" in batch["results"]
+    assert batch["deferred"] == {}
+    assert calls[-1][:2] == ("t1-A", 4)
 
 
 def test_infra_cap_no_longer_mass_defers_the_queue(tmp_path: Path, monkeypatch) -> None:
@@ -2280,6 +2331,17 @@ def test_retry_goes_to_queue_tail(tmp_path: Path, monkeypatch) -> None:
     assert batch["deferred"] == {}
 
 
+def test_long_task_types_start_first() -> None:
+    tasks = [
+        {"编号": 1, "任务类型": "代码生成", "提示词": "x" * 100},
+        {"编号": 2, "任务类型": "缺陷修复", "提示词": "x" * 10},
+        {"编号": 3, "任务类型": "工程化", "提示词": "x" * 5},
+        {"编号": 4, "任务类型": "代码重构", "提示词": "x" * 200},
+    ]
+
+    assert [task["编号"] for task in RUN.ordered_tasks(tasks)] == [3, 4, 2, 1]
+
+
 def test_batch_budget_defers_unstarted(tmp_path: Path, monkeypatch) -> None:
     parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
     calls = _patch_scheduler(monkeypatch, {})
@@ -2509,6 +2571,37 @@ def test_downstream_records_side_before_peer_is_ready(tmp_path: Path, monkeypatc
     todo = C.read_json(parent / "runs" / "reason-todo.json", {}) or {}
     assert [item["folder"] for item in todo.get("pending", [])] == ["t1"]
     assert (parent / "t1" / "verify" / "round-1.facts.json").exists()
+
+
+def test_downstream_records_a_and_b_concurrently(tmp_path: Path, monkeypatch) -> None:
+    parent, tasks = _scheduler_parent(tmp_path, ["t1"])
+    barrier = threading.Barrier(2, timeout=3)
+    facts_calls = []
+
+    def fake_record_side(parent_, task, side, **kw):
+        barrier.wait()
+        return {"recording": {"duration": 20, "width": 1280, "height": 720},
+                "size_ok": True}
+
+    monkeypatch.setattr(REC, "record_side", fake_record_side)
+    def fake_facts(parent_, task):
+        facts_calls.append(task["子文件夹名称"])
+        return {"编号": task["编号"], "folder": "t1"}
+
+    monkeypatch.setattr(FACTS, "build_facts", fake_facts)
+    runner = RUN.DownstreamRunner(parent, {"t1": tasks[0]}, _fake_args(rerun=False))
+    runner.start()
+    try:
+        runner.note_pushed("t1", "A")
+        runner.note_pushed("t1", "B")
+        deadline = time.time() + 5
+        while not runner.results and time.time() < deadline:
+            time.sleep(0.05)
+    finally:
+        runner.stop()
+
+    assert runner.results
+    assert facts_calls == ["t1"]
 
 
 # ---------------------------------------------------------------- 启动失败
@@ -3500,10 +3593,10 @@ def test_claude_slots_bound_concurrency() -> None:
 
 
 def test_runner_parallel_default_is_six() -> None:
-    """默认从 6 起跑；auto 连续稳定后最高探到 8。"""
+    """默认从 6 起跑；单 Key 的硬上限也是 6。"""
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
     assert args.parallel == 6 == C.DEFAULT_PARALLEL
-    assert RUN.GATEWAY_CONCURRENCY_CEILING == 8
+    assert RUN.GATEWAY_CONCURRENCY_CEILING == 6
 
 
 def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
