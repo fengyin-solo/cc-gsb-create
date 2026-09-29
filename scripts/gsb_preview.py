@@ -35,8 +35,10 @@ PAGE_NAME = "solo-gsb-result.html"
 PORT_FILE = "gsb-preview.json"
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 SIDE_COLUMNS = {
-    "A": {"session": "A-SessionID", "trace": "A-轨迹文件", "commit": "A-产物快照", "video": "A-运行录屏"},
-    "B": {"session": "B-SessionID", "trace": "B-轨迹文件", "commit": "B-产物快照", "video": "B-运行录屏"},
+    "A": {"model": "A-模型名称", "session": "A-SessionID", "trace": "A-轨迹文件",
+          "commit": "A-产物快照", "video": "A-运行录屏"},
+    "B": {"model": "B-模型名称", "session": "B-SessionID", "trace": "B-轨迹文件",
+          "commit": "B-产物快照", "video": "B-运行录屏"},
 }
 PROFILE_COLUMNS = ("任务难度", "语言/框架", "Harness", "Harness 版本", "操作系统", "环境可复现等级", "初始环境快照")
 
@@ -62,7 +64,14 @@ def load_rows(parent: Path, numbers: list[int] | None = None) -> list[dict]:
             continue
         if numbers and int(record.get("编号") or 0) not in numbers:
             continue
-        out.append({key: ("" if value is None else value) for key, value in record.items()})
+        record = {key: ("" if value is None else value) for key, value in record.items()}
+        folder = str(record.get("子文件夹名称") or "").strip()
+        if folder:
+            for side in ("A", "B"):
+                column = f"{side}-模型名称"
+                if not str(record.get(column) or "").strip():
+                    record[column] = C.side_model_name(parent, folder, side)
+        out.append(record)
     return out
 
 
@@ -97,11 +106,13 @@ def render_card(record: dict, base: Path) -> str:
         }
     search_blob = " ".join(str(record.get(key, "")) for key in
                            ("编号", "子文件夹名称", "User Prompt", "GSB 理由", "备注",
+                            "A-模型名称", "B-模型名称",
                             "A-完整性描述", "B-完整性描述")).lower()
 
     sides = []
     for side, columns in SIDE_COLUMNS.items():
         session = html.escape(str(record.get(columns["session"], "")))
+        model = html.escape(str(record.get(columns["model"], "")))
         trace = str(record.get(columns["trace"], ""))
         commit = str(record.get(columns["commit"], ""))
         video = str(record.get(columns["video"], ""))
@@ -123,6 +134,7 @@ def render_card(record: dict, base: Path) -> str:
         <div class="side side-{side.lower()}">
           <div class="side-head"><span class="side-tag">{side}</span>
             <span class="session" title="{session}">{session or '-'}</span></div>
+          <div class="kv"><span>模型</span><span>{model or '-'}</span></div>
           <div class="kv"><span>轨迹</span>{trace_html}</div>
           <div class="kv"><span>产物</span>{commit_html}</div>
           <div class="kv video-row"><span>运行录屏</span><div class="video-box">{video_html}</div></div>

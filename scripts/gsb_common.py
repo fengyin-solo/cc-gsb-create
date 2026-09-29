@@ -35,6 +35,18 @@ RESULT_SHEET = "gsb"
 # ANTHROPIC_MODEL=auto_model/urm 由镜像自带，key 仍然走 --env-file。
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
+LEGACY_MODEL_NAME = "auto_model/urm"
+SIDE_MODEL_NAMES = {
+    "A": "auto_model/urm",
+    "B": "ark/urm-03",
+}
+MODEL_ENV_KEYS = (
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+)
 
 # 模型并发默认起点：4 路。
 #
@@ -821,7 +833,8 @@ def container_running(name: str) -> bool:
     return name in result.stdout.split()
 
 
-def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> dict:
+def ensure_container(name: str, workspace: Path, key_file: Path, image: str,
+                     *, model: str = "") -> dict:
     """创建一次性跑题容器；同名旧容器一律先销毁，绝不复用。
 
     模型可能通过 Bash 留下 node、vite、数据库服务或其它后台进程。只杀 claude 再复用
@@ -838,10 +851,11 @@ def ensure_container(name: str, workspace: Path, key_file: Path, image: str) -> 
         "--security-opt", "no-new-privileges",
         "--env-file", str(key_file),
         "--mount", f"type=bind,src={workspace},dst=/workspace",
-        "--entrypoint", "bash",
-        image,
-        "-lc", KEEPALIVE,
     ]
+    if model:
+        for key in MODEL_ENV_KEYS:
+            command.extend(["--env", f"{key}={model}"])
+    command.extend(["--entrypoint", "bash", image, "-lc", KEEPALIVE])
     # 首次要拉镜像，给足时间但要有上限
     result = run_command(command, timeout=900)
     if result.returncode != 0:
@@ -857,6 +871,25 @@ def container_image_id(container: str) -> str:
     """容器实际是用哪个镜像 ID 起的（不是 tag）。"""
     result = run_command([docker_binary(), "inspect", container, "--format", "{{.Image}}"], timeout=60)
     return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def container_model_name(container: str) -> str:
+    """读取容器里真正生效的主模型名。"""
+    result = run_command([
+        docker_binary(), "exec", container, "printenv", "ANTHROPIC_MODEL",
+    ], timeout=30)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def side_model_name(parent: Path, folder: str, side: str) -> str:
+    """读取这一侧保存的实际模型；老记录没有该字段时按历史模型回退。"""
+    state = read_json(side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
+    model = str(state.get("model") or "").strip()
+    if model:
+        return model
+    if state:
+        return LEGACY_MODEL_NAME
+    return SIDE_MODEL_NAMES.get(side, "")
 
 
 # 跑题容器现在每轮强制重建；下面仍保留一次起跑前清理作为双保险，防止外部脚本
@@ -1180,7 +1213,8 @@ def write_machine_parallel(parallel: int, *, note: str = "") -> Path:
 
 
 def check_gateway(key_file: Path, image: str, *, timeout: int = 40,
-                  max_tokens: int = 1, prompt: str = "ping") -> dict:
+                  max_tokens: int = 1, prompt: str = "ping",
+                  model: str = LEGACY_MODEL_NAME) -> dict:
     """开跑前探活一次，把 key 失效 / 网关不可达挡在起容器之前。
 
     2026-09-17 实测：key 被服务端删掉后，claude 会一直重试到把整轮烧完，
@@ -1197,7 +1231,7 @@ def check_gateway(key_file: Path, image: str, *, timeout: int = 40,
     if not token:
         return {"ok": False, "reason": "key 文件里没有 ANTHROPIC_AUTH_TOKEN", "key_file": str(key_file)}
     url = f"{gateway_base_url(image)}/v1/messages"
-    payload = json.dumps({"model": "auto_model/urm", "max_tokens": max(1, int(max_tokens)),
+    payload = json.dumps({"model": model, "max_tokens": max(1, int(max_tokens)),
                           "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
     request = urllib.request.Request(url, data=payload, method="POST", headers={
         "x-api-key": token,

@@ -4,8 +4,9 @@
 
 - 镜像：`adminfather/benzhi-claude-code2:20260919`（2026-09-19 官方更新版）。这是**多架构**
   镜像，Intel 与 Apple 芯片用同一个镜像名、同一组命令，Docker 自己挑 `linux/amd64` 或
-  `linux/arm64`；网关（`https://llm2.jzxhnh.com`）、模型（`auto_model/urm`）与 Git 都装在
-  镜像里，宿主机不需要装 Claude Code 或 Git，也没有启动脚本要下。
+  `linux/arm64`；网关（`https://llm2.jzxhnh.com`）与 Git 都装在镜像里，宿主机不需要装
+  Claude Code 或 Git，也没有启动脚本要下。新跑模型按侧覆盖：A=`auto_model/urm`，
+  B=`ark/urm-03`。
 - 官方镜像自带的 `entrypoint.sh` 要求"一次任务一个全新容器"（会话标记 + 空轨迹目录）。
   本 skill 也遵守这个边界：每次 attempt 在铺工作区前调用 `docker rm -f` 删除同侧旧容器，
   铺完工作区再新建容器；启动时用 `--entrypoint bash` 覆盖镜像 entrypoint，flags 与官方
@@ -283,6 +284,12 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 调度队列按任务编号升序开展，不再按任务类型把长任务提前。A、B 仍绑定在同一条任务
 生命周期里。录屏使用 A / B 两条侧队列并行，同一侧串行；这样不会为了缩短录屏尾部
 而让两个 worker 抢同一端口。
+
+每次起容器时同时覆盖 `ANTHROPIC_MODEL`、三个默认别名和
+`CLAUDE_CODE_SUBAGENT_MODEL`，避免 B 侧主请求用了新模型、Claude Code 内部子任务又掉回
+旧模型。容器启动后回读 `ANTHROPIC_MODEL`，收轨迹后再按轨迹里的 `model` 值复核；
+不一致按这一侧失败处理。`runs/<side>/state.json` 保存实际值，结果表与平台提交只认这个值，
+历史记录缺字段时按当时的 `auto_model/urm` 回退。
 
 另外两点：**非流式长生成必在 5 秒被切断**，任何探针都得走流式；
 降档梯子是事后兜底（要等一整侧被判死才动，而且 5 秒掐断这类失败在分类里归 infra，

@@ -423,6 +423,9 @@ def _build_fake_parent(tmp_path: Path) -> Path:
         "Harness": "Claude Code", "Harness 版本": "2.1.197", "操作系统": "MacOS/Linux",
         "任务难度": "困难",
     })
+    for side in ("A", "B"):
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
+                     {"status": "pushed", "model": C.SIDE_MODEL_NAMES[side]})
     facts = FACTS.build_facts(parent, C.select_tasks(parent, [1])[0])
     facts["A"]["session_id"] = "sid-a"
     facts["B"]["session_id"] = "sid-b"
@@ -558,13 +561,14 @@ def test_harness_fingerprint_parity_gate(tmp_path: Path) -> None:
             "claude_version": "2.1.197 (Claude Code)"}
     for side in ("A", "B"):
         C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
-                     {"status": "pushed", "harness": dict(same)})
+                     {"status": "pushed", "model": C.SIDE_MODEL_NAMES[side],
+                      "harness": dict(same)})
     assert RES.validate_row(parent, row) == []
     assert RES.row_warnings(parent, row) == []
 
     # 一侧的镜像换了：两侧不是同 Harness，拦下这一条
     C.write_json(C.side_dir(parent, folder, "B", "runs") / "state.json",
-                 {"status": "pushed",
+                 {"status": "pushed", "model": C.SIDE_MODEL_NAMES["B"],
                   "harness": {"image": "adminfather/benzhi-claude-code:20260909-isolated-git",
                               "image_digest": "old@sha256:ccc",
                               "claude_version": "2.1.197 (Claude Code)"}})
@@ -574,14 +578,42 @@ def test_harness_fingerprint_parity_gate(tmp_path: Path) -> None:
     odd = {**same, "claude_version": "2.0.0 (Claude Code)"}
     for side in ("A", "B"):
         C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
-                     {"status": "pushed", "harness": dict(odd)})
+                     {"status": "pushed", "model": C.SIDE_MODEL_NAMES[side],
+                      "harness": dict(odd)})
     assert RES.validate_row(parent, row) == []
     assert any("实际跑的 claude" in w for w in RES.row_warnings(parent, row))
 
     # 老记录（还没有 harness 字段）：缺一侧就不比，避免用新闸门翻旧账
     for side in ("A", "B"):
-        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json", {"status": "pushed"})
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
+                     {"status": "pushed", "model": C.LEGACY_MODEL_NAME})
+    legacy_row = {**row, "A-模型名称": C.LEGACY_MODEL_NAME,
+                  "B-模型名称": C.LEGACY_MODEL_NAME}
+    assert RES.validate_row(parent, legacy_row) == []
+
+
+def test_side_models_are_recorded_from_each_side_not_hardcoded(
+        tmp_path: Path) -> None:
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    task = C.select_tasks(parent, [1])[0]
+    row = RES.row_for(parent, task)
+    assert row["A-模型名称"] == "auto_model/urm"
+    assert row["B-模型名称"] == "ark/urm-03"
     assert RES.validate_row(parent, row) == []
+
+    # 历史任务两侧可能都是旧模型；校验只看这一侧实际记录，不按新默认硬卡。
+    for side in ("A", "B"):
+        C.write_json(C.side_dir(parent, folder, side, "runs") / "state.json",
+                     {"status": "pushed", "model": C.LEGACY_MODEL_NAME})
+    legacy = {**row, "A-模型名称": C.LEGACY_MODEL_NAME,
+              "B-模型名称": C.LEGACY_MODEL_NAME}
+    assert RES.validate_row(parent, legacy) == []
+
+    # 结果表和实际侧记录对不上才拦。
+    bad = dict(row)
+    assert any("B-模型名称与这一侧实际运行模型不一致" in p
+               for p in RES.validate_row(parent, bad))
 
 
 def test_ensure_container_always_recreates_for_attempt_isolation(
@@ -604,15 +636,19 @@ def test_ensure_container_always_recreates_for_attempt_isolation(
     monkeypatch.setattr(C, "run_command",
                         lambda cmd, **kw: (calls["commands"].append(cmd) or Result()))
 
-    out = C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new")
+    out = C.ensure_container("x-A", tmp_path, tmp_path / "docker.env", "img:new",
+                             model="auto_model/urm")
     assert out["action"] == "recreated"
     assert calls["removed"] == ["x-A"]
-    assert any(cmd[:2] == ["docker", "run"] for cmd in calls["commands"])
+    run_cmd = next(cmd for cmd in calls["commands"] if cmd[:2] == ["docker", "run"])
+    for key in C.MODEL_ENV_KEYS:
+        assert f"{key}=auto_model/urm" in run_cmd
 
     # 即便是同一个镜像，也必须再次删除重建
     calls["removed"].clear()
     assert C.ensure_container(
-        "x-A", tmp_path, tmp_path / "docker.env", "img:new")["action"] == "recreated"
+        "x-A", tmp_path, tmp_path / "docker.env", "img:new",
+        model="ark/urm-03")["action"] == "recreated"
     assert calls["removed"] == ["x-A"]
 
 
@@ -1550,6 +1586,10 @@ GSB_FIELDS = [
     {"field_key": "languages", "label": "语言/框架", "is_required": True, "options": [], "max_length": 255},
     {"field_key": "harness", "label": "Harness", "is_required": True, "options": ["Claude Code", "Codex CLI"], "max_length": 0},
     {"field_key": "harness_version", "label": "Harness 版本", "is_required": True, "options": [], "max_length": 64},
+    {"field_key": "x_a_model_name", "label": "A-模型名称", "is_required": True,
+     "options": ["auto_model/urm", "ark/urm-03"], "max_length": 0},
+    {"field_key": "x_b_model_name", "label": "B-模型名称", "is_required": True,
+     "options": ["auto_model/urm", "ark/urm-03"], "max_length": 0},
     {"field_key": "os_platform", "label": "操作系统", "is_required": True,
      "options": ["MacOS/Linux", "Windows"], "max_length": 0},
     {"field_key": "repro_level", "label": "环境可复现等级", "is_required": True,
@@ -1592,6 +1632,7 @@ def _submit_row(tmp_path: Path, **override) -> dict:
         "编号": 1, "子文件夹名称": "demo-1", "User Prompt": "给收藏页加分组视图。",
         "任务类型": "功能迭代", "任务难度": "困难", "语言/框架": "Vue 3 + Vite",
         "Harness": "Claude Code", "Harness 版本": "2.1.197", "操作系统": "MacOS/Linux",
+        "A-模型名称": "auto_model/urm", "B-模型名称": "ark/urm-03",
         "环境可复现等级": "有外部依赖，未容器化",
         "初始环境快照": f"https://github.com/o/r/commit/{sha}",
         "A-SessionID": "sid-a", "A-轨迹文件": str(work / "traces" / "a.jsonl"),
@@ -1618,6 +1659,8 @@ def test_submit_payload_maps_task_type_and_uploads(tmp_path: Path) -> None:
     assert data["question_type"] == "feature迭代"
     assert data["gsb_reason"] == GOOD_REASON
     assert data["os_platform"] == "MacOS/Linux"
+    assert data["x_a_model_name"] == "auto_model/urm"
+    assert data["x_b_model_name"] == "ark/urm-03"
     assert data["a_trace_file"] == [] and data["b_screencast"] == ""
     assert [u["field_key"] for u in uploads] == ["a_trace_file", "b_trace_file", "a_screencast", "b_screencast"]
     assert [u["kind"] for u in uploads] == ["attachment", "attachment", "video", "video"]

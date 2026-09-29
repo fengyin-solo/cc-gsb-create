@@ -6,7 +6,8 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 # CC GSB Pair-wise 数据生产
 
 一条数据 = 一道题跑两次。A、B 用同一个提示词、同一个 Harness 与版本、同一台机器，
-两个会话都只跑首轮，不做任何追加交互，也不存在修复轮。两侧都跑完以后，把两次产物一起
+但新跑模型按侧固定：A 用 `auto_model/urm`，B 用 `ark/urm-03`。两个会话都只跑首轮，
+不做任何追加交互，也不存在修复轮。两侧都跑完以后，把两次产物一起
 提交推送到 A、B 两条固定分支（单侧先落地只算 `ready`，见下），各录一段 720p 90 秒以内的运行录屏，
 再从过程与产物两方面判断哪一次更好，
 写成 GSB 结论与理由，最后落进父目录的本地结果表。
@@ -238,6 +239,10 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
 （它先归档旧证据，再重新铺工作区）。
+
+新启动的容器按侧写入模型，并把容器内实际值记到 `runs/A/state.json`、
+`runs/B/state.json` 的 `model` 字段。结果表和平台提交读取这一侧的实际模型，不按新默认值
+追溯覆盖历史数据；旧任务当时两侧都用 `auto_model/urm`，就继续按两侧同模型提交。
 
 调度器按编号升序开展任务，不再按任务类型把长任务提前；A、B 两个录屏 worker
 并行处理各自侧，同一侧仍然串行，不会抢端口。网关连续重试时保持当前 Claude 进程
@@ -571,7 +576,7 @@ python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
 | `verify/round-1.integrity-review.json` | `gsb_integrity.py review --execute` 写 | 完整性描述的逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
-| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值。2026-09-29 平台新口径后还要按需写 `难度特征`（G16 申诉：普通类型两项、缺陷修复三项「特征名: 题面原句」）与 `地狱特征`（G17 举证：两项地狱特征原句），原句必须逐字出现在题面里，见「难度判定」一节 |
+| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值。模型不从 meta 覆盖，新的固定口径是 A=`auto_model/urm`、B=`ark/urm-03`。2026-09-29 平台新口径后还要按需写 `难度特征`（G16 申诉：普通类型两项、缺陷修复三项「特征名: 题面原句」）与 `地狱特征`（G17 举证：两项地狱特征原句），原句必须逐字出现在题面里，见「难度判定」一节 |
 
 判 `Same` 的记录还必须在 `round-1.reason.json` 里带 `Same核查`（`需求覆盖` / `可运行性` /
 `改动质量` / `过程` 四项，每项 ≥30 汉字、合计 ≥120，至少两项落到锚点里的具体对象）；
@@ -612,7 +617,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 闸门 | 由谁拦 | 拦什么 |
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
-| 同提示词 / 同 Harness | `gsb_runner.py` run、`gsb_result.py` validate | 提示词逐字取自工作簿同一行；跑题镜像 `adminfather/benzhi-claude-code2:20260919`（多架构，Intel 与 Apple 同一镜像名）与宿主机安装无关，网关 `https://llm2.jzxhnh.com`、模型与 Git 都在镜像里；起跑时记下镜像 tag／ID／摘要与容器里 `claude --version`，两侧任一对不上就拦，SessionID 必须不同 |
+| 同提示词 / 同 Harness / 分侧模型 | `gsb_runner.py` run、`gsb_result.py validate` | 提示词逐字取自工作簿同一行；两侧使用同一个跑题镜像 `adminfather/benzhi-claude-code2:20260919`、网关 `https://llm2.jzxhnh.com` 与同一个 `claude --version`，但新跑模型固定为 A=`auto_model/urm`、B=`ark/urm-03`；容器实际模型和轨迹里的模型必须与这一侧记录一致。历史记录按当时实际模型提交，不追认新的 B 默认值 |
 | 跑前 T2 资产 | `gsb_runner.py` preflight | 仓库自带 `.agents/skills`、`.claude`、`.codex` 或 `CLAUDE.md` 时先停；这些内容一旦被模型读取，平台按 T2 skill/memory 作弊判不可返修。确认要排查才加 `--allow-t2-assets` |
 | 轨迹 T2 早拦 | `gsb_runner.py` trace_safety_problems | 收轨迹后、commit 前扫 skill 路径读取与先验知识自述；命中按 model 风险重跑，不进录屏、不提交 |
 | 容器现场干净 | `gsb_runner.py` run_attempt | 每次 attempt 先归档旧证据，再 `docker rm -f` 删除整只同侧容器，重铺工作区后新建容器；旧 `claude`、`node`、`vite`、端口监听与内存代码都不可能跨轮保留。起跑后仍检查 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp`，作为发现外部复用容器的双保险 |
@@ -620,7 +625,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器默认 4，单 Key 硬上限也是 4；撞限流或网关压力每次 -1，稳定后恢复。限流连续重试进入 `gateway_wait`，释放本地模型槽位但保留当前 Claude 进程、容器和现场；探活连续通过后重新申请槽位继续观察，不从头重跑；单次等待最多 30 分钟、单次尝试累计最多 45 分钟，等待不计入模型执行预算；有效模型尝试最多 3 次。长任务类型优先进入初始窗口。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；单侧 75 分钟、整批 7 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判真实卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra` |
+| 并发与预算 | `gsb_runner.py run` | claude 容器默认 4，单 Key 硬上限也是 4；任务按编号升序起跑。撞限流或网关压力每次 -1，稳定后恢复。限流连续重试进入 `gateway_wait`，释放本地模型槽位但保留当前 Claude 进程、容器和现场；探活连续通过后重新申请槽位继续观察，不从头重跑；单次等待最多 30 分钟、单次尝试累计最多 45 分钟，等待不计入模型执行预算；有效模型尝试最多 3 次。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；单侧 75 分钟、整批 7 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判真实卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra` |
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发按 `PRESSURE_STEPS` 降一档（base×1.0/0.67/0.5/0.34，如 4→3→2→1）、按档位放大退避后重排，不冻整批、不算模型失败；档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |

@@ -792,6 +792,8 @@ def build_payload(row: dict, fields: list[dict]) -> tuple[dict, list[str], list[
     put("languages", row.get("语言/框架"))
     put("harness", row.get("Harness"))
     put("harness_version", R.normalize_harness_version(row.get("Harness 版本")))
+    put("x_a_model_name", row.get("A-模型名称"))
+    put("x_b_model_name", row.get("B-模型名称"))
     put("os_platform", row.get("操作系统"))
     put("repro_level", row.get("环境可复现等级"))
     put("user_prompt", row.get("User Prompt"))
@@ -866,6 +868,8 @@ SOURCES = {
     "languages": "语言/框架",
     "harness": "Harness",
     "harness_version": "Harness 版本",
+    "x_a_model_name": "A-模型名称",
+    "x_b_model_name": "B-模型名称",
     "os_platform": "操作系统",
     "repro_level": "环境可复现等级",
     "user_prompt": "User Prompt",

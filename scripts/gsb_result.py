@@ -27,6 +27,7 @@ import gsb_reason as R  # noqa: E402
 COLUMNS = [
     "编号", "子文件夹名称", "User Prompt", "任务类型", "任务难度", "语言/框架",
     "Harness", "Harness 版本", "操作系统", "环境可复现等级", "初始环境快照",
+    "A-模型名称", "B-模型名称",
     "A-SessionID", "A-轨迹文件", "A-产物快照", "A-运行录屏",
     "B-SessionID", "B-轨迹文件", "B-产物快照", "B-运行录屏",
     "GSB 结论", "GSB 理由",
@@ -68,6 +69,11 @@ def side_harness(parent: Path, folder: str, side: str) -> dict:
     state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
     value = state.get("harness")
     return value if isinstance(value, dict) else {}
+
+
+def side_model(parent: Path, folder: str, side: str) -> str:
+    """这一侧实际运行的模型；旧记录缺字段时按历史模型回退。"""
+    return C.side_model_name(parent, folder, side)
 
 
 def load_task_meta(parent: Path, folder: str) -> dict:
@@ -175,6 +181,8 @@ def row_for(parent: Path, task: dict) -> dict:
         "语言/框架": meta.get("语言/框架", ""),
         "Harness": meta.get("Harness", "Claude Code"),
         "Harness 版本": normalize_harness_version(meta.get("Harness 版本", "")),
+        "A-模型名称": side_model(parent, folder, "A"),
+        "B-模型名称": side_model(parent, folder, "B"),
         "操作系统": meta.get("操作系统", "MacOS/Linux"),
         "环境可复现等级": env_level,
         "初始环境快照": C.commit_permalink(manifest, folder, base_commit),
@@ -211,7 +219,19 @@ def load_rows(parent: Path) -> list[dict]:
     if not rows:
         return []
     header = [str(c).strip() if c is not None else "" for c in rows[0]]
-    return [dict(zip(header, r)) for r in rows[1:] if any(r)]
+    out = []
+    for values in rows[1:]:
+        if not any(values):
+            continue
+        record = dict(zip(header, values))
+        folder = str(record.get("子文件夹名称") or "").strip()
+        if folder:
+            for side in C.SIDES:
+                column = f"{side}-模型名称"
+                if not str(record.get(column) or "").strip():
+                    record[column] = side_model(parent, folder, side)
+        out.append(record)
+    return out
 
 
 def write_rows(parent: Path, rows: list[dict], replace: bool = False) -> None:
@@ -497,7 +517,8 @@ def difficulty_batch_warnings(parent: Path, rows: list[dict]) -> list[str]:
 def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> list[str]:
     problems: list[str] = []
     for column in ("编号", "User Prompt", "任务类型", "任务难度", "语言/框架",
-                   "Harness 版本", "初始环境快照", "A-SessionID", "B-SessionID",
+                   "Harness 版本", "初始环境快照",
+                   "A-模型名称", "B-模型名称", "A-SessionID", "B-SessionID",
                    "GSB 结论", "GSB 理由"):
         if not str(row.get(column, "")).strip():
             problems.append(f"缺 {column}")
@@ -573,6 +594,13 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
         fact_session = str(side_facts.get("session_id") or "")
         if fact_session and str(row.get(f"{side}-SessionID", "")) != fact_session:
             problems.append(f"{side}-SessionID 与事实卡不一致")
+        if folder:
+            actual_model = side_model(parent, folder, side)
+            declared_model = str(row.get(f"{side}-模型名称", "") or "").strip()
+            if actual_model and declared_model != actual_model:
+                problems.append(
+                    f"{side}-模型名称与这一侧实际运行模型不一致："
+                    f"表里 {declared_model or '(空)'}，实际 {actual_model}")
     if folder:
         # 同 Harness 是硬规则：两侧必须是同一版镜像、同一个 claude 版本。
         # 两个都记了才比，缺一边（老记录或还没跑）不拦。

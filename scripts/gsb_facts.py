@@ -336,6 +336,7 @@ def build_facts(parent: Path, task: dict) -> dict:
         exit_file = runs / "round-1.exitcode"
         record[side] = {
             "session_id": state.get("session_id", ""),
+            "model": C.side_model_name(parent, folder, side),
             "exit_code": int(exit_file.read_text().strip()) if exit_file.exists() else None,
             "commit": state.get("commit", ""),
             "permalink": state.get("permalink", ""),

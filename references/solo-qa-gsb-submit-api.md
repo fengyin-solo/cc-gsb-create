@@ -17,7 +17,7 @@
 | 返修页 | `/app/submissions/{id}/fix` | `/app/gsb/submissions/{id}/fix` |
 | 表单 schema | `GET /api/v1/submissions/form-schema` | `GET /api/v1/gsb/form-schema` |
 | 建单 | `POST /api/v1/submissions` | `POST /api/v1/gsb/submissions` |
-| dataset / fingerprint | `cc4da53236368ac2`（24 字段） | `dataset=gsb`、`ae6d634837d23f58`（20 字段） |
+| dataset / fingerprint | `cc4da53236368ac2`（24 字段） | `dataset=gsb`、`9a410bc6e129339b`（25 字段，2026-09-29 实测） |
 
 旧表单接口仍然活着，两套数据互不覆盖。GSB 单条数据 = 一道题跑两次（A / B）：
 两份轨迹、两份产物快照、两段录屏，加一份对比理由，没有五维打分。
@@ -43,7 +43,7 @@
 `缺少 CSRF 令牌，请刷新页面后重试`。每次建单前重取一次 `form-schema`，
 `schema_fingerprint` 会随平台表单配置变化。
 
-## 字段契约（20 个）
+## 字段契约（25 个）
 
 `R` 必填、`L` 返修时锁定（不可改）。
 
@@ -55,6 +55,8 @@
 | `languages` | 语言/框架 | text | R | `语言/框架` |
 | `harness` | Harness | select | R L | `Harness`（固定 `Claude Code`） |
 | `harness_version` | Harness 版本 | text | R L | `Harness 版本`（只填纯版本号，如 `2.1.197`；不能带 `(Claude Code)`） |
+| `x_a_model_name` | A-模型名称 | select | R | `A-模型名称`（新跑 `auto_model/urm`；历史任务按实际值） |
+| `x_b_model_name` | B-模型名称 | select | R | `B-模型名称`（新跑 `ark/urm-03`；历史任务按实际值） |
 | `os_platform` | 操作系统 | select | R L | `操作系统`（`MacOS/Linux` 或 `Windows`） |
 | `repro_level` | 环境可复现等级 | select | R | `环境可复现等级` |
 | `env_snapshot` | 初始环境快照 | url | R | `初始环境快照`（40 位 SHA permalink） |
@@ -72,18 +74,16 @@
 | `a_desc_delivery` | A-完整性描述 | textarea | R | `A-完整性描述`（80 到 260 汉字，5 分那格不许写缺口） |
 | `b_score_delivery` | B-完整性打分 | score / select | R | `B-完整性打分` |
 | `b_desc_delivery` | B-完整性描述 | textarea | R | `B-完整性描述` |
-| `remark` | 备注 | textarea | - | 不提交，备注只在本地结果表留档 |
 
-**交付完整性四列的字段名以平台为准**（2026-09-23 probe 实测：`dataset=gsb`、23 个字段、
-fingerprint `954e9db2d25afeb4`，四个字段叫 `a_score_delivery` / `a_desc_delivery` /
+**交付完整性四列的字段名以平台为准**（当前实测叫 `a_score_delivery` / `a_desc_delivery` /
 `b_score_delivery` / `b_desc_delivery`）：`gsb_submit.py` 在 `INTEGRITY_FIELDS` 里按候选顺序
 取第一个在当前 schema 里存在的名字，四个字段一个都对不上就直接报错停下，不猜名字硬发。
-甲方新增这两个字段后表单字段数从 20 变 23，`schema_fingerprint` 也会跟着变——每次建单前重新取一次 schema
+模型名称两列的选项当前都是 `auto_model/urm` / `ark/urm-03`，返修时不锁定。表单字段数和
+`schema_fingerprint` 会随平台配置变化，每次建单前都要重新取一次 schema
 （`gsb_submit.py` 本来就这么做），别用旧的指纹。
 
 平台没有 `x_iteration`、没有五维分数与描述列——本期 GSB 表单不接收这些。
-`remark` 虽然是平台的可选字段，本 skill 也不填：备注是写给自己和验收人看的，
-建单时整条字段不带，`payload` 里不会出现 `remark`。
+备注只在本地结果表留档：建单时整条字段不带，`payload` 里不会出现 `remark`。
 
 ### 任务类型映射（GSB 口径）
 

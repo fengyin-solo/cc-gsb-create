@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-09-29 A/B 双模型与新平台模型字段
+
+- 新起容器按侧覆盖主模型、默认别名与子 agent 模型：A=`auto_model/urm`，
+  B=`ark/urm-03`；启动后回读 `ANTHROPIC_MODEL`，收轨迹后核对轨迹 `model`，防止
+  B 侧内部子任务回落到旧模型。
+- `runs/<side>/state.json`、事实卡、结果表和预览页记录每一侧实际模型；结果表新增
+  `A-模型名称`、`B-模型名称`。
+- 平台 GSB 表单新增必填字段 `x_a_model_name` / `x_b_model_name`，提交 payload 按结果表
+  对应列组装。
+- 历史数据不按新默认值追溯硬卡：老任务当时两侧都用 `auto_model/urm`，继续按实际记录提交。
+
 ## 2026-09-29 调度改为按编号升序
 
 - `gsb_runner.py` 的 `ordered_tasks()` 不再按任务类型和提示词长度做长任务优先，

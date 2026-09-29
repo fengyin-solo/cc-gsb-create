@@ -282,7 +282,7 @@ class Heartbeat:
 def summarize_stream(path: Path) -> dict:
     summary = {
         "events": 0, "result_events": 0, "is_error": None, "session_id": "",
-        "error_text": "", "num_turns": None, "tool_uses": 0,
+        "error_text": "", "num_turns": None, "tool_uses": 0, "models": [],
     }
     if not path.exists():
         return summary
@@ -298,6 +298,9 @@ def summarize_stream(path: Path) -> dict:
         if isinstance(event, dict):
             if event.get("session_id") and not summary["session_id"]:
                 summary["session_id"] = event["session_id"]
+            model = str(event.get("model") or "").strip()
+            if model and model not in summary["models"]:
+                summary["models"].append(model)
             if event.get("type") == "result" or event.get("subtype") == "success":
                 summary["result_events"] += 1
                 summary["is_error"] = bool(event.get("is_error"))
@@ -371,6 +374,32 @@ def trace_literal_prompt(path: Path) -> str:
     return ""
 
 
+def trace_models(path: Path) -> list[str]:
+    """轨迹里出现过的全部 model 值，用于确认这一侧没有混入别的模型。"""
+    models: list[str] = []
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "model" and isinstance(item, str) and item.strip():
+                    if item.strip() not in models:
+                        models.append(item.strip())
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    if not path.exists():
+        return models
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            walk(json.loads(line))
+        except Exception:
+            continue
+    return models
+
+
 # ---------------------------------------------------------------- 跑一轮
 
 def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Path) -> dict:
@@ -386,7 +415,8 @@ def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Pa
         if stale.exists():
             stale.unlink()
 
-    C.ensure_container(container, workspace, key_file, image)
+    expected_model = C.SIDE_MODEL_NAMES[side]
+    C.ensure_container(container, workspace, key_file, image, model=expected_model)
     # 一次性容器启动后再做一次现场检查：正常情况下应为空；这不是隔离的主机制，
     # 容器重建才是。检查用于发现外部脚本绕过 runner 复用容器等异常情况。
     cleared = C.clear_container_run_artifacts(container)
@@ -397,6 +427,10 @@ def launch_side(parent: Path, task: dict, side: str, *, image: str, key_file: Pa
     # 这一版 harness 的身份：镜像 tag / ID / 摘要 + 容器里 claude 的版本。
     # 两侧必须同版，写进 state.json 供 collect 与结果表校验比对（键在的时候才比）。
     harness = C.harness_fingerprint(container, image)
+    actual_model = C.container_model_name(container)
+    if actual_model != expected_model:
+        raise C.GsbError(
+            f"{folder}-{side} 模型没有按侧生效：期望 {expected_model}，容器实际 {actual_model or '(空)'}")
 
     flags = " ".join(_q(item) for item in C.CLAUDE_FLAGS)
     prints = " ".join(C.PRINT_FLAGS)
@@ -418,10 +452,10 @@ echo $? > {_q(str(paths['exitcode']))}
     save_side_state(parent, folder, side, {
         "folder": folder, "side": side, "number": task["编号"], "container": container,
         "status": "running", "started_at": C.now_iso(), "image": image,
-        "harness": harness, "container_clean": cleared,
+        "harness": harness, "model": actual_model, "container_clean": cleared,
     })
     return {"folder": folder, "side": side, "container": container, "started": True,
-            "harness": harness, "launched_at": time.time()}
+            "harness": harness, "model": actual_model, "launched_at": time.time()}
 
 
 class ClaudeSlots:
@@ -1100,12 +1134,25 @@ def collect_side(parent: Path, task: dict, side: str, *, execute: bool) -> dict:
     entry["session_id"] = session_id
     entry["trace"] = str(paths["trace"])
 
+    expected_model = str(load_side_state(parent, folder, side).get("model") or "").strip()
+    observed_models = trace_models(paths["trace"])
+    entry["models"] = observed_models
+    if expected_model and observed_models and any(model != expected_model for model in observed_models):
+        entry["error"] = (
+            f"轨迹模型与 {side} 侧配置不一致：期望 {expected_model}，"
+            f"实际 {'、'.join(observed_models)}")
+        return entry
+    if expected_model and not observed_models:
+        entry["error"] = f"轨迹里没有记录模型，无法确认 {side} 侧用的是 {expected_model}"
+        return entry
+
     literal = trace_literal_prompt(paths["trace"]) or stream_literal_prompt(paths["stream"])
     expected = C.prompt_for_side(task).strip()
     entry["prompt_matches"] = (literal.strip() == expected)
     save_side_state(parent, folder, side, {
         "status": "collected", "exit_code": exit_code, "session_id": session_id,
-        "trace": str(paths["trace"]), "collected_at": C.now_iso(),
+        "trace": str(paths["trace"]), "model": expected_model or C.LEGACY_MODEL_NAME,
+        "collected_at": C.now_iso(),
     })
     entry["ok"] = True
     return entry
@@ -2764,21 +2811,26 @@ def cmd_resume(args) -> None:
 
 
 def preflight_gateway(args) -> dict:
-    """起容器之前先问一句网关，key 失效 / 网关不可达都直接停。"""
+    """起容器之前分别探活 A/B 模型，key 失效 / 模型不可达都直接停。"""
     try:
         key_file = C.require_key_file(args.key_file)
     except C.GsbError as exc:
         return {"ok": False, "reason": "key 文件有问题", "detail": str(exc)}
-    # 网关忙的时候一次 1 token 的调用也可能要几十秒，给两次机会，别把“慢”误判成“不可达”
-    result = {"ok": False, "reason": "网关不可达", "detail": "没有尝试"}
-    for attempt in (1, 2):
-        result = C.check_gateway(key_file, args.image, timeout=150)
-        result["attempt"] = attempt
-        print(f"[preflight] {result}", flush=True)
-        if result.get("ok") or result.get("rate_limited") or result.get("status") in (401, 403):
-            break
-        time.sleep(5)
-    return result
+    models: dict[str, dict] = {}
+    for side, model in C.SIDE_MODEL_NAMES.items():
+        # 网关忙的时候一次 1 token 的调用也可能要几十秒，给两次机会，别把“慢”误判成“不可达”
+        result = {"ok": False, "reason": "网关不可达", "detail": "没有尝试"}
+        for attempt in (1, 2):
+            result = C.check_gateway(key_file, args.image, timeout=150, model=model)
+            result.update({"attempt": attempt, "side": side, "model": model})
+            print(f"[preflight] {result}", flush=True)
+            if result.get("ok") or result.get("rate_limited") or result.get("status") in (401, 403):
+                break
+            time.sleep(5)
+        models[side] = result
+        if not result.get("ok"):
+            return {**result, "models": models}
+    return {"ok": True, "models": models}
 
 
 def warn_budget_overrides(args) -> list[str]:
