@@ -212,7 +212,9 @@ python3 scripts/gsb_reason.py adversarial --parent "$PARENT" --range 1-21 --exec
 python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --execute
 
 # 6) 写本地结果表：按条落盘，随时可以只补几条；已经写过的编号自动跳过
-#    难度先判一次：特别复杂的判地狱，别整批一律困难
+#    难度按 2026-09-29 平台新口径判：题面要成立两项困难特征才是「困难」；
+#    不到困难 → G16 直接废弃不可返修，标地狱拿不出地狱特征 → G17 打回。
+#    拿不准就写「困难」，平台两档都收；明细与申诉见「难度判定」一节
 python3 scripts/gsb_result.py difficulty --parent "$PARENT" --range 1-21 --verbose
 python3 scripts/gsb_result.py difficulty --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_result.py append --parent "$PARENT" --range 1-21 \
@@ -412,6 +414,59 @@ python3 scripts/gsb_preview.py stop --parent "$PARENT"      # 关掉预览服务
 
 ## 可选：提交到 SOLO-QA（只在用户明确要求时做）
 
+### 难度判定：2026-09-29 平台新口径（先看这节）
+
+平台在 2026-09-29 约 11:00 更新了难度质检，规则变严了，cc10016 在更新之后提交的
+**5 条全部出问题**：4 条按 G16 直接废弃（不可返修），1 条按 G17 打回返修，一条都没过。
+所以难度不再是「填个标签」，它决定了这条数据是不是白跑：
+
+| 规则 | 判什么 | 处置 |
+|---|---|---|
+| G16 题目难度达不到「困难」 | 题面真实难度只到「中等」 | **直接废弃、不可返修**，改措辞或调高难度字段都没用 |
+| G17 难度标「地狱」实为「困难」 | 题面够困难但没到地狱 | 可返修：把 `任务难度` 改成「困难」重提 |
+
+平台判「困难」看三项特征，题面**至少成立两项**：
+
+1. **多模块整合**：需求逼着另一个业务面一起变（看板/概览/统计/审批/待办/导出/初始化…），
+   不只是本模块的列表与详情保持一致；
+2. **关键设计取舍**：逼出一次设计判断（冲突时的优先级、口径以谁为准、兼容既有数据、
+   幂等、历史按当时口径留痕、迁移回填）；
+3. **复杂技术关注点**：状态机跳级拦截、权限与越权、事务与落库一致性、断点续做、
+   失败链路、性能与分页一致。
+
+判词明确否定过、**不算**困难特征的两件事，别当依据：
+
+- 「新增一个实体 + 登记 + 列表 + 校验 + 批量部分失败 + 状态保持」——批量部分失败不算
+  （cc10016 #2 判词原话）；
+- 「把散落在几处的同一段判断收拢成一份、行为保持不变」——跨调用点重构不算关键取舍
+  （cc10016 #31 判词原话）。
+
+本地怎么落地（判据实现在 [scripts/gsb_difficulty.py](scripts/gsb_difficulty.py)）：
+
+- **跑之前拦**：`gsb_runner.py run/pipeline` 开跑前跑一遍题面难度闸，命中就停并列出编号，
+  写进 `runs/preflight-difficulty.json`；这类题跑完也是废数据，不值得占 A/B 两轮。
+  确认要冒险跑加 `--allow-thin-difficulty`。
+- **写表 / 建单前拦**：`gsb_result.py difficulty`、`validate_row`、`gsb_submit.py preview`
+  走同一条闸；题面不到两项特征的不许落表、不许建单。
+- **申诉通道**：确认这道题确实到困难、只是词面读不出来时，把两项特征按「特征名: 题面原句」
+  写进该任务的 `verify/round-1.meta.json`：
+
+  ```json
+  {"任务难度": "困难",
+   "难度特征": {
+     "多模块整合": "租金台账要能另存成清单，清单里的合计与页面上的数字要一致",
+     "关键设计取舍": "同一账期重复送进来时，逐行提示并只跳过那一行"}}
+  ```
+
+  原句要逐字出现在题面里（至少 8 个汉字），两项里至少一项能对上该特征的句式或带两个关键词。
+- **标地狱要举证**：写「地狱」必须另给两项 `地狱特征`（需求高度开放或约束隐蔽 /
+  需要架构级判断 / 多步复杂的调试验证 / 正确性依赖大量边界场景），给不出就按「困难」收，
+  平台两档都收，困难不会被打回。
+- 产物规模信号（单侧改了多少文件、工具调用多少次）只用来提示"要不要复核"，**不直接定档**：
+  机器信号测的是改动有多大，不是题目设计得有多难，cc10016 就是这么把中等题标成地狱被 G17 打回的。
+
+### 提交命令
+
 平台给 pair-wise 数据单开了模块：页面 `/app/gsb/submit`，接口 `/api/v1/gsb/*`，
 字段是 A / B 两份轨迹、两份产物快照、两段录屏加一份 GSB 理由，没有五维打分。
 凭据与会话沿用旧标注项目的 `~/.codex/coding-agent-satisfaction/`。多个账号各自保存完整档案，
@@ -511,7 +566,7 @@ python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
 | `verify/round-1.integrity-review.json` | `gsb_integrity.py review --execute` 写 | 完整性描述的逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
-| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`（特别复杂的判 `地狱`，别整批一律 `困难`）、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值 |
+| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值。2026-09-29 平台新口径后还要按需写 `难度特征`（G16 申诉：两项「特征名: 题面原句」）与 `地狱特征`（G17 举证：两项地狱特征原句），原句必须逐字出现在题面里，见「难度判定」一节 |
 
 判 `Same` 的记录还必须在 `round-1.reason.json` 里带 `Same核查`（`需求覆盖` / `可运行性` /
 `改动质量` / `过程` 四项，每项 ≥30 汉字、合计 ≥120，至少两项落到锚点里的具体对象）；
@@ -608,7 +663,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 5 分先做反例 | `gsb_integrity.py check` | 打 5 分必须留至少三类反例（场景 / 动作 / 观察）与至少两条核对依据；反例不足、只写「没问题」都不给过 |
 | 完整性与理由不重复（G12 本地口径） | `gsb_integrity.py check`、`gsb_submit.py` | 与同一条 GSB 理由的公共块 >= 16 字直接拦（严禁照抄对比文案）；A 与 B 两侧描述的公共块 >= 24 字直接拦、12 到 23 字提示；公共块里至少要有 6 个汉字（纯文件名与命令不算重复）；同一列句首前 6 字雷同或整句重复也拦 |
 | 完整性与结论不自相矛盾 | `gsb_integrity.py check` | 结论判 A 更好但 A 的完整性分低于 B、或判 Same 而两侧分差 >= 2，给提示要求核对 |
-| 任务难度 | `gsb_result.py validate`、`gsb_submit.py` | 只收 `困难` / `地狱`，验收时逐条判、特别复杂的判地狱，不许整批一律困难；表里写困难但机器信号是地狱的**拦下**，除非 `round-1.meta.json` 用 `判定依据` 写清为什么按困难（依据口径见 [references/result-workbook.md](references/result-workbook.md)；机器信号由 `gsb_reason.py brief`、`gsb_result.py difficulty --detect` 给出） |
+| 难度下限（G16） | `gsb_runner.py run/pipeline` 开跑前、`gsb_result.py validate/append`、`gsb_submit.py preview/submit` | 题面要在「多模块整合 / 关键设计取舍 / 复杂技术关注点」里成立两项（`scripts/gsb_difficulty.py`）；不到两项的**在跑之前就停**，不许落表、不许建单——平台按 G16 判废且不可返修。确判困难时在 `round-1.meta.json` 用「难度特征」给两项题面原句申诉；开跑前的明细见 `runs/preflight-difficulty.json` |
+| 难度上限（G17） | `gsb_result.py validate/append`、`gsb_submit.py preview/submit` | 写 `地狱` 必须给两项 `地狱特征`（题面原句），给不出就按 `困难` 收；产物规模信号不再直接定档。标地狱实为困难会被平台按 G17 打回，白占一次平台往返 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
 | 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |

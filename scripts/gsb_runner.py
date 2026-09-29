@@ -996,6 +996,33 @@ def t2_asset_problems(parent: Path, tasks: list[dict]) -> list[dict]:
     return problems
 
 
+def difficulty_floor_problems(parent: Path, tasks: list[dict]) -> list[dict]:
+    """跑题前按平台 G16 口径查一遍题面难度。
+
+    平台 2026-09-29 起：题面真实难度不到「困难」的**直接废弃且不可返修**，
+    改措辞、改难度字段都没用。cc10016 同一条新规则下 8 条里有 3 条是这样废掉的
+    （A/B 两轮白跑）。所以这道闸放在跑之前，而不是等到写表才发现。
+
+    判据与申诉口径见 `gsb_difficulty.py`；出题方确判困难时，把两项特征按
+    「特征名: 题面原句」写进 `verify/round-1.meta.json` 的 `难度特征` 即可放行。
+    """
+    import gsb_difficulty as D
+
+    problems: list[dict] = []
+    for task in tasks:
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        prompt = str(task.get("提示词") or "")
+        if not prompt:
+            continue
+        meta = C.read_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", {}) or {}
+        issues = D.floor_problems(prompt, str(task.get("任务类型") or ""), meta)
+        if issues:
+            problems.append({"编号": task.get("编号"), "folder": folder, "问题": issues})
+    return problems
+
+
 def late_infra_marker(record: dict, finished: dict, stream_path: Path,
                       tail: str, kind: str, fingerprint: str,
                       *, settle: float = RECLASSIFY_SETTLE_SECONDS,
@@ -2670,6 +2697,21 @@ def cmd_run(args) -> None:
         C.die(f"跑前 T2 检查拦下 {len(t2_assets)} 处 skill / memory 资产：{sample}。"
               "这些轮次即使跑完也会被平台判不可返修；先从基线移除，"
               "确认要冒险跑再加 --allow-t2-assets")
+    thin_prompts = difficulty_floor_problems(parent, tasks)
+    C.write_json(parent / "runs" / "preflight-difficulty.json", {
+        "updated_at": C.now_iso(),
+        "problems": thin_prompts,
+        "allow_thin_difficulty": bool(getattr(args, "allow_thin_difficulty", False)),
+    })
+    if thin_prompts and not getattr(args, "allow_thin_difficulty", False):
+        sample = "；".join(
+            f"{item['编号']} {item['folder']}" for item in thin_prompts[:6])
+        C.die(f"跑前难度检查拦下 {len(thin_prompts)} 条题面：{sample}。"
+              "这些题面按平台 G16 口径读不到两项困难特征（多模块整合 / 关键设计取舍 / "
+              "复杂技术关注点），跑完会被判「题目难度达不到困难」直接废弃且不可返修。"
+              "换切入点重写题面，确判困难就把两项特征按「特征名: 题面原句」写进该任务的 "
+              "verify/round-1.meta.json 的「难度特征」；明细见 runs/preflight-difficulty.json。"
+              "确认要冒险跑再加 --allow-thin-difficulty")
     budget_warnings = warn_budget_overrides(args)
     preflight = {"ok": True, "skipped": True} if args.skip_preflight else preflight_gateway(args)
     if preflight.get("rate_limited"):
@@ -2891,6 +2933,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--batch-budget-minutes", type=int, default=DEFAULT_BATCH_BUDGET_MINUTES,
                        help="整批墙钟预算，到点不再开新轮")
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
+        p.add_argument("--allow-thin-difficulty", action="store_true",
+                       help="跑前难度检查（平台 G16）拦下时照样起跑；默认拦停，"
+                            "因为这类题面跑完会被平台直接废弃且不可返修")
         p.add_argument("--machine-parallel", type=int, default=0,
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份，不再由各项目自己定 3/4）")

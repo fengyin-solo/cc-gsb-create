@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gsb_common as C  # noqa: E402
+import gsb_difficulty as D  # noqa: E402
 import gsb_integrity as I  # noqa: E402
 import gsb_reason as R  # noqa: E402
 
@@ -102,6 +103,39 @@ def task_meta_difficulty(parent: Path, folder: str) -> tuple[str, list[str]]:
     if isinstance(evidence, str):
         evidence = [evidence]
     return value, [str(item) for item in evidence]
+
+
+_PROMPT_CACHE: dict[str, dict[str, dict]] = {}
+
+
+def workbook_row(parent: Path, folder: str) -> dict:
+    """按子文件夹名称取提示词工作簿那一行（题面与任务类型）。"""
+    key = str(parent)
+    if key not in _PROMPT_CACHE:
+        rows = C.load_workbook_rows(parent)
+        _PROMPT_CACHE[key] = {str(row.get("子文件夹名称") or ""): row for row in rows}
+    return _PROMPT_CACHE[key].get(str(folder)) or {}
+
+
+def clear_prompt_cache() -> None:
+    _PROMPT_CACHE.clear()
+
+
+def suggested_level(parent: Path, folder: str, detected: dict) -> tuple[str, str]:
+    """机器建议 → 落表建议：拿不出两项地狱特征就落到困难（困难平台两档都收）。
+
+    2026-09-29 平台新口径：标地狱实为困难会被 G17 打回，而困难不会被退回。机器信号
+    （改动规模）测的是改动有多大、不是题目有多难，所以没有题面证据就别往地狱上写。
+    """
+    level = str(detected.get("等级") or "")
+    row = workbook_row(parent, folder)
+    prompt = str(row.get("提示词") or "")
+    meta = load_task_meta(parent, folder)
+    if level == C.DIFFICULTY_HELL and prompt:
+        ceiling = D.hell_problems(C.DIFFICULTY_HELL, prompt, meta)
+        if ceiling:
+            return C.DIFFICULTY_HARD, "产物规模像地狱，但题面拿不出两项地狱特征，按困难收"
+    return level, ""
 
 
 def resolve_difficulty(parent: Path, folder: str, profile: dict) -> tuple[str, dict]:
@@ -320,6 +354,7 @@ _DIFFICULTY_FLAG_CACHE: dict[str, dict] = {}
 def clear_difficulty_cache() -> None:
     """命令入口清一次：同一批数据在一次命令里只算一遍难度信号。"""
     _DIFFICULTY_FLAG_CACHE.clear()
+    clear_prompt_cache()
 
 
 def difficulty_flags(parent: Path, tasks: list[dict] | None = None) -> dict[str, dict]:
@@ -370,30 +405,32 @@ def difficulty_problems(value: str) -> list[str]:
 
 def difficulty_judgement_problems(parent: Path, folder: str, facts: dict,
                                   value: str) -> list[str]:
-    """难度要在验收时判过，而且不许把机器信号里的地狱悄悄留在困难。
+    """难度要在验收时判过，而且两档都要按 2026-09-29 的平台口径判。
 
-    机器只给建议，最终落表的值以 `verify/round-1.meta.json` 的人工判定为准：
-    判困难也行，但要在 meta 里把理由写进 `任务难度依据`，这样"整批困难"就不是
-    默认值堆出来的，而是逐条判过的结论。
+    平台这轮口径调整后，两边的风险完全不对称：
+
+    - 题目真实难度不到「困难」→ **G16 直接废弃、不可返修**，所以下限要硬拦；
+    - 标了「地狱」而题面只到「困难」→ **G17 打回**（可返修，但白占一次往返），
+      而且平台两档都收，所以判不准时写「困难」是稳的。
+
+    以前这里反过来：机器信号说地狱就逼人写地狱。cc10016 就是这么被 G17 打回的
+    （机器看的是产物规模，不是题目设计难度），这一段按新口径重写。
     """
+    row = workbook_row(parent, folder)
+    prompt = str(row.get("提示词") or "")
+    task_type = str(row.get("任务类型") or "")
+    meta = load_task_meta(parent, folder)
+    problems: list[str] = []
+    level = str(value or "").strip()
+    if prompt:
+        problems.extend(D.floor_problems(prompt, task_type, meta))
+        problems.extend(D.hell_problems(level, prompt, meta))
     if not facts:
-        return []
+        return problems
     detected = difficulty_flags(parent).get(folder)
-    if not detected:
-        return []
-    explicit, evidence = task_meta_difficulty(parent, folder)
-    if detected["等级"] == C.DIFFICULTY_HELL and value != C.DIFFICULTY_HELL:
-        if explicit and evidence:
-            return []          # 写清理由的人工判定优先
-        detail = "；".join(detected["依据"][:2]) or detected["说明"]
-        head = (f"任务难度是 {value}" if value else "任务难度还没判")
-        return [f"{head}，但按产物与题面信号是地狱（{detail}）："
-                "验收时判成地狱，或在 verify/round-1.meta.json 里用 判定依据 写清"
-                "为什么按困难处理"]
-    if value == C.DIFFICULTY_HELL and not explicit:
-        return [f"任务难度写的是地狱，但机器信号只到困难（{detected['说明']}）："
-                "把判定依据写进 verify/round-1.meta.json（任务难度 + 判定依据），或改回困难"]
-    return []
+    # 产物规模没到地狱档、题面却写了地狱：不硬拦（平台两档都收），
+    # 只在 difficulty_hint 里提醒复核，别把它当成不许提交的理由。
+    return problems
 
 
 def difficulty_hint(parent: Path, folder: str, row: dict) -> str:
@@ -633,6 +670,23 @@ def cmd_difficulty(args) -> None:
             continue
         item.update({"建议": detected["等级"], "依据": detected["依据"],
                      "命中的形态": detected["命中的形态"], "说明": detected["说明"]})
+        # 2026-09-29 平台口径：题面难度分两层——下限（G16，不到困难直接废弃）与
+        # 上限（G17，标地狱要拿得出地狱特征）。产物规模只作为"要不要复核"的提示。
+        prompt_row = workbook_row(parent, folder)
+        prompt = str(prompt_row.get("提示词") or "")
+        task_type = str(prompt_row.get("任务类型") or "")
+        meta = load_task_meta(parent, folder)
+        floor = D.floor_problems(prompt, task_type, meta)
+        ceiling = D.hell_problems(C.DIFFICULTY_HELL, prompt, meta)
+        item["题面特征"] = list(D.evaluate_prompt(prompt, task_type)["特征"])
+        if floor:
+            item["题面下限"] = floor
+        if ceiling:
+            item["题面上限"] = ceiling
+        if item["建议"] == C.DIFFICULTY_HELL and ceiling:
+            # 拿不出地狱特征就按困难收：平台两档都收，困难不会被 G17 打回
+            item["建议"] = C.DIFFICULTY_HARD
+            item["降档说明"] = "产物规模像地狱，但题面拿不出两项地狱特征，按困难收"
         # 人写过的判定默认不动；但"机器说地狱、人写困难又没写理由"这种默认值堆出来的
         # 旧判定，--execute 时按建议改写（要保留就在 meta 里补 任务难度依据）
         stale_override = bool(explicit) and detected["等级"] == C.DIFFICULTY_HELL \
@@ -643,8 +697,10 @@ def cmd_difficulty(args) -> None:
             continue
         if args.execute and (args.all or detected["等级"] == C.DIFFICULTY_HELL):
             meta = load_task_meta(parent, folder)
-            meta["任务难度"] = detected["等级"]
-            meta["判定依据"] = "；".join(detected["依据"]) or detected["说明"]
+            level, downgrade = suggested_level(parent, folder, detected)
+            meta["任务难度"] = level
+            basis = "；".join(detected["依据"]) or detected["说明"]
+            meta["判定依据"] = f"{downgrade}；{basis}" if downgrade else basis
             meta["updated_at"] = C.now_iso()
             C.write_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", meta)
             written.append(folder)
@@ -652,8 +708,10 @@ def cmd_difficulty(args) -> None:
     judged = set(kept) | set(written)
     pending = [item["folder"] for item in items
                if item.get("建议") == C.DIFFICULTY_HELL and item["folder"] not in judged]
+    below_floor = [f"{item['编号']} {item['folder']}" for item in items if item.get("题面下限")]
     summary = {"parent": str(parent), "execute": bool(args.execute), "条数": len(items),
                "写进题面判定": written, "保留已有判定": kept, "待判定": pending,
+               "不达困难（G16，改题面或申诉）": below_floor,
                "建议分布": {level: sum(1 for i in items if i.get("建议") == level)
                             for level in C.DIFFICULTY_LEVELS}}
     if args.verbose:
@@ -664,8 +722,10 @@ def cmd_difficulty(args) -> None:
 def write_difficulty_judgement(parent: Path, folder: str, detected: dict) -> dict:
     """按机器信号给这一条起草难度判定（写进 verify/round-1.meta.json）。"""
     meta = load_task_meta(parent, folder)
-    meta["任务难度"] = detected["等级"]
-    meta["判定依据"] = "；".join(detected["依据"]) or detected["说明"]
+    level, downgrade = suggested_level(parent, folder, detected)
+    meta["任务难度"] = level
+    basis = "；".join(detected["依据"]) or detected["说明"]
+    meta["判定依据"] = f"{downgrade}；{basis}" if downgrade else basis
     meta["updated_at"] = C.now_iso()
     C.write_json(C.task_paths(parent, folder)["verify"] / "round-1.meta.json", meta)
     return meta
@@ -697,9 +757,15 @@ def cmd_restage(args) -> None:
         problems = validate_row(parent, row)
         if not problems:
             continue
+        # 难度类问题（含 2026-09-29 新口径的 G16 / G17）可以按机器信号补判定后重写；
+        # 其余问题属于文案或证据缺失，列出来等人工。
+        def _is_difficulty(problem: str) -> bool:
+            return ("任务难度" in problem or "G16" in problem or "G17" in problem
+                    or "地狱特征" in problem or "难度特征" in problem)
+
         item = {"编号": task["编号"], "folder": folder, "问题": problems,
-                "难度类": [p for p in problems if "任务难度" in p]}
-        rest = [p for p in problems if "任务难度" not in p]
+                "难度类": [p for p in problems if _is_difficulty(p)]}
+        rest = [p for p in problems if not _is_difficulty(p)]
         detected = flags.get(folder)
         if detected and not rest:
             item["按机器信号补判定"] = detected["等级"]

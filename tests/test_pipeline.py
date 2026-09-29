@@ -403,7 +403,13 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     ws = wb.active
     ws.title = C.WORKBOOK_SHEET
     ws.append(["子文件夹名称", "任务类型", "编号", "提示词", "提示词类型", "状态", "备注", "更新时间"])
-    ws.append([folder, "代码生成", 1, "给链接库加一个收藏总览看板", "主提示词", "已生成", "", ""])
+    # 题面要能过 2026-09-29 起的 G16 下限（三项困难特征至少成立两项）：
+    # 这里给了「多模块整合」（看板与收藏列表、标签页三处一致）
+    # 与「关键设计取舍」（重复收藏只留最新一次、历史按当时标签保留）。
+    ws.append([folder, "代码生成", 1,
+               "给链接库加一个收藏总览看板：看板上的条数要与收藏列表、标签页三处保持一致；"
+               "同一链接重复收藏只留最新一次，历史收藏仍按当时的标签保留。",
+               "主提示词", "已生成", "", ""])
     wb.save(parent / C.WORKBOOK_NAME)
 
     C.write_json(parent / C.REPO_MANIFEST, {
@@ -857,47 +863,71 @@ def test_detect_difficulty_keeps_small_task_hard() -> None:
 
 
 def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
-    """机器信号是地狱、表里还是默认困难时不许写表；判定过（哪怕仍判困难）就放行。"""
+    """题面拿不出两项地狱特征时不许写「地狱」；按 2026-09-29 新口径降成困难就放行。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     task = C.select_tasks(parent, [1])[0]
     _heavy_facts(parent, folder)
     row = RES.row_for(parent, task)
+    row["任务难度"] = C.DIFFICULTY_HELL
     problems = RES.validate_row(parent, row)
-    assert any("任务难度" in item and "地狱" in item for item in problems), problems
+    assert any("G17" in item or "地狱特征" in item for item in problems), problems
 
     args = RES.build_parser().parse_args(
         ["difficulty", "--parent", str(parent), "--execute"])
     RES.cmd_difficulty(args)
     meta = C.read_json(parent / folder / "verify/round-1.meta.json", {})
-    assert meta["任务难度"] == C.DIFFICULTY_HELL
-    assert meta["判定依据"]
-    assert not [item for item in RES.validate_row(parent, RES.row_for(parent, task))
-                if "任务难度" in item]
+    # 题面里没有两项地狱特征，机器信号再大也只按困难收——困难平台两档都收，不会被 G17 打回
+    assert meta["任务难度"] == C.DIFFICULTY_HARD
+    assert not RES.validate_row(parent, RES.row_for(parent, task))
+
+
+def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
+    """G16 下限：题面读不到两项困难特征时不许落表（平台会直接废弃且不可返修）。"""
+    parent = _build_fake_parent(tmp_path)
+    folder = "99000031-codegen-1"
+    wb_path = parent / C.WORKBOOK_NAME
+    import openpyxl
+
+    wb = openpyxl.load_workbook(wb_path)
+    ws = wb[C.WORKBOOK_SHEET]
+    ws.cell(row=2, column=4).value = "给链接库加一个收藏功能，能登记收藏人和收藏时间，重复收藏给出提示"
+    wb.save(wb_path)
+    RES.clear_prompt_cache()
+
+    task = C.select_tasks(parent, [1])[0]
+    problems = RES.validate_row(parent, RES.row_for(parent, task))
+    assert any("G16" in item for item in problems), problems
+    # 跑题前也拦：这类题跑完就是废数据
+    assert RUN.difficulty_floor_problems(parent, [task])
 
 
 def test_restage_backfills_written_rows_after_batch_signal_changes(tmp_path: Path) -> None:
-    """收口重算：批级信号后来变严，已经写进表的行会被补判定并重写。"""
+    """收口重算：表里写了地狱、题面又拿不出两项地狱特征的行，补判定并降回困难重写。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     task = C.select_tasks(parent, [1])[0]
-    # 先按普通规模写进表（这时机器信号还是困难）
+    # 先写进表，再按「比机器信号更严」的方向改成人写的判定：标了地狱却没有地狱特征
     assert RES.append_ready(parent, [1], execute=True)["appended"] == [1]
-    # 事实卡后来变大 → 本批信号升成地狱，这一行就不再过闸门
     _heavy_facts(parent, folder)
-    RES.clear_difficulty_cache()   # 换了一条命令就是一个新进程，缓存本来就该重算
-    assert any("任务难度" in item for item in RES.validate_row(parent, RES.row_for(parent, task)))
-    before = {str(row["编号"]): row for row in RES.load_rows(parent)}
-    assert before["1"]["任务难度"] == C.DIFFICULTY_HARD
+    C.write_json(parent / folder / "verify/round-1.meta.json",
+                 {"任务难度": C.DIFFICULTY_HELL})
+    rows = RES.load_rows(parent)
+    for row in rows:
+        row["任务难度"] = C.DIFFICULTY_HELL
+    RES.write_rows(parent, rows, replace=True)
+    RES.clear_difficulty_cache()
+    assert any("G17" in item or "地狱特征" in item
+               for item in RES.validate_row(parent, RES.row_for(parent, task)))
 
     args = RES.build_parser().parse_args(["restage", "--parent", str(parent), "--execute"])
     RES.cmd_restage(args)
     meta = C.read_json(parent / folder / "verify/round-1.meta.json", {})
-    assert meta["任务难度"] == C.DIFFICULTY_HELL
+    assert meta["任务难度"] == C.DIFFICULTY_HARD
     after = {str(row["编号"]): row for row in RES.load_rows(parent)}
-    assert after["1"]["任务难度"] == C.DIFFICULTY_HELL
+    assert after["1"]["任务难度"] == C.DIFFICULTY_HARD
     assert not [item for item in RES.validate_row(parent, RES.row_for(parent, task))
-                if "任务难度" in item]
+                if "G17" in item or "地狱特征" in item]
 
 
 def test_difficulty_accepts_written_hard_override(tmp_path: Path) -> None:
