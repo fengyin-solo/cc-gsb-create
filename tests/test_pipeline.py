@@ -17,6 +17,7 @@ SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL / "scripts"))
 
 import gsb_common as C  # noqa: E402
+import gsb_difficulty as D  # noqa: E402
 import gsb_facts as FACTS  # noqa: E402
 import gsb_integrity as INTEG  # noqa: E402
 import gsb_recorder as REC  # noqa: E402
@@ -403,7 +404,7 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     ws = wb.active
     ws.title = C.WORKBOOK_SHEET
     ws.append(["子文件夹名称", "任务类型", "编号", "提示词", "提示词类型", "状态", "备注", "更新时间"])
-    # 题面要能过 2026-09-29 起的 G16 下限（三项困难特征至少成立两项）：
+    # 题面要能过 2026-09-29 起的 G16 普通类型下限（三项困难特征至少成立两项）：
     # 这里给了「多模块整合」（看板与收藏列表、标签页三处一致）
     # 与「关键设计取舍」（重复收藏只留最新一次、历史按当时标签保留）。
     ws.append([folder, "代码生成", 1,
@@ -883,7 +884,7 @@ def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
 
 
 def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
-    """G16 下限：题面读不到两项困难特征时不许落表（平台会直接废弃且不可返修）。"""
+    """G16 下限：题面读不到对应类型的困难特征下限时不许落表。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     wb_path = parent / C.WORKBOOK_NAME
@@ -900,6 +901,34 @@ def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
     assert any("G16" in item for item in problems), problems
     # 跑题前也拦：这类题跑完就是废数据
     assert RUN.difficulty_floor_problems(parent, [task])
+
+
+def test_bugfix_difficulty_floor_requires_all_three_features() -> None:
+    """缺陷修复必须三项全备；同样两项特征的题按普通类型可过、按缺陷修复不可过。"""
+    prompt = (
+        "请修复库存看板上的条数与库存列表保持一致；"
+        "历史记录仍按当时的判定口径保留。"
+    )
+
+    assert not D.floor_problems(prompt, "代码生成")
+    assert D.floor_problems(prompt, "缺陷修复")
+    assert D.floor_problems(prompt, "bugfix")
+
+    assert D.floor_problems(
+        prompt,
+        "缺陷修复",
+        {
+            "难度特征": {
+                "多模块整合": "库存看板上的条数与库存列表保持一致",
+                "关键设计取舍": "历史记录仍按当时的判定口径保留",
+            }
+        },
+    )
+
+    three_feature_prompt = (
+        f"{prompt}状态只能按提交、审核、发布顺序流转，不允许跳级。"
+    )
+    assert not D.floor_problems(three_feature_prompt, "缺陷修复")
 
 
 def test_restage_backfills_written_rows_after_batch_signal_changes(tmp_path: Path) -> None:

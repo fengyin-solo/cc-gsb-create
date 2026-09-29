@@ -142,7 +142,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --repo /path/t
 ## 任务难度怎么判
 
 平台这一列是 `select`，只收 `困难` / `地狱` 两个值。**2026-09-29 约 11:00 平台更新了
-难度质检口径**，判据变成「题面要成立两项困难特征才算困难」，cc10016 在更新之后提交的
+难度质检口径**，判据变成「普通类型要成立两项困难特征才算困难，缺陷修复必须三项全备」，
+cc10016 在更新之后提交的
 5 条全部出问题（4 条按 G16 废弃且不可返修，1 条按 G17 打回返修）：
 
 - **G16 不到困难 → 直接废弃、不可返修**：改措辞、调高难度字段都无效，A/B 两轮白跑；
@@ -164,9 +165,10 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --repo /path/t
 }
 ```
 
-`难度特征` 只在题面词面读不出两项特征、但人确判困难时用来申诉：两项，每项一句**逐字**
-来自题面的原句（至少 8 个汉字），且至少一项要能对上该特征的句式或带上两个关键词。
-写地狱时另加 `地狱特征`（同样两项题面原句），口径实现在 `scripts/gsb_difficulty.py`。
+`难度特征` 只在题面词面读不出对应类型的特征项数、但人确判困难时用来申诉：普通类型两项，
+`缺陷修复` 三项，每项一句**逐字**来自题面的原句（至少 8 个汉字），且至少一项要能对上该
+特征的句式或带上两个关键词。写地狱时另加 `地狱特征`（同样两项题面原句），口径实现在
+`scripts/gsb_difficulty.py`。
 
 机器信号（`gsb_result.py difficulty --detect`）现在只用来提示「要不要复核」，**不再直接定档**
 ——它测的是这次改动有多大，不是题目设计得有多难：
@@ -190,7 +192,7 @@ python3 scripts/gsb_result.py difficulty --parent "$PARENT" --execute
 ```
 
 - 落表的值：`round-1.meta.json` 的 `任务难度` > `gsb-project-profile.json` 的默认值；
-- `validate` 会按 `scripts/gsb_difficulty.py` 拦两类：**题面不到两项困难特征**（G16，会在
+- `validate` 会按 `scripts/gsb_difficulty.py` 拦两类：**题面不到对应项数困难特征**（G16，会在
   跑之前就拦，见 `runs/preflight-difficulty.json`）、**写地狱但拿不出两项地狱特征**（G17）；
 - 表里写困难、机器信号说地狱：不再拦，也不再要求解释——困难平台照收，机器信号只作复核提示；
 - 整批一条地狱都没有会给一句提示（复杂的那几道是不是漏判了），但不影响提交；

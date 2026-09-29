@@ -1003,7 +1003,7 @@ def difficulty_floor_problems(parent: Path, tasks: list[dict]) -> list[dict]:
     改措辞、改难度字段都没用。cc10016 同一条新规则下 8 条里有 3 条是这样废掉的
     （A/B 两轮白跑）。所以这道闸放在跑之前，而不是等到写表才发现。
 
-    判据与申诉口径见 `gsb_difficulty.py`；出题方确判困难时，把两项特征按
+    判据与申诉口径见 `gsb_difficulty.py`；出题方确判困难时，按对应类型项数把特征按
     「特征名: 题面原句」写进 `verify/round-1.meta.json` 的 `难度特征` 即可放行。
     """
     import gsb_difficulty as D
@@ -2711,9 +2711,10 @@ def cmd_run(args) -> None:
         sample = "；".join(
             f"{item['编号']} {item['folder']}" for item in thin_prompts[:6])
         C.die(f"跑前难度检查拦下 {len(thin_prompts)} 条题面：{sample}。"
-              "这些题面按平台 G16 口径读不到两项困难特征（多模块整合 / 关键设计取舍 / "
-              "复杂技术关注点），跑完会被判「题目难度达不到困难」直接废弃且不可返修。"
-              "换切入点重写题面，确判困难就把两项特征按「特征名: 题面原句」写进该任务的 "
+              "这些题面按平台 G16 口径读不到对应类型的困难特征下限（普通两项；缺陷修复"
+              "三项全备：多模块整合 / 关键设计取舍 / 复杂技术关注点），跑完会被判"
+              "「题目难度达不到困难」直接废弃且不可返修。"
+              "换切入点重写题面，确判困难就按对应项数把特征按「特征名: 题面原句」写进该任务的 "
               "verify/round-1.meta.json 的「难度特征」；明细见 runs/preflight-difficulty.json。"
               "确认要冒险跑再加 --allow-thin-difficulty")
     budget_warnings = warn_budget_overrides(args)

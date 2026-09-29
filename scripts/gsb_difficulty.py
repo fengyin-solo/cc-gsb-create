@@ -28,8 +28,9 @@
 | 31 | 代码重构 | 废弃 G16 | 定位三处重复校验、合并为同一判定并保持历史行为不变，属跨调用点重构，无架构级取舍 |
 | 5 | 代码生成 | 待返修 G17 | 题面判定的真实难度为困难…没有体现地狱级特征 |
 
-判据：题面要在「多模块整合 / 关键设计取舍 / 复杂技术关注点」三项里成立两项。
-4 条通过的都成立两项，3 条废弃的都只有一项或零项——这条规则在这 8 条上 8/8 吻合。
+判据：普通任务类型要在「多模块整合 / 关键设计取舍 / 复杂技术关注点」三项里成立两项；
+缺陷修复必须三项全部成立。4 条通过的普通类型都成立两项，3 条废弃的都只有一项或零项——
+这条规则在这 8 条上 8/8 吻合。
 
 两条被平台明确否定、不算困难特征的写法：
 
@@ -39,9 +40,10 @@
 ## 这个模块做什么
 
 1. `evaluate_prompt()`：题面词面兜底，给出三项特征各自的命中证据、是否落入中等模板。
-2. `floor_problems()`：G16 下限。词面特征不足两项时拦下来；出题方可以在
+2. `floor_problems()`：G16 下限。普通类型词面特征不足两项、缺陷修复不足三项时拦下来；
+   出题方可以在
    `round-1.meta.json` 的 `难度特征` 里按「特征名: 题面原句」申诉，原句必须在题面里
-   逐字出现且带上该特征的关键词，申诉够两项才放行。
+   逐字出现且带上该特征的关键词，申诉达到对应类型要求的项数才放行。
 3. `hell_problems()`：G17 上限。写 `地狱` 必须给两项 `地狱特征`（同样要题面原句），
    给不出就按 `困难` 收——`困难` 平台照收，比被打回划算。
 
@@ -61,6 +63,7 @@ HELL_KEYS = (
     "正确性依赖大量边界场景",
 )
 MIN_FEATURES = 2
+BUGFIX_MIN_FEATURES = 3
 MIN_HELL_FEATURES = 2
 MIN_PROOF_CHARS = 8
 
@@ -175,9 +178,22 @@ def _find(patterns: list[str], text: str) -> list[str]:
     return evidence
 
 
+def _normalize_task_type(task_type: str) -> str:
+    return re.sub(r"\s+", "", str(task_type or "")).lower()
+
+
+def required_feature_count(task_type: str) -> int:
+    """普通类型至少两项；缺陷修复（含 Bug 修复 / bugfix 别名）强制三项全备。"""
+    normalized = _normalize_task_type(task_type)
+    if normalized in {"缺陷修复", "bug修复", "bugfix"}:
+        return BUGFIX_MIN_FEATURES
+    return MIN_FEATURES
+
+
 def evaluate_prompt(text: str, task_type: str = "") -> dict:
     """题面词面兜底：三项特征的命中证据 + 是否落入平台点名过的中等模板。"""
     text = str(text or "")
+    task_type = _normalize_task_type(task_type)
     features = {
         "多模块整合": _find(INTEGRATION_PATTERNS, text),
         "关键设计取舍": _find(DESIGN_PATTERNS, text),
@@ -195,12 +211,14 @@ def evaluate_prompt(text: str, task_type: str = "") -> dict:
     positions = {"多模块整合": 0, "关键设计取舍": 1, "复杂技术关注点": 2}
     ranked = sorted((name for name, ev in features.items() if ev),
                     key=lambda name: positions[name])
+    required = required_feature_count(task_type)
     return {
         "特征": {name: ev for name, ev in features.items() if ev},
         "特征数": len(ranked),
+        "要求特征数": required,
         "中等模板": medium_template,
         "中等证据": {name: ev for name, ev in medium.items() if ev},
-        "建议档位": "困难" if len(ranked) >= MIN_FEATURES else "不达困难",
+        "建议档位": "困难" if len(ranked) >= required else "不达困难",
     }
 
 
@@ -216,7 +234,7 @@ def _collect_proofs(raw, prompt: str, keywords: dict, allowed: tuple,
     """把「特征名: 题面原句」这类申诉拆开核对。
 
     返回 (成立的特征, 其中证据够硬的, 不成立的原因)。原句必须逐字出现在题面里；
-    两项里至少要有一项能对上该特征的句式或带上两个关键词，避免随手抄两句空话就过。
+    对应项数里至少要有一项能对上该特征的句式或带上两个关键词，避免随手抄两句空话就过。
     """
     patterns = patterns or {}
     if not raw:
@@ -255,31 +273,39 @@ def _collect_proofs(raw, prompt: str, keywords: dict, allowed: tuple,
 
 
 def floor_problems(prompt: str, task_type: str = "", meta: dict | None = None) -> list[str]:
-    """G16 下限：题面要在三项特征里成立两项，否则这一条跑完也会被判废。"""
+    """G16 下限：普通类型至少两项，缺陷修复三项全备，否则这一条跑完也会被判废。"""
     meta = meta or {}
     prompt = str(prompt or "")
     verdict = evaluate_prompt(prompt, task_type)
+    required = required_feature_count(task_type)
     proofs, strong, bad = _collect_proofs(
         meta.get("难度特征"), prompt, FEATURE_KEYWORDS, FEATURE_KEYS, FEATURE_PATTERNS)
     if proofs:
-        if len(proofs) >= MIN_FEATURES and strong:
+        if len(set(proofs)) >= required and strong:
             return []
         detail = "；".join(bad[:2])
-        return [f"G16 难度下限：难度特征申诉不成立（写到 {len(proofs)} 项"
+        return [f"G16 难度下限：难度特征申诉不成立（写到 {len(set(proofs))} 项"
                 f"{'、'.join(proofs) or '无'}，够硬的 {len(strong)} 项）。"
-                f"要两项逐字来自题面的原句、且至少一项能对上该特征的句式或两个关键词"
+                f"要 {required} 项逐字来自题面的原句、且至少一项能对上该特征的句式或两个关键词"
                 f"{'：' + detail if detail else ''}"]
-    if verdict["特征数"] >= MIN_FEATURES:
+    if verdict["特征数"] >= required:
         return []
     shape = medium_shape_reasons(prompt, task_type)
     found = "、".join(verdict["特征"]) or "无"
     shape_note = f"（还落在平台判词点名过的中等形状上：{'；'.join(shape)}）" if shape else ""
+    if required == MIN_FEATURES:
+        first = f"G16 难度下限：题面只读出 {found} 这一档困难特征，凑不满两项{shape_note}。"
+    else:
+        first = (
+            "G16 难度下限：缺陷修复必须同时成立多模块整合、关键设计取舍、复杂技术关注点三项，"
+            f"题面只读出 {found}{shape_note}。"
+        )
     return [
-        f"G16 难度下限：题面只读出 {found} 这一档困难特征，凑不满两项{shape_note}。"
+        first,
         "平台 2026-09-29 的新口径下，这一档跑完会按「题目难度达不到困难」直接废弃且不可返修"
         "（cc10016 在 11:00 之后提交的 5 条全部出问题：4 条废弃 + 1 条返修）。"
         "换切入点在题面里补进真正的多模块后果或关键设计取舍；确判困难，就在 "
-        "verify/round-1.meta.json 的「难度特征」里按「特征名: 题面原句」申诉两项"
+        f"verify/round-1.meta.json 的「难度特征」里按「特征名: 题面原句」申诉{required}项"
     ]
 
 
@@ -310,15 +336,6 @@ def medium_shape_reasons(prompt: str, task_type: str = "") -> list[str]:
     if task_type in ("代码重构", "工程化", "") and merge and not (cross or design):
         reasons.append(f"跨调用点把同一段判断收拢成一份（{merge[0]}），没有架构级取舍")
     return reasons
-    found = "、".join(verdict["特征"]) or "无"
-    detail = "；".join(bad[:2])
-    suffix = f"（{detail}）" if detail else ""
-    return [
-        f"G16 难度下限：题面只读出 {verdict['特征数']} 项困难特征（{found}），"
-        f"平台要求至少 {MIN_FEATURES} 项，命中即废弃且不可返修{suffix}。"
-        "要么改题面把跨模块后果或设计取舍真正写进去，要么在 verify/round-1.meta.json 的"
-        "「难度特征」里按「特征名: 题面原句」申诉两项（原句要逐字出现在题面里）"
-    ]
 
 
 def hell_problems(level: str, prompt: str, meta: dict | None = None) -> list[str]:
