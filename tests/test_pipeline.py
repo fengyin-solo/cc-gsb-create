@@ -3410,25 +3410,21 @@ def test_process_material_feeds_the_brief(tmp_path: Path) -> None:
     assert R.process_material(facts, "A") == []
 
 
-def test_coverage_records_platform_shaped_evidence(tmp_path: Path, monkeypatch) -> None:
-    """覆盖度自查按平台口径留档：抽 WHEN/WHAT/IMPACT + process/artifact，只提示不拦。"""
+def test_coverage_uses_local_rules_without_gateway(tmp_path: Path, monkeypatch) -> None:
+    """2026-09-29：覆盖度自查走本地规则档，绝不调网关模型。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     C.write_json(parent / folder / "verify/round-1.reason.json",
                  {"结论": "A 更好", "理由": "两边都补了测试，A 的改动更小。", "依据": ["A.diff"]})
-    monkeypatch.setattr(R.C, "call_model", lambda *a, **k: {
-        "ok": True,
-        "text": '{"coverage":{"a_side":true,"b_side":true,"process":false,"artifact":true,'
-                '"analysis":"只写了产物"},"extract":{"WHEN":"","WHAT":"","IMPACT":""}}'})
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("覆盖度自查不许再调网关模型")
+
+    monkeypatch.setattr(R.C, "call_model", _boom)
     record = R.run_coverage(parent, folder)
-    assert record["判定"] == "已留档" and record["coverage"]["process"] is False
-    assert any("过程" in item for item in record["提示"])
-    assert any("IMPACT" in item for item in record["提示"])
-    # 网关不可用时明确报"跳过"，绝不拦
-    monkeypatch.setattr(R.C, "call_model",
-                        lambda *a, **k: {"ok": False, "reason": "网关不可达", "detail": ""})
-    record = R.run_coverage(parent, folder)
-    assert record["判定"] == "模型不可用" and record["提示"]
+    assert record["判定"] in ("规则档留档", "有缺口")
+    assert record["提示"], record
+    assert "网关模型只用于跑题" in record["说明"]
 
 
 def test_validate_row_requires_review(tmp_path: Path) -> None:

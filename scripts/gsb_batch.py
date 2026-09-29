@@ -274,14 +274,10 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
         ]
         if getattr(args, "auto_submit", False):
             cmd.append("--auto-submit")
-        if getattr(args, "auto_author", True):
-            cmd.append("--auto-author")
         if numbers:
             cmd += ["--range", ",".join(str(n) for n in numbers)]
         cmd.append("--auto-parallel" if getattr(args, "auto_parallel", True)
                    else "--no-auto-parallel")
-        if getattr(args, "flow_no_llm_review", False):
-            cmd.append("--no-llm-review")
         for key in SUP.BUDGET_DEFAULTS:
             value = getattr(args, key, None)
             if value:
@@ -702,12 +698,6 @@ def cmd_run(args) -> None:
                 "--flow-max-hours", str(args.flow_max_hours),
                 "--probe-timeout", str(args.probe_timeout),
             ]
-            if getattr(args, "auto_author", True):
-                argv.append("--auto-author")
-            else:
-                argv.append("--skip-author")
-            if getattr(args, "flow_no_llm_review", False):
-                argv.append("--flow-no-llm-review")
         elif getattr(args, "rolling_local", False):
             argv += [
                 "--rolling-local",
@@ -715,12 +705,6 @@ def cmd_run(args) -> None:
                 "--flow-poll-seconds", str(args.flow_poll_seconds),
                 "--flow-max-hours", str(args.flow_max_hours),
             ]
-            if getattr(args, "auto_author", True):
-                argv.append("--auto-author")
-            else:
-                argv.append("--skip-author")
-            if getattr(args, "flow_no_llm_review", False):
-                argv.append("--flow-no-llm-review")
         if getattr(args, "parallel_ceiling", 0):
             argv += ["--parallel-ceiling", str(args.parallel_ceiling)]
         if args.range:
@@ -823,11 +807,13 @@ def build_parser() -> argparse.ArgumentParser:
                        help="单个项目滚动编排的墙钟上限")
         p.add_argument("--probe-timeout", type=int, default=1800,
                        help="探路等待质检结论的秒数上限")
+        # 2026-09-29 起：网关模型只用于跑 A/B 提示词，理由与完整性由作者手写，
+        # 逐句复核固定走规则模式，这两个开关保留只为兼容旧命令行。
         p.add_argument("--flow-no-llm-review", action="store_true",
-                       help="滚动编排里的理由逐句复核退回纯规则模式")
+                       help="已废弃：逐句复核固定走规则模式")
         p.add_argument("--no-auto-author", dest="auto_author", action="store_false",
-                       default=True,
-                       help="滚动模式不自动生成理由和完整性草稿")
+                       default=False,
+                       help="已废弃：不再有自动草稿")
         if name == "run":
             p.add_argument("--execute", action="store_true")
             p.add_argument("--confirm", default="")

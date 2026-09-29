@@ -276,7 +276,8 @@ def test_auto_submit_project_uses_flow_command(tmp_path: Path) -> None:
 
     assert cmd[1] == str(B.FLOW)
     assert "--auto-submit" in cmd
-    assert "--auto-author" in cmd
+    # 2026-09-29：网关模型只用于跑题，批次也不再往下传自动草稿开关
+    assert "--auto-author" not in cmd and "--no-llm-review" not in cmd
     assert cmd[cmd.index("--submit-window") + 1] == "3"
     assert cmd[cmd.index("--parallel") + 1] == "2"
     assert cmd[cmd.index("--parallel-ceiling") + 1] == "2"

@@ -25,9 +25,10 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 为了减少生产结束后的等待，默认也可以使用
 `gsb_flow.py run`（不加 `--auto-submit`）做**本地滚动验收**：生产继续跑，已经出事实卡
 的记录同步做理由复核、完整性复核和结果落表；平台仍不会写。多项目对应
-`gsb_batch.py run --rolling-local`。滚动模式默认启用 `--auto-author`，在事实卡完成后
-用独立的验收模型生成理由与完整性草稿；它不会向 A/B 原始对话追加消息，生成结果仍要
-经过现有 `check` / `review` 闸门。需要只保留作者手写时加 `--no-auto-author`。
+`gsb_batch.py run --rolling-local`。**网关那侧模型只用于跑 A/B 提示词**：滚动模式不会
+再借那把 key 生成理由或完整性草稿，事实卡做完就报 `blocked_author`，等作者（跑 skill
+的模型）手写 `round-1.reason.json` 与 `round-1.integrity.json`，再由流程跑规则档复核。
+`--parallel` 只表示 Claude 跑题侧的并发，写稿与复核都不占这个额度。
 
 只有用户明确要「一边开展任务，一边质检，一边提交平台」时，才使用可选的滚动模式：
 `gsb_flow.py run --auto-submit`，多项目则用
@@ -203,10 +204,12 @@ python3 scripts/gsb_integrity.py check  --parent "$PARENT" --range 1-21
 # 判 Same 的还要交两份东西，缺一件写不进表、提交不出去：四角度留痕 + 独立复核
 python3 scripts/gsb_reason.py same-check  --parent "$PARENT" --range 1-21 --execute
 python3 scripts/gsb_reason.py adversarial --parent "$PARENT" --range 1-21 --execute
-# 复核说确有差异就改判重写，或 confirm-same 留人工确认；口径见 references/gsb-reason.md
+# 独立复核不再调网关模型，一律记「模型复核不可用」，Same 必须靠作者
+# confirm-same 留痕才算过；口径见 references/gsb-reason.md
 # 逐句复核：抓第一人称、核对动作、演示过程与素材外的具体对象，落 round-1.reason-review.json
 # 复核通过的记录会**当场写进结果表**（验收完一条写一条，不等整批）；不想自动写加 --no-append
-python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --llm --execute
+# （固定规则模式：网关模型只用于跑题，复核不占那把 key 的并发额度）
+python3 scripts/gsb_reason.py review --parent "$PARENT" --range 1-21 --execute
 
 # 6) 写本地结果表：按条落盘，随时可以只补几条；已经写过的编号自动跳过
 #    难度先判一次：特别复杂的判地狱，别整批一律困难
@@ -274,7 +277,6 @@ python3 scripts/gsb_flow.py run \
   --parent "$PARENT" \
   --range 1-36 \
   --parallel 4 \
-  --auto-author \
   --auto-submit \
   --submit-window 5 \
   --probe-count 10 \
@@ -284,10 +286,11 @@ python3 scripts/gsb_flow.py run \
 
 生产通道由后台 `gsb_runner.py pipeline` 负责，和原守护一样单侧推完就录屏、页面验收，
 两侧齐了再生成事实卡；编排层先挂住这个子进程，不会重复起录屏或验收。验收通道只处理
-`local_review`：绑定原始轨迹事件、跑理由逐句复核、跑完整性复核，再调用结果表校验与
-`append`。作者还没写 `round-1.reason.json` 或 `round-1.integrity.json` 时只报
-`blocked_author`，不会拿空文件硬提。每轮最多复核 `--review-window` 条（默认 10），
-让先完成的记录尽快进入提交队列，不被后面几十条长复核挡住。
+`local_review`：绑定原始轨迹事件、跑理由逐句复核（固定规则模式，不再调网关模型）、
+跑完整性复核，再调用结果表校验与 `append`。作者还没写 `round-1.reason.json` 或
+`round-1.integrity.json` 时只报 `blocked_author`，不会拿空文件硬提、也不会代写。
+每轮最多复核 `--review-window` 条（默认 10），让先完成的记录尽快进入提交队列，
+不被后面几十条长复核挡住。
 
 一条数据必须同时满足以下条件才进入提交队列：
 

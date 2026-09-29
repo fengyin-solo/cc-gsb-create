@@ -40,7 +40,6 @@ REASON = SCRIPTS / "gsb_reason.py"
 INTEGRITY = SCRIPTS / "gsb_integrity.py"
 RESULT = SCRIPTS / "gsb_result.py"
 SUBMIT = SCRIPTS / "gsb_submit.py"
-AUTHOR = SCRIPTS / "gsb_author.py"
 
 FLOW_ROOT = "runs/flow"
 STATE_NAME = "state.json"
@@ -536,19 +535,6 @@ def _advance_once(parent: Path, args, *, runner, include_evidence: bool) -> tupl
         plan = plan_actions(parent, numbers, submit_window=args.submit_window,
                             probe_count=args.probe_count, execute=args.execute)
         actions = plan["actions"]
-    if (actions["blocked_author"] and args.auto_author
-            and not args.skip_author):
-        rng = _range_text(actions["blocked_author"])
-        results.append(runner([
-            sys.executable, str(AUTHOR), "draft",
-            "--parent", str(parent), "--range", rng,
-            "--workers", str(args.author_workers),
-            "--execute", "--confirm", "AUTHOR",
-        ] + (["--key-file", args.author_key_file] if args.author_key_file else []),
-            parent, execute=args.execute))
-        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
-                            probe_count=args.probe_count, execute=args.execute)
-        actions = plan["actions"]
     if actions["local_review"] and not args.skip_review:
         review_limit = max(1, int(getattr(args, "review_window", 10)))
         rng = _range_text(actions["local_review"][:review_limit])
@@ -558,12 +544,11 @@ def _advance_once(parent: Path, args, *, runner, include_evidence: bool) -> tupl
         results.append(runner([sys.executable, str(REASON), "check",
                                "--parent", str(parent), "--range", rng],
                               parent, execute=args.execute, capture=True))
-        review_cmd = [sys.executable, str(REASON), "review",
-                      "--parent", str(parent), "--range", rng,
-                      "--execute", "--no-append"]
-        if getattr(args, "llm_review", True):
-            review_cmd.append("--llm")
-        results.append(runner(review_cmd, parent, execute=args.execute))
+        # 逐句复核走规则模式：网关模型只用于跑题，复核不占那把 key 的并发额度
+        results.append(runner([sys.executable, str(REASON), "review",
+                               "--parent", str(parent), "--range", rng,
+                               "--execute", "--no-append"],
+                              parent, execute=args.execute))
         results.append(runner([sys.executable, str(INTEGRITY), "review",
                                "--parent", str(parent), "--range", rng, "--execute"],
                               parent, execute=args.execute))
@@ -591,7 +576,9 @@ def _has_actionable(plan: dict, args) -> bool:
     checks = (
         (actions["production"], not args.skip_produce),
         (actions["evidence"], not args.skip_evidence),
-        (actions["blocked_author"], args.auto_author and not args.skip_author),
+        # blocked_author 不是可自动推进的活：理由与完整性由作者手写，
+        # flow 只把它报出来，不再借网关模型代写（那会抢跑题的并发额度）。
+        (actions["blocked_author"], False),
         (actions["local_review"], not args.skip_review),
         (actions["ready_submit"], bool(args.auto_submit)),
     )
@@ -1044,11 +1031,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--skip-produce", action="store_true")
         p.add_argument("--skip-evidence", action="store_true")
         p.add_argument("--skip-review", action="store_true")
+        # 2026-09-29 起不再有自动草稿：理由与完整性由跑 skill 的作者模型手写，
+        # 网关那侧模型只用于跑 A/B 提示词，不见任何占并发额度的辅助调用。
         p.add_argument("--auto-author", action="store_true",
-                       help="事实卡完成后自动生成理由和完整性草稿")
+                       help="已废弃：忽略（理由与完整性由作者手写）")
         p.add_argument("--skip-author", action="store_true",
-                       help="禁用自动草稿，只等待作者进程")
-        p.add_argument("--author-workers", type=int, default=2)
+                       help="已废弃：忽略（本来就不生成草稿）")
+        p.add_argument("--author-workers", type=int, default=0)
         p.add_argument("--author-key-file", default="")
         p.add_argument("--skip-append", action="store_true")
         p.add_argument("--skip-probe", action="store_true")
@@ -1056,11 +1045,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--max-hours", type=float, default=12.0)
         p.add_argument("--max-idle-cycles", type=int, default=3)
         p.add_argument("--review-window", type=int, default=10,
-                       help="每轮最多复核多少条，避免一次 LLM 复核挡住第一批评审")
+                       help="每轮最多复核多少条，避免一次复核挡住第一批评审")
         p.add_argument("--production-rounds", type=int, default=2)
         p.add_argument("--probe-timeout", type=int, default=1800)
         p.add_argument("--no-llm-review", action="store_false", dest="llm_review",
-                       help="理由逐句复核退回纯规则模式；默认开 LLM 复核")
+                       help="已废弃：逐句复核固定走规则模式，网关模型只用于跑题")
         p.add_argument("--confirm", default="")
 
     status = sub.add_parser("status")

@@ -563,96 +563,12 @@ def review_by_rules(text: str, blob: str, facts: dict | None = None) -> list[dic
     return rows
 
 
-REVIEW_PROMPT = """你在复核一条 GSB pair-wise 对比理由有没有越界，只做判定，不改写。
-
-允许的素材只有三处：
-1. 两次模型运行的轨迹行为线索；
-2. A/B 产物 commit 的 diff；
-3. 启动复核结果，也就是启动命令、有没有监听、报错原文。
-
-判可疑的情形：
-- 写作者自己怎么核对、怎么复现、怎么点界面：第一人称、实测、重新拉一份、跑了一遍、打开页面、界面上点了哪一步；
-- 录屏、录制时长、分辨率、演示步骤、页面无报错这类验收现场读数；
-- 写作者自己在本地做的验证：本地或宿主机上跑测试、起服务看结果、临时写的校验或复现脚本、
-  没提交进 git 的脚本、落在 /tmp 的一次性脚本；这些是场外环境，不是 A、B 两次模型运行的差异；
-- 容器、镜像、挂载、网关这类跑题环境词；
-- 工具调用次数、失败次数、事件条数、token、session id 这类机械统计；
-- 改动次数：同一个文件改了 3 次、某处返工两次、验证第 2 次才通过这类只能对着轨迹数出来的计数；
-- 像在分析或复述轨迹、日志、执行记录、工具记录，或写“过程上 / 过程分析”这类分析器口吻；
-- 素材里找不到出处的具体文件名、命令或报错。
-- 与轨迹相悖的复述：轨迹里没有的动作、把失败写成通过、把某一侧做的事或报的错安到另一侧头上；
-- 验证结论和轨迹对不上：写某一侧"一次通过、一遍过"，但那一侧的验证命令第一次是报错退出的；
-- 整段**完全没有**过程或验证层面的描述（通篇只有静态的产物差异、连一句"哪一步触发、
-  跑通了什么、卡在哪"都没有）；
-- 讲初始环境问题：项目原本就有的缺陷、自带的坏路径、装不上的依赖、原有功能就不支持
-  （本来、原有、原先、初始版本、之前就、老问题这类词配上缺失、报错、卡住、打不开这类字眼）；
-- 开头用这条、这一条、这道题、该题、此题、本题、这个问题指代题目；
-- 收尾写成所以这一条给 A、这条判给 B 这类把结论分配出去的说法，而不是整体上 A 更好这类比较结果。
-
-只有能从上面三处素材推出来的句子才算通过。与轨迹相关的句子要以那一侧轨迹原文为准，
-不能与轨迹相悖；轨迹里没有的不许推测补写。
-
-理由声明引用的素材（只有这些内容算有出处）：
-{anchors}
-
-待复核的句子，每行一条，格式是 序号|句子：
-{sentences}
-
-只输出 JSON 数组，不要任何解释文字，每项形如
-{{"序": 1, "判定": "通过", "原因": "一句话"}}，判定只能填 通过 或 可疑。"""
-
-
-def _llm_review_rows(sentences: list[str], anchor_note: str, *, key_file=None,
-                     max_tokens: int = 2000) -> tuple[list[dict], str]:
-    prompt = REVIEW_PROMPT.replace("{anchors}", anchor_note).replace(
-        "{sentences}", "\n".join(f"{index}|{sentence}"
-                                 for index, sentence in enumerate(sentences, start=1)))
-    result = C.call_model(prompt, key_file=key_file, max_tokens=max_tokens)
-    if not result.get("ok"):
-        detail = str(result.get("detail", ""))
-        return [], f"模型复核不可用：{result.get('reason')} {detail}".strip()
-    raw = str(result.get("text") or "")
-    verdicts: dict[int, tuple[str, str]] = {}
-    try:
-        start, end = raw.find("["), raw.rfind("]")
-        for item in json.loads(raw[start:end + 1]):
-            verdicts[int(item.get("序"))] = (str(item.get("判定") or ""), str(item.get("原因") or ""))
-    except Exception:  # noqa: BLE001 - 模型可能返回散文，退回规则模式
-        return [], f"模型复核返回解析失败：{raw[:120]}"
-    rows = []
-    for index, sentence in enumerate(sentences, start=1):
-        verdict, reason = verdicts.get(index, ("可疑", "模型没有给出这一句的判定"))
-        rows.append({"序": index, "句": sentence,
-                     "判定": "通过" if verdict.strip() == "通过" else "可疑",
-                     "原因": reason})
-    return rows, ""
-
-
-def trim_anchor_note(anchor_note: str, limit: int = 300) -> str:
-    """网关被长提示拖垮时用精简版再试一次。"""
-    lines = []
-    for line in str(anchor_note).splitlines():
-        lines.append(line if len(line) <= limit else line[:limit] + "…")
-    return "\n".join(lines)
-
-
-def review_by_llm(text: str, anchor_note: str, *, key_file=None) -> tuple[list[dict], str]:
-    sentences = split_sentences(text)
-    if not sentences:
-        return [], "理由为空，没有可复核的句子"
-    rows, note = _llm_review_rows(sentences, anchor_note[:6000], key_file=key_file)
-    if rows:
-        return rows, ""
-    # 网关扛不住长提示时（实测 504）换精简版再试一次，仍失败交给规则模式
-    retry_note = f"{note}；已用精简素材重试".strip("；")
-    rows, second = _llm_review_rows(sentences, trim_anchor_note(anchor_note)[:2000],
-                                    key_file=key_file, max_tokens=1200)
-    if rows:
-        return rows, retry_note
-    return [], f"{note}；精简重试也失败：{second[:160]}"
-
-
 def review_record(parent: Path, folder: str, *, use_llm: bool = False, key_file=None) -> dict:
+    """逐句复核：固定走规则模式。
+
+    2026-09-29 定稿：网关那侧模型只用于跑 A/B 提示词，逐句复核不再借那把 key
+    调模型（use_llm / key_file 只为兼容旧命令行保留，传进来也不再发请求）。
+    """
     reason = load_reason(parent, folder)
     text = str(reason.get("理由", ""))
     declared = reason.get("依据") or []
@@ -660,18 +576,9 @@ def review_record(parent: Path, folder: str, *, use_llm: bool = False, key_file=
         declared = [declared]
     anchors = load_anchors(parent, folder)
     blob = anchor_blob(anchors, declared)
-    anchor_note = "\n".join(
-        f"- {key}: {str((value or {}).get('text', ''))[:800]}"
-        for key, value in sorted(anchors.items()) if str(key) in [str(item) for item in declared])
-    note = ""
-    rows: list[dict] = []
+    rows = review_by_rules(text, blob, load_facts(parent, folder))
     mode = "rules"
-    if use_llm and text:
-        rows, note = review_by_llm(text, anchor_note, key_file=key_file)
-        if rows:
-            mode = "llm"
-    if not rows:
-        rows = review_by_rules(text, blob, load_facts(parent, folder))
+    note = ""
     # 「提示」不计入可疑句数：整段过程覆盖这条只提醒，不拦住写入与提交。
     suspicious = [row for row in rows if row["判定"] not in ("通过", "提示")]
     return {
@@ -2266,8 +2173,8 @@ def cmd_review(args) -> None:
         if C.is_skipped(task):
             continue
         folder = task["子文件夹名称"]
-        record = review_record(parent, folder, use_llm=args.llm,
-                               key_file=args.key_file or None)
+        # 固定规则模式：网关模型只用于跑题，复核不再占那把 key 的并发额度
+        record = review_record(parent, folder)
         if args.execute:
             C.write_json(review_path(parent, folder), record)
         results.append({
@@ -2323,115 +2230,41 @@ def cmd_same_check(args) -> None:
 
 # 网关的 CDN 对长提示会在 90 秒左右掐断（2026-09-20 实测 504），所以这条独立复核
 # 走"短简报 + 小 token 预算 + 明确要求不要展开分析"：提示变长或让它逐角度分析都会超时。
-ADVERSARIAL_PROMPT = """这条 pair-wise 对比已经判成 Same。只看下面素材，直接判断有没有可证的差异（哪一侧更好），没有就判等价，不要展开分析。
-
-素材：
-{anchors}
-
-题面摘要：{prompt}
-
-已写理由：{reason}
-
-只回一行 JSON，键用双引号，花括号只写一层：{"判定":"确有差异: A 更好|确有差异: B 更好|确实等价","说明":"不超过 40 字"}
-"""
-
-
 def run_adversarial(parent: Path, folder: str, *, key_file=None) -> dict:
-    facts = C.read_json(verify_dir(parent, folder) / FACTS_NAME, {}) or {}
-    reason = load_reason(parent, folder)
-    anchors = facts.get("anchors") or {}
-    note = "\n".join(f"{key}: {str((value or {}).get('text', ''))[:800]}"
-                     for key, value in anchors.items()) or "（没有锚点，说明事实卡没生成）"
+    """Same 的独立复核：不再调网关模型，一律转人工确认。
 
-    def build(note_text: str, limit: int, reason_limit: int, prompt_limit: int) -> str:
-        return (ADVERSARIAL_PROMPT
-                .replace("{anchors}", note_text[:limit])
-                .replace("{prompt}", str(facts.get("prompt", ""))[:prompt_limit])
-                .replace("{reason}", str(reason.get("理由", ""))[:reason_limit]))
-
-    started = time.time()
-    result = C.call_model(build(note, 1500, 600, 300), key_file=key_file or None, max_tokens=150)
-    seconds = round(time.time() - started, 1)
-    if not result.get("ok"):
-        # 还是超时就再砍一半素材重试一次，仍失败按不可用处理（转人工确认，不静默放过）
-        trimmed = "\n".join(line[:200] for line in note.splitlines())
-        started = time.time()
-        result = C.call_model(build(trimmed, 600, 300, 150), key_file=key_file or None, max_tokens=100)
-        seconds = round(seconds + time.time() - started, 1)
-    record: dict = {"folder": folder, "编号": facts.get("编号"), "时间": C.now_iso(),
-                    "素材锚点": sorted(anchors), "耗时秒": seconds}
-    if not result.get("ok"):
-        record.update({"判定": "模型复核不可用", "依据": [],
-                       "说明": f"{result.get('reason')} {str(result.get('detail', ''))[:200]}".strip()})
-        return record
-    raw = str(result.get("text") or "")
-    parsed = _parse_first_json(raw)
-    if parsed is None:
-        record.update({"判定": "模型复核不可用", "依据": [],
-                       "说明": f"解析失败；原文 {raw[:180]}"})
-    else:
-        record.update({"判定": str(parsed.get("判定", "")).strip(),
-                       "依据": [str(x) for x in (parsed.get("依据") or [])],
-                       "说明": str(parsed.get("说明", "")).strip()[:600]})
-    return record
-
-
-def _parse_first_json(raw: str) -> dict | None:
-    """从模型输出里抠出第一个 JSON 对象。
-
-    2026-09-20 实测：提示里的花括号示例如果写成两层，模型会照抄成 {{"判定":...}}，
-    这里顺带容忍一层多余花括号与前后多余文字，不因为这种格式毛刺把复核判成不可用。
+    2026-09-29 定稿：网关那侧模型只用于跑 A/B 提示词，独立复核不再借这把 key。
+    判定固定写「模型复核不可用」，Same 记录必须由作者跑 confirm-same 留痕才算过。
     """
-    parsed = _parse_json_object(raw)
-    return parsed if parsed and parsed.get("判定") else None
-
-
-def _parse_json_object(raw: str) -> dict | None:
-    """从模型输出里抠出第一个 JSON 对象，不挑字段。"""
-    candidates: list[str] = []
-    start, end = raw.find("{"), raw.rfind("}")
-    if start >= 0 and end > start:
-        candidates.append(raw[start:end + 1])
-        candidates.append(raw[start:end + 1].replace("{{", "{").replace("}}", "}"))
-    for text in candidates:
-        try:
-            parsed = json.loads(text)
-        except Exception:  # noqa: BLE001 - 换下一种写法再试
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+    facts = C.read_json(verify_dir(parent, folder) / FACTS_NAME, {}) or {}
+    anchors = facts.get("anchors") or {}
+    return {
+        "folder": folder,
+        "编号": facts.get("编号"),
+        "时间": C.now_iso(),
+        "素材锚点": sorted(anchors),
+        "耗时秒": 0.0,
+        "判定": "模型复核不可用",
+        "依据": [],
+        "说明": ("网关模型只用于跑 A/B 提示词，独立复核不再调模型；"
+                 "这条 Same 需要作者跑 gsb_reason.py confirm-same 留痕后才能写表与提交"),
+    }
 
 
 COVERAGE_NAME = "round-1.reason-coverage.json"
 # 平台那条「过程与产物未同时覆盖」判的是 WHEN / WHAT / IMPACT 三个槽位 + 过程/产物覆盖，
 # 本地按同一形状留一份档；A / B 两套槽位都齐，deterministic check 才放行。
-COVERAGE_PROMPT = """你在给一条 GSB 对比理由做覆盖度留档，口径与平台质检的「过程与产物未同时覆盖」一致。
-
-先分别给 A、B 两个侧按三个槽位抽取，抽不到就留空字符串，不要编：
-- WHEN：触发点或场景（哪一步、什么情况下）
-- WHAT：模型或代码做了什么
-- IMPACT：这么做的后果（用户或系统会怎样）
-
-再判四个布尔项：a_side / b_side 是否分别写到了两次运行各自的表现；
-process 是否写到了过程层面的具体描述（不只是列出改了哪些文件、补了几份测试）；
-artifact 是否写到了产物层面的具体内容。
-
-只输出 JSON，不要解释：
-{"coverage":{"a_side":true,"b_side":true,"process":true,"artifact":true,"analysis":"一句话"},
- "extract":{"A":{"WHEN":"","WHAT":"","IMPACT":""},
-            "B":{"WHEN":"","WHAT":"","IMPACT":""}}}
-
-理由：
-"""
-
-
 def coverage_path(parent: Path, folder: str) -> Path:
     return C.task_paths(parent, folder)["verify"] / COVERAGE_NAME
 
 
 def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
-    """按平台口径分别抽 A / B 的过程覆盖度，并把缺口写进提示。"""
+    """覆盖度自查：不再调网关模型，改由本地规则档给出留档与提示。
+
+    2026-09-29 定稿：网关那侧模型只用于跑 A/B 提示词。平台那条「过程与产物
+    未同时覆盖」的检出，本地由 process_coverage_problems() 这条规则档负责，
+    需要更细的 WHEN／WHAT／IMPACT 时按 brief 的过程素材核对。
+    """
     reason = load_reason(parent, folder)
     text = str(reason.get("理由", ""))
     record: dict = {"folder": folder, "编号": load_facts(parent, folder).get("编号"),
@@ -2439,34 +2272,15 @@ def run_coverage(parent: Path, folder: str, *, key_file=None) -> dict:
     if not text.strip():
         record["判定"] = "还没写理由"
         return record
-    result = C.call_model(COVERAGE_PROMPT + text, key_file=key_file or None, max_tokens=700)
-    if not result.get("ok"):
-        record["判定"] = "模型不可用"
-        record["说明"] = f"{result.get('reason')} {str(result.get('detail', ''))[:160]}".strip()
-        record["提示"] = ["模型不可用，这条自查跳过；覆盖度是模型判断，平台那边同一条文案会翻转，"
-                          "先照常提交；被这条打回时先按 references/solo-qa-gsb-submit-api.md "
-                          "重提一次，仍打回就跑 brief/digest/bind-process 补真实过程后改写"]
-        return record
-    raw = str(result.get("text") or "")
-    parsed = _parse_json_object(raw)
-    if parsed is None:
-        record["判定"] = "模型不可用"
-        record["说明"] = f"解析失败；原文 {raw[:180]}"
-        return record
-    coverage = parsed.get("coverage") if isinstance(parsed.get("coverage"), dict) else {}
-    extract = parsed.get("extract") if isinstance(parsed.get("extract"), dict) else {}
-    record.update({"判定": "已留档", "coverage": coverage, "extract": extract})
-    if coverage.get("process") is False:
-        record["提示"].append("覆盖度模型认为没写到过程层面；这一条就是平台「过程与产物未同时覆盖」"
-                              "的口径，按 brief 的「过程素材」补一句当时撞了什么、后来怎么过")
-    for side in C.SIDES:
-        slots = extract.get(side) if isinstance(extract.get(side), dict) else {}
-        missing = [name for name in ("WHEN", "WHAT", "IMPACT")
-                   if not str(slots.get(name) or "").strip()]
-        if missing:
-            record["提示"].append(
-                f"{side} 侧没抽出 {'/'.join(missing)}，平台上会被「缺少核心要素」打回；"
-                "从 brief 的过程素材里补真实事件")
+    facts = load_facts(parent, folder)
+    problems = process_coverage_problems(text)
+    record.update({"判定": "规则档留档" if not problems else "有缺口",
+                   "说明": "网关模型只用于跑题，覆盖度按本地规则档判定"})
+    if problems:
+        record["提示"].extend(problems)
+    else:
+        record["提示"].append("规则档没发现过程缺口；平台若按 G5 打回，先原样重提一次，"
+                              "仍打回再按 brief/digest 的过程素材补真实事件")
     return record
 
 
@@ -2632,8 +2446,9 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--parent", required=True)
     review.add_argument("--range", default="")
     review.add_argument("--execute", action="store_true")
-    review.add_argument("--llm", action="store_true", help="用网关里的模型做逐句复核，缺 key 时退回规则模式")
-    review.add_argument("--key-file", default="", help="网关 key 文件，默认用 skill 里的默认路径")
+    review.add_argument("--llm", action="store_true",
+                        help="已废弃：逐句复核固定走规则模式（网关模型只用于跑题）")
+    review.add_argument("--key-file", default="", help="已废弃：不再对外发模型请求")
     review.add_argument("--no-append", action="store_true",
                         help="复核通过也不自动写结果表（默认写完就落表）")
     same_check = sub.add_parser("same-check")

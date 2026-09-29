@@ -1079,6 +1079,11 @@ def release_lock(path: Path) -> None:
 # 这个默认值只在镜像还没拉下来、inspect 不到 env 时兜底。
 DEFAULT_GATEWAY_URL = "https://llm2.jzxhnh.com"
 
+# 2026-09-29 定稿：网关那侧模型（同一把 key、同一个并发上限）只用于跑 A/B 提示词。
+# 理由与完整性描述由跑 skill 的作者模型手写，逐句复核/覆盖度/独立复核走规则模式或人工确认，
+# 不许再借这把 key 调模型——那既抢跑题的并发额度，也让辅助判定和业务模型互相限流。
+AUX_MODEL_ENABLED = False
+
 
 def read_key_file(path: Path) -> str:
     for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -1228,13 +1233,21 @@ _rate_limit_from_body = rate_limit_from_text
 
 def call_model(prompt: str, *, key_file: Path | str | None = None, model: str = "auto_model/urm",
                max_tokens: int = 2000, timeout: int = 180) -> dict:
-    """问一次网关里的模型，只给本地复核这类辅助判断用。
+    """问一次网关里的模型；**默认关闭**，只留给排查用。
 
-    GSB 理由仍然由跑 skill 的模型自己写，这里只做逐句判定，所以失败一律返回
-    ok=False 让调用方退回规则模式，不抛异常、不重试。
+    网关那侧模型只用于跑 A/B 提示词：同一把 key 的并发额度是给跑题用的，
+    辅助判定（写理由、逐句复核、覆盖度、独立复核）一律由跑 skill 的作者模型
+    手写 + 规则闸门完成，不许再占跑题的额度。真要临时排查，把
+    `AUX_MODEL_ENABLED` 改回 True 再调用；调用方一律按 ok=False 退回规则模式，
+    不抛异常、不重试。
     """
     import urllib.error
     import urllib.request
+
+    if not AUX_MODEL_ENABLED:
+        return {"ok": False,
+                "reason": "网关模型只用于跑题（A/B 提示词），辅助判定已停用",
+                "detail": "理由与完整性由作者手写，闸门走规则模式"}
 
     path = Path(key_file).expanduser() if key_file else Path(DEFAULT_KEY_FILE).expanduser()
     if not path.exists():

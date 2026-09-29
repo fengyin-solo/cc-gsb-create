@@ -49,21 +49,24 @@ flow 不并起第二份录屏或事实卡，只在主循环中轮询生产进度
 ```text
 gsb_reason.py bind-process --execute
 gsb_reason.py check
-gsb_reason.py review --llm --execute --no-append
+gsb_reason.py review --execute --no-append
 gsb_integrity.py review --execute
 gsb_integrity.py check
 gsb_result.py append --execute --confirm APPEND
 ```
 
 `round-1.reason.json` 或 `round-1.integrity.json` 缺失时阶段是 `blocked_author`，
-自动复核不会运行。逐句复核文件只是自动产物，缺失不会把人工作品误判成“作者没写”。
+由作者（跑 skill 的模型）写好后流程才继续；flow 不会代写。逐句复核固定走规则模式，
+复核文件只是自动产物，缺失不会把人工作品误判成“作者没写”。
 `round-1.meta.json` 是可选的难度 / profile 覆盖项，不是作者必填文件。每轮最多从
 `local_review` 里取 `--review-window` 条（默认 10），避免一次长复核挡住第一批评审。
 
-滚动模式默认启用 `--auto-author`。事实卡生成后，`gsb_author.py draft` 会用一个独立的
-验收模型分别生成 `round-1.reason.json` 与 `round-1.integrity.json` 草稿，再交回
-`check` / `review` 做严格复核。该模型调用不进入 A/B 的 Claude 会话，也不会追加用户消息；
-只在源文件缺失时写入，已有作者稿件不会被覆盖。需要完全手写时用 `--no-auto-author`。
+**网关那侧模型只用于跑 A/B 提示词**（2026-09-29 定稿）：同一把 key 的并发额度是给跑题
+用的，写理由、写完整性、逐句复核、覆盖度自查、Same 独立复核一律不再调它。
+事实卡做完就报 `blocked_author`，等作者手写 `round-1.reason.json` 与
+`round-1.integrity.json`，再跑规则档的 `bind-process` / `check` / `review` / 完整性复核。
+`--parallel` 只表示 Claude 跑题侧的并发；`--auto-author`、`--no-auto-author`、
+`--no-llm-review` 这些旧开关保留只为兼容命令行，传了也不再有任何模型调用。
 
 ### 提交
 
@@ -102,7 +105,7 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 |---|---|---|
 | `production` | 至少一侧还没 push | 后台 pipeline |
 | `evidence` | 两侧已 push，缺录屏/验收/事实卡 | recorder + facts + acceptance |
-| `blocked_author` | 缺理由或完整性源文件 | 报作者处理 |
+| `blocked_author` | 缺理由或完整性源文件 | 报作者处理（不代写、不调网关模型） |
 | `local_review` | 复核文件缺失或还有可疑句 | 自动复查，可疑时等作者改 |
 | `ready_submit` | 本地闸门全过，还没建单 | 结果落表后进入窗口 |
 | `submit_queued` | 已记入本地提交队列 | 等 preview 或窗口 |
@@ -120,6 +123,8 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 - 录屏失败：保留失败 attempt，修好环境后重跑 `flow resume`。
 - 理由或完整性可疑：先自动复核；复核仍报可疑时留在 `local_review`，由作者按
   `brief` / `digest` 改写，不能绕过。
+- Same 的独立复核：不再调网关模型，一律记「模型复核不可用」，由作者跑
+  `confirm-same` 留痕才算过。
 - 平台可返修：`flow repair` 调用底层 `fix`，仍受平台账号锁和预览闸门约束。
 - 平台不可返修：`abandoned`，不发 PUT；需要换题或重新生产。
 - flow 锁残留：`flow recover --execute` 只在 pid 确实死后删除锁，并清理残留容器。

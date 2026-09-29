@@ -1,5 +1,22 @@
 # 变更记录
 
+## 2026-09-29 网关那侧模型只用于跑题：删掉自动草稿与模型复核
+
+- **口径定稿**：网关（同一把 key、同一个 `max_parallel_requests`）那侧模型**只用于跑
+  A/B 提示词**。理由与完整性描述由跑 skill 的作者模型手写，逐句复核、覆盖度自查与
+  Same 独立复核都改走规则模式或人工确认。
+- 删除 `gsb_author.py`：不再有"事实卡完成后自动生成理由/完整性草稿"这条路，
+  `blocked_author` 只报给作者，flow 不代写、也不占跑题的并发额度。
+- `gsb_common.call_model` 默认关闭（`AUX_MODEL_ENABLED = False`），任何辅助调用一律
+  返回 `ok=False`；真要排查得显式改回 True，调用方仍按规则模式兜底。
+- `gsb_reason.py`：`review` 固定规则模式（`--llm`、`--key-file` 保留但不再发请求）；
+  `adversarial` 不再调模型，统一记「模型复核不可用」，Same 必须由作者
+  `confirm-same` 留痕；`coverage` 改由本地规则档给出留档与提示。
+- `gsb_flow.py` / `gsb_batch.py`：去掉自动草稿与 LLM 复核的开关透传
+  （`--auto-author`、`--no-auto-author`、`--no-llm-review` 保留只为兼容旧命令行）。
+- **`--parallel` 的语义**：只表示 Claude 跑题侧的并发；同一把 key 的额度不再被写稿、
+  复核这类辅助调用分走。缺省值仍按 `gsb_common.DEFAULT_PARALLEL`（当前 4）走。
+
 ## 2026-09-28 单 Key 并发上限调整为 4
 
 - `gsb_common.DEFAULT_PARALLEL`、`gsb_runner.AUTO_PARALLEL_CEILING` 与
