@@ -1427,33 +1427,16 @@ def _side_units(tasks: list[dict], sides: tuple[str, ...]) -> list[tuple[dict, s
     return [(task, side) for task in tasks for side in sides]
 
 
-TASK_PRIORITY_WEIGHTS = {
-    "工程化": 5,
-    "代码重构": 4,
-    "重构": 4,
-    "功能迭代": 3,
-    "Feature迭代": 3,
-    "feature迭代": 3,
-    "缺陷修复": 2,
-    "Bug修复": 2,
-    "代码生成": 1,
-}
-
-
-def task_priority(task: dict) -> tuple[int, int, int]:
-    """长任务优先：类型先分级，再用提示词长度和编号保持稳定顺序。"""
-    task_type = str(task.get("任务类型") or "").strip()
-    weight = TASK_PRIORITY_WEIGHTS.get(task_type, 2)
-    prompt_len = len(str(task.get("提示词") or ""))
+def task_number_sort_key(task: dict) -> tuple[int, int]:
+    """按编号升序调度；编号缺失或非法时放到末尾，并保持原相对顺序。"""
     try:
-        number = int(task.get("编号") or 0)
+        return 0, int(task.get("编号"))
     except (TypeError, ValueError):
-        number = 0
-    return weight, prompt_len, -number
+        return 1, 0
 
 
 def ordered_tasks(tasks: list[dict]) -> list[dict]:
-    return sorted(tasks, key=task_priority, reverse=True)
+    return sorted(tasks, key=task_number_sort_key)
 
 
 def _q(text: str) -> str:

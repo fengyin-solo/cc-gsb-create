@@ -2390,7 +2390,7 @@ def test_retry_goes_to_queue_tail(tmp_path: Path, monkeypatch) -> None:
     assert batch["deferred"] == {}
 
 
-def test_long_task_types_start_first() -> None:
+def test_tasks_start_in_number_order() -> None:
     tasks = [
         {"编号": 1, "任务类型": "代码生成", "提示词": "x" * 100},
         {"编号": 2, "任务类型": "缺陷修复", "提示词": "x" * 10},
@@ -2398,7 +2398,7 @@ def test_long_task_types_start_first() -> None:
         {"编号": 4, "任务类型": "代码重构", "提示词": "x" * 200},
     ]
 
-    assert [task["编号"] for task in RUN.ordered_tasks(tasks)] == [3, 4, 2, 1]
+    assert [task["编号"] for task in RUN.ordered_tasks(tasks)] == [1, 2, 3, 4]
 
 
 def test_batch_budget_defers_unstarted(tmp_path: Path, monkeypatch) -> None:

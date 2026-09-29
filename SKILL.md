@@ -239,7 +239,7 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 `pipeline` 与 `run` 会跳过状态已经是 `pushed` 的两侧，要重跑就加 `--rerun`
 （它先归档旧证据，再重新铺工作区）。
 
-调度器会按任务类型的预期耗时把长任务排在前面，先占住长尾；A、B 两个录屏 worker
+调度器按编号升序开展任务，不再按任务类型把长任务提前；A、B 两个录屏 worker
 并行处理各自侧，同一侧仍然串行，不会抢端口。网关连续重试时保持当前 Claude 进程
 等待恢复，不再销毁容器后从头跑。
 
