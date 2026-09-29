@@ -2669,6 +2669,7 @@ def cmd_run(args) -> None:
             continue
         units.append((task, side))
     if not args.execute:
+        thin = difficulty_floor_problems(parent, tasks)
         C.print_json({"parent": str(parent), "dry_run": True, "units": len(units),
                       "parallel": args.parallel, "post": args.post,
                       "downstream": bool(getattr(args, "downstream", False)
@@ -2679,7 +2680,10 @@ def cmd_run(args) -> None:
                       "side_budget_minutes": args.side_budget_minutes,
                       "batch_budget_minutes": args.batch_budget_minutes,
                       "plan": [unit_key(t, s) for t, s in units],
-                      "already_pushed": already})
+                      "already_pushed": already,
+                      # 跑之前就能看到哪些题面会被平台按 G16 判废（真跑时会直接拦停）
+                      "难度不达困难": [{"编号": item["编号"], "folder": item["folder"]}
+                                       for item in thin]})
         return
     if not units:
         C.print_json({"parent": str(parent), "units": 0, "already_pushed": already,
