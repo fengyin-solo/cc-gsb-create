@@ -73,11 +73,17 @@ PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 �
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
 AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
 AUTO_RAMP_COOLDOWN_SECONDS = 900         # 升档后至少稳定这么久才允许继续升
-AUTO_PARALLEL_CEILING = 4                # 单 Key 稳定档最多 4，不再向上探
-# 默认并发与硬上限都统一为 4：口径与依据在 gsb_common.DEFAULT_PARALLEL。
-# 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
+AUTO_PARALLEL_CEILING = 5                # 单 Key 稳定档最多 5，保留 1 路防抖
+# 账号级 max_parallel_requests=6；整机留 1 路余量后按 5 收口。
+# A 侧先撞 TPM/504，B 侧更稳：分侧上限固定为 A=2、B=3。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
-GATEWAY_CONCURRENCY_CEILING = 4
+GATEWAY_CONCURRENCY_CEILING = 5
+SIDE_PARALLEL_CEILINGS = {"A": 2, "B": 3}
+GLOBAL_THROTTLE_SOURCE_MARKERS = (
+    "max_parallel_requests", "5xx_error_status", "502", "503", "504",
+    "probe_", "infra|",
+)
+# 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
 GATEWAY_SIGNAL_GRACE_SECONDS = 180       # 最近有重试/限流信号时，不判真实 stalled
 GATEWAY_WAIT_MAX_SECONDS = 30 * 60       # 单次限流等待上限，保持进程现场不从头重跑
 GATEWAY_WAIT_TOTAL_MAX_SECONDS = 45 * 60 # 单次尝试累计等待上限，避免反复恢复卡死
@@ -464,22 +470,45 @@ class ClaudeSlots:
     2026-09-19 实测：旧实现用 `len(running) < parallel` 控制并发，而一个 future
     从铺工作区一路做到推送，收轨迹与推送（单次最慢 108 分钟、累计 7 小时）也占着
     模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
+
+    2026-09-29 再补一层 A / B 分模型额度：账号级 `max_parallel_requests=6`，但
+    A=auto_model/urm 先撞 TPM/504，B=ark/urm-03 更稳，所以不能只用一个总数池。
+    分侧槽位同样落在整机共享目录，多个项目并跑时也不会各自把 A 侧撑满。
     """
 
     def __init__(self, limit: int, *, lease_dir: Path | None = None,
-                 label: str = "") -> None:
+                 label: str = "", side_limits: dict[str, int] | None = None,
+                 side_limit_getter=None) -> None:
         self.limit = max(1, int(limit))
         self.lease_dir = Path(lease_dir) if lease_dir else None
         self.label = label or f"pid-{os.getpid()}"
         self._sem = threading.Semaphore(self.limit)
         self._lock = threading.Lock()
         self._in_use = 0
-        self._leases: list[MachineLease] = []
+        self._side_in_use: dict[str, int] = {side: 0 for side in C.SIDES}
+        self._side_limits = {
+            side: max(1, int((side_limits or {}).get(side) or self.limit))
+            for side in C.SIDES
+        }
+        self._side_limit_getter = side_limit_getter
+        self._leases: list[tuple[str | None, MachineLease | None, MachineLease | None]] = []
 
     @property
     def in_use(self) -> int:
         with self._lock:
             return self._in_use
+
+    def side_in_use(self, side: str) -> int:
+        with self._lock:
+            return int(self._side_in_use.get(side, 0))
+
+    def side_limit(self, side: str) -> int:
+        if callable(self._side_limit_getter):
+            try:
+                return max(1, int(self._side_limit_getter(side)))
+            except Exception:  # noqa: BLE001 - getter 只影响调度提示，不能拖垮模型
+                pass
+        return max(1, int(self._side_limits.get(side) or self.limit))
 
     def try_acquire(self, *, machine_limit: int | None = None) -> bool:
         """非阻塞拿一个槽位；拿不到就返回 False，让调度去跑别的侧。
@@ -487,30 +516,73 @@ class ClaudeSlots:
         `machine_limit` 是整机共享额度：拿到进程内槽位之后还要在共享目录里占一个
         真正的整机槽位，占不到就说明别的批次已经用满了，这一侧先不起。
         """
+        return self.acquire_status(machine_limit=machine_limit)[0] == "ok"
+
+    def acquire_status(self, *, side: str | None = None,
+                       side_limit: int | None = None,
+                       machine_limit: int | None = None) -> tuple[str, str]:
+        """拿模型槽位并返回失败范围：`ok` / `side_full` / `global_full`。
+
+        调度器据此区分“只是 A 满了，可以让 B 先跑”和“整机额度满了，谁都别起”。
+        """
         if not self._sem.acquire(blocking=False):
-            return False
-        lease = None
-        if self.lease_dir is not None:
-            lease = MachineLease(self.lease_dir, self.label)
-            if not lease.try_take(machine_limit or self.limit):
+            return "global_full", "进程内总额度已满"
+        side = side if side in C.SIDES else None
+        side_limit = max(1, int(side_limit or self.side_limit(side or "A")))
+        with self._lock:
+            side_used = int(self._side_in_use.get(side or "", 0))
+            if side and side_used >= side_limit:
                 self._sem.release()
-                return False
+                return "side_full", f"{side} 侧并发已达到 {side_limit}"
+            if side:
+                self._side_in_use[side] = side_used + 1
+        side_lease = None
+        global_lease = None
+        if self.lease_dir is not None:
+            if side:
+                side_lease = MachineLease(
+                    self.lease_dir / f"side-{side.lower()}", self.label)
+                if not side_lease.try_take(side_limit):
+                    with self._lock:
+                        self._side_in_use[side] = max(
+                            0, int(self._side_in_use.get(side, 1)) - 1)
+                    self._sem.release()
+                    return "side_full", f"整机 {side} 侧并发已达到 {side_limit}"
+            global_lease = MachineLease(self.lease_dir, self.label)
+            if not global_lease.try_take(machine_limit or self.limit):
+                if side_lease is not None:
+                    side_lease.release()
+                if side:
+                    with self._lock:
+                        self._side_in_use[side] = max(
+                            0, int(self._side_in_use.get(side, 1)) - 1)
+                self._sem.release()
+                return "global_full", "整机共享总额度已满"
         with self._lock:
             self._in_use += 1
-            if lease is not None:
-                self._leases.append(lease)
-        return True
+            self._leases.append((side, global_lease, side_lease))
+        return "ok", ""
 
-    def release(self) -> None:
+    def release(self, side: str | None = None) -> None:
         with self._lock:
             if self._in_use <= 0:
                 # 重复归还是并发路径写错了：宁可少放一个槽位，也不要凭空把并发抬上去
                 print("[slots] 收到重复归还，忽略（并发口径保守处理）", flush=True)
                 return
             self._in_use -= 1
-            lease = self._leases.pop() if self._leases else None
-        if lease is not None:
-            lease.release()
+            index = len(self._leases) - 1
+            if side is not None:
+                index = next((i for i in range(len(self._leases) - 1, -1, -1)
+                              if self._leases[i][0] == side), -1)
+            lease_entry = self._leases.pop(index) if index >= 0 else (side, None, None)
+            lease_side, global_lease, side_lease = lease_entry
+            if lease_side in self._side_in_use:
+                self._side_in_use[lease_side] = max(
+                    0, self._side_in_use[lease_side] - 1)
+        if global_lease is not None:
+            global_lease.release()
+        if side_lease is not None:
+            side_lease.release()
         self._sem.release()
 
 
@@ -908,7 +980,7 @@ def classify_failure(record: dict, finished: dict, tail: str) -> tuple[str, str]
     if verdict == "push_failed":
         return "push", f"push|{marker or 'network'}"
     if throttled or marker in GATEWAY_PRESSURE_MARKERS:
-        return "throttle", f"throttle|{marker or 'max_parallel_requests'}"
+        return "throttle", f"throttle|{C.throttle_marker(tail) or marker or 'unknown'}"
     if marker or verdict == "gateway_degraded":
         return "infra", f"infra|{marker or 'gateway_degraded'}"
     if verdict == "environment_failed" and tool_uses == 0 and retries >= 5:
@@ -1701,7 +1773,7 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
     def release_slot_for_gateway_wait() -> None:
         nonlocal slot_held
         if slots is not None and slot_held:
-            slots.release()
+            slots.release(side)
             slot_held = False
             record["gateway_slot_released"] = int(record.get("gateway_slot_released") or 0) + 1
 
@@ -1709,7 +1781,7 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         nonlocal slot_held
         if slots is None or slot_held:
             return True
-        while not slots.try_acquire(machine_limit=slots.limit):
+        while slots.acquire_status(side=side, machine_limit=slots.limit)[0] != "ok":
             time.sleep(5)
         slot_held = True
         record["gateway_slot_reacquired"] = int(record.get("gateway_slot_reacquired") or 0) + 1
@@ -1759,7 +1831,7 @@ def run_attempt(parent: Path, task: dict, side: str, args, attempt: int, *, post
         if slots is not None and slot_held:
             # 模型跑完了（或者这一轮炸了）：收轨迹、提交、推送都走网络，
             # 不该继续占着模型并发。异常路径也要还，否则槽位会漏。
-            slots.release()
+            slots.release(side)
     record.update(finished)
     record["seconds"] = round(time.time() - started, 1)
 
@@ -2127,8 +2199,9 @@ class GatewayPressure:
     记了 18 次限流、cc-01709 记了 11 次，两个文件互不知情）。项目目录下仍然同步
     一份，`status` 与老口径读得到。
 
-    `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 3 或 4。
+    `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 2 或 3。
     本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
+    `side_parallel` 再给 A / B 分模型上限，避免 B 侧还有额度时被 A 侧先撞死。
     """
 
     def __init__(self, parent: Path, parallel: int, *,
@@ -2173,7 +2246,7 @@ class GatewayPressure:
             self.base = max(1, int(stored.get("base_parallel") or self.cli_base))
         if self.auto_parallel:
             # 新批次从默认/显式起点开始；旧快照只保留限流计数与来源，不把上次降到
-            # 5 或 4 的状态带到这一轮，避免用户明确要求 6 起步却仍从旧档开跑。
+            # 5 或 4 的状态带到这一轮，避免用户明确要求 5 起步却仍从旧档开跑。
             self.base = max(1, min(self.cli_base, self.auto_ceiling))
         self.level = 0 if self.auto_parallel else int(stored.get("level") or 0)
         self.level = max(0, min(self.level, len(PRESSURE_STEPS) - 1))
@@ -2185,6 +2258,34 @@ class GatewayPressure:
         self.last_source = stored.get("last_source") or ""
         hits = stored.get("hits_by_source")
         self.hits_by_source = dict(hits) if isinstance(hits, dict) else {}
+        stored_sides = stored.get("side_parallel")
+        stored_sides = stored_sides if isinstance(stored_sides, dict) else {}
+        self.side_parallel = {
+            side: max(1, min(
+                int(stored_sides.get(side) or ceiling),
+                int(SIDE_PARALLEL_CEILINGS.get(side) or ceiling),
+            ))
+            for side, ceiling in SIDE_PARALLEL_CEILINGS.items()
+        }
+        side_successes = stored.get("side_successes")
+        side_successes = side_successes if isinstance(side_successes, dict) else {}
+        self.side_successes = {
+            side: max(0, int(side_successes.get(side) or 0))
+            for side in SIDE_PARALLEL_CEILINGS
+        }
+        side_last_throttle = stored.get("side_last_throttle")
+        side_last_throttle = (
+            side_last_throttle if isinstance(side_last_throttle, dict) else {})
+        self.side_last_throttle = {
+            side: float(side_last_throttle.get(side) or 0.0)
+            for side in SIDE_PARALLEL_CEILINGS
+        }
+        side_last_ramp = stored.get("side_last_ramp")
+        side_last_ramp = side_last_ramp if isinstance(side_last_ramp, dict) else {}
+        self.side_last_ramp = {
+            side: float(side_last_ramp.get(side) or 0.0)
+            for side in SIDE_PARALLEL_CEILINGS
+        }
         self.migrated_from = stored.get("migrated_from")
         self.save()   # 建/更新共享文件，并把整机基准写进去
 
@@ -2196,7 +2297,12 @@ class GatewayPressure:
     def capacity(self) -> int:
         """本项目实际能用的并发：auto 模式允许爬到 auto_ceiling。"""
         limit = self.auto_ceiling if self.auto_parallel else self.cli_base
-        return max(1, min(limit, self.parallel))
+        return max(1, min(limit, self.parallel, sum(self.side_parallel.values())))
+
+    def side_limit(self, side: str) -> int:
+        ceiling = int(SIDE_PARALLEL_CEILINGS.get(side) or GATEWAY_CONCURRENCY_CEILING)
+        value = int(self.side_parallel.get(side) or ceiling)
+        return max(1, min(ceiling, value))
 
     def snapshot(self) -> dict:
         payload = {
@@ -2214,6 +2320,18 @@ class GatewayPressure:
             "configured_ceiling": self.auto_ceiling if self.auto_parallel else self.cli_base,
             "successes": self.successes,
             "last_ramp": round(self.last_ramp, 1) if self.last_ramp else 0,
+            "side_parallel": {side: self.side_limit(side)
+                              for side in SIDE_PARALLEL_CEILINGS},
+            "side_ceilings": dict(SIDE_PARALLEL_CEILINGS),
+            "side_successes": dict(self.side_successes),
+            "side_last_throttle": {
+                side: round(value, 1) if value else 0
+                for side, value in self.side_last_throttle.items()
+            },
+            "side_last_ramp": {
+                side: round(value, 1) if value else 0
+                for side, value in self.side_last_ramp.items()
+            },
         }
         if self.migrated_from:
             payload["migrated_from"] = self.migrated_from
@@ -2248,39 +2366,69 @@ class GatewayPressure:
         # 项目内同步一份，`status` 与老口径读得到，不改变判据
         C.write_json(self.path, payload)
 
-    def throttle(self, *, limit: int | None = None, source: str = "throttle") -> dict:
-        """撞限流/网关压力：记一笔并把并发降一档。"""
+    def throttle(self, *, limit: int | None = None, source: str = "throttle",
+                 side: str | None = None, global_scope: bool | None = None) -> dict:
+        """撞限流/网关压力：全局额度降整机，模型额度只降对应侧。"""
         self.throttle_hits += 1
-        self.successes = 0
         self.last_source = source
         self.hits_by_source[source] = int(self.hits_by_source.get(source) or 0) + 1
-        self.last_throttle = time.time()
         if limit:
             self.limit = int(limit)
-        if self.auto_parallel:
-            self.base = max(self.auto_floor, self.base - 1)
-            self.level = 0
-        elif self.level < len(PRESSURE_STEPS) - 1:
-            self.level += 1
+        source_lower = str(source or "").lower()
+        if global_scope is None:
+            global_scope = (
+                side not in SIDE_PARALLEL_CEILINGS
+                or not source_lower
+                or any(marker in source_lower
+                       for marker in GLOBAL_THROTTLE_SOURCE_MARKERS)
+            )
+        now = time.time()
+        if global_scope:
+            self.successes = 0
+            self.last_throttle = now
+            if self.auto_parallel:
+                self.base = max(self.auto_floor, self.base - 1)
+                self.level = 0
+            elif self.level < len(PRESSURE_STEPS) - 1:
+                self.level += 1
+        elif side in SIDE_PARALLEL_CEILINGS:
+            current = self.side_limit(side)
+            self.side_parallel[side] = max(1, current - 1)
+            self.side_successes[side] = 0
+            self.side_last_throttle[side] = now
         self.save()
         return self.snapshot()
 
-    def note_success(self) -> dict | None:
-        """记录一次成功；auto 模式连续稳定后才向上探一档。"""
-        if not self.auto_parallel or self.level > 0:
+    def note_success(self, side: str | None = None) -> dict | None:
+        """记录一次成功；全局与分侧都按连续稳定慢慢放回。"""
+        if not self.auto_parallel:
             return None
         now = time.time()
-        self.successes += 1
-        if (self.base < self.auto_ceiling
-                and self.successes >= AUTO_RAMP_SUCCESSES
-                and now - max(self.last_throttle, self.last_ramp) >= AUTO_RAMP_COOLDOWN_SECONDS):
-            self.base += 1
-            self.successes = 0
-            self.last_ramp = now
-            self.save()
-            return self.snapshot()
+        changed = False
+        if self.level <= 0:
+            self.successes += 1
+            if (self.base < self.auto_ceiling
+                    and self.successes >= AUTO_RAMP_SUCCESSES
+                    and now - max(self.last_throttle, self.last_ramp)
+                    >= AUTO_RAMP_COOLDOWN_SECONDS):
+                self.base += 1
+                self.successes = 0
+                self.last_ramp = now
+                changed = True
+        if side in SIDE_PARALLEL_CEILINGS:
+            ceiling = int(SIDE_PARALLEL_CEILINGS[side])
+            self.side_successes[side] = self.side_successes.get(side, 0) + 1
+            if (self.side_limit(side) < ceiling
+                    and self.side_successes[side] >= AUTO_RAMP_SUCCESSES
+                    and now - max(self.side_last_throttle.get(side, 0.0),
+                                  self.side_last_ramp.get(side, 0.0))
+                    >= AUTO_RAMP_COOLDOWN_SECONDS):
+                self.side_parallel[side] += 1
+                self.side_successes[side] = 0
+                self.side_last_ramp[side] = now
+                changed = True
         self.save()
-        return None
+        return self.snapshot() if changed else None
 
     def relax(self) -> bool:
         """安静够久就把并发放回一档，返回档位有没有变。"""
@@ -2325,6 +2473,20 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                                machine_parallel=getattr(args, "machine_parallel", 0) or None,
                                auto_parallel=bool(getattr(args, "auto_parallel", False)),
                                parallel_ceiling=getattr(args, "parallel_ceiling", 0) or None)
+
+    def pressure_side_limit(side: str) -> int:
+        getter = getattr(pressure, "side_limit", None)
+        if callable(getter):
+            return max(1, int(getter(side)))
+        fallback = int(getattr(pressure, "capacity", 0)
+                       or getattr(pressure, "parallel", 1)
+                       or 1)
+        return max(1, fallback)
+
+    def pressure_machine_limit() -> int:
+        return max(1, int(getattr(pressure, "auto_ceiling", None)
+                          or getattr(pressure, "capacity", None)
+                          or max(1, int(args.parallel))))
     # 队列项：(任务, 侧, 第几轮, 模式, 最早可起跑时间)；最后一项给退避重排用
     queue: deque[tuple[dict, str, int, str, float]] = deque(
         (task, side, 1, "run", 0.0) for task, side in units)
@@ -2418,13 +2580,19 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         1,
         int(getattr(pressure, "auto_ceiling", 0) or args.parallel),
     )
-    claude_slots = ClaudeSlots(slot_limit, lease_dir=lease_dir,
-                               label=f"{parent.name}-{os.getpid()}")
+    claude_slots = ClaudeSlots(
+        slot_limit,
+        lease_dir=lease_dir,
+        label=f"{parent.name}-{os.getpid()}",
+        side_limits={side: pressure_side_limit(side) for side in C.SIDES},
+        side_limit_getter=pressure_side_limit,
+    )
     args.claude_slots = claude_slots
     # 网关等待会释放模型槽位但仍然占着一个 future worker；池子要同时容纳
     # “等待中的侧”和重新跑起来的模型槽位，真正限流仍由 claude_slots 控制。
     pool_capacity = max(1, slot_limit) * 2 + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
+    side_retry_after = {side: 0.0 for side in C.SIDES}
     try:
         while queue or running:
             pressure.relax()
@@ -2440,14 +2608,26 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 if pause["active"]:
                     break
                 picked = None
+                blocked_sides: set[str] = set()
                 for _ in range(len(queue)):
                     head = queue[0]
-                    if head[4] <= time.time():
-                        picked = queue.popleft()
-                        break
-                    queue.rotate(-1)
+                    if head[4] > time.time():
+                        queue.rotate(-1)
+                        continue
+                    head_side = head[1]
+                    if head[3] == "run" and (
+                            head_side in blocked_sides
+                            or time.time() < side_retry_after[head_side]
+                            or claude_slots.side_in_use(head_side)
+                            >= pressure_side_limit(head_side)):
+                        blocked_sides.add(head_side)
+                        queue.rotate(-1)
+                        continue
+                    picked = queue.popleft()
+                    break
                 if picked is None:
-                    # 队列里全是还在退避的侧：这一轮先不起跑，等一会再看
+                    # 队列里全是还没到退避时间、或者 A/B 分侧额度都占满的侧。
+                    # 不要在这里硬转圈，等已有任务释放槽位。
                     break
                 task, side, attempt, mode, _ready_at = picked
                 key = unit_key(task, side)
@@ -2457,20 +2637,29 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     continue
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
                 if mode == "run":
-                    # 两道闸都要过：pressure.parallel 是当前动态并发，
-                    # pressure.capacity 再尊重项目份额与硬上限，
-                    # claude_slots 再在共享目录里占整机槽位（同 key 的别的批次也在抢）。
-                    # 只查槽位会把降档丢掉。
+                    # 三道闸都要过：整机总额度、A/B 分模型额度、整机共享槽位。
+                    # 分侧满了不能让队首的 A 挡住后面的 B，所以看 acquire_status
+                    # 返回的是 side_full 还是 global_full。
                     capacity = max(
                         1,
                         int(getattr(pressure, "capacity", 0)
                             or min(int(pressure.parallel), max(1, int(args.parallel)))),
                     )
-                    if (claude_slots.in_use >= capacity
-                            or not claude_slots.try_acquire(
-                                machine_limit=int(getattr(pressure, "auto_ceiling", None)
-                                                  or max(1, int(args.parallel))))):
-                        # 模型槽位满：把这一侧放回队首，等有槽位再起
+                    if claude_slots.in_use >= capacity:
+                        queue.appendleft(picked)
+                        break
+                    status, _detail = claude_slots.acquire_status(
+                        side=side,
+                        side_limit=pressure_side_limit(side),
+                        machine_limit=pressure_machine_limit(),
+                    )
+                    if status == "side_full":
+                        blocked_sides.add(side)
+                        side_retry_after[side] = time.time() + 1
+                        queue.append(picked)
+                        continue
+                    if status != "ok":
+                        # 整机共享槽位满：任何侧都起不来，等已有任务释放。
                         queue.appendleft(picked)
                         break
                 try:
@@ -2479,7 +2668,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                                          slots=claude_slots if mode == "run" else None)
                 except BaseException:
                     if mode == "run":
-                        claude_slots.release()
+                        claude_slots.release(side)
                     raise
                 running[future] = {"task": task, "side": side, "attempt": attempt,
                                    "mode": mode, "key": key}
@@ -2524,10 +2713,12 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     infra_rounds.pop(key, None)
                     note_success = getattr(pressure, "note_success", None)
                     if callable(note_success):
-                        ramp = note_success()
+                        ramp = note_success(side)
                         if ramp:
                             print(f"[parallel] 连续稳定，自动升档到 {ramp['parallel']}"
-                                  f"（基准 {ramp['base_parallel']}）", flush=True)
+                                  f"（基准 {ramp['base_parallel']}，"
+                                  f"A={ramp.get('side_parallel', {}).get('A')} "
+                                  f"B={ramp.get('side_parallel', {}).get('B')}）", flush=True)
                     # 一次收尾会把两侧一起推（自己 + 刚落地的对侧）：对侧那条推送失败时
                     # record 是别人的、ok 仍是 True，不在这里补排队，对侧就永远停在 ready
                     # （2026-09-23 实测：B 的 push 撞上 github TLS 抖动，之后没人再碰它，
@@ -2586,10 +2777,15 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                         defer(task, side,
                               f"连续 {throttle_rounds[key]} 轮限流，先搁下等网关恢复")
                         continue
-                    snapshot = pressure.throttle(limit=record.get("gateway_limit"),
-                                                 source=str(record.get("fingerprint") or ""))
+                    snapshot = pressure.throttle(
+                        limit=record.get("gateway_limit"),
+                        source=str(record.get("fingerprint") or ""),
+                        side=side,
+                    )
                     print(f"[throttle] {key} 撞上网关压力（{record.get('fingerprint')}），"
-                          f"并发降到 {snapshot['parallel']}（整机基准 {snapshot['base_parallel']}），"
+                          f"并发降到 {snapshot['parallel']}（整机基准 {snapshot['base_parallel']}，"
+                          f"A={snapshot.get('side_parallel', {}).get('A')} "
+                          f"B={snapshot.get('side_parallel', {}).get('B')}），"
                           "退避后重排", flush=True)
                     requeue(task, side, info["attempt"] + 1, "run",
                             scale=1 + int(snapshot.get("level") or 0))
@@ -2978,13 +3174,13 @@ def build_parser() -> argparse.ArgumentParser:
                             "因为这类题面跑完会被平台直接废弃且不可返修")
         p.add_argument("--machine-parallel", type=int, default=0,
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
-                            "所有项目共用这一份，不再由各项目自己定 3/4）")
+                            "所有项目共用这一份；当前整机安全上限为 5）")
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 4 起跑；单 Key 最高仍为 4，撞限流按 1 回落（默认开）")
+                       help="默认从 5 起跑；整机最高 5，分侧 A=2/B=3（默认开）")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,
-                       help="auto 模式允许探到的上限；0=硬上限 4。多项目共享时传本项目份额")
+                       help="auto 模式允许探到的上限；0=硬上限 5。多项目共享时传本项目份额")
         p.add_argument("--no-machine-lease", action="store_true",
                        help="不参与整机槽位占位（只在排查时用；正常不要加）")
         p.add_argument("--allow-t2-assets", action="store_true",

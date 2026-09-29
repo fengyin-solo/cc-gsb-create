@@ -1013,7 +1013,7 @@ def build_parser() -> argparse.ArgumentParser:
     def run_options(p):
         p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
         p.add_argument("--machine-parallel", type=int, default=0,
-                       help="整机共享的网关并发额度；0=沿用整机档位")
+                       help="整机共享的网关并发额度；建议 5，分侧 A=2/B=3；0=沿用整机档位")
         p.add_argument("--auto-parallel", action="store_true", default=True)
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel")
         p.add_argument("--parallel-ceiling", type=int, default=0,

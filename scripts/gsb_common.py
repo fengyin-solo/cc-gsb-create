@@ -48,11 +48,13 @@ MODEL_ENV_KEYS = (
     "CLAUDE_CODE_SUBAGENT_MODEL",
 )
 
-# 模型并发默认起点：4 路。
+# 模型并发默认起点：5 路。
 #
-# 单 Key 固定稳定档为 4：撞限流或网关 5xx 时按 1 递减，稳定后恢复到 4，
-# 不再向上探到 5 或更高。实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
-DEFAULT_PARALLEL = 4
+# 2026-09-29 分模型实测：网关账号级 max_parallel_requests=6；A=auto_model/urm
+# 与 B=ark/urm-03 共用一个 key。保留 1 路给生产侧内部请求和抖动余量，整机按 5
+# 收口；单模型侧上限按 A=2、B=3，避免 A 侧先撞 TPM/504。
+# 实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
+DEFAULT_PARALLEL = 5
 
 # 整机共享的运行时目录：同一把 key 打同一个网关就是同一份额度，档位与槽位都放这里，
 # 不放在各自的项目目录里（2026-09-21 实测：按项目各存一份时谁也不知道谁在撞）。
@@ -495,6 +497,26 @@ def looks_like_throttle(text: str) -> bool:
     """这段输出是不是网关按并发/速率限流（429），而不是网络断了。"""
     lowered = str(text or "").lower()
     return any(marker in lowered for marker in THROTTLE_MARKERS)
+
+
+def throttle_marker(text: str) -> str:
+    """给限流现场分型：账号级并发、模型组 TPM、5xx 压力还是普通 rate limit。"""
+    lowered = str(text or "").lower()
+    if "max_parallel_requests" in lowered:
+        return "max_parallel_requests"
+    if any(marker in lowered for marker in (
+            "tokens per minute", "tpm limit", "tokens per minute (tpm) limit",
+            "limit of the associated endpoint")):
+        return "tokens_per_minute"
+    if any(marker in lowered for marker in ("502 bad gateway", "503 service",
+                                            "504 gateway", "5xx_error_status")):
+        return "5xx_error_status"
+    if any(marker in lowered for marker in (
+            "ratelimiterror", "rate limit exceeded", "rate_limit_error",
+            "too many requests", '"status":429', '"status": 429',
+            "error_status\":429", "429 too many requests")):
+        return "rate_limit"
+    return ""
 
 CLAUDE_FLAGS = [
     "--safe-mode",

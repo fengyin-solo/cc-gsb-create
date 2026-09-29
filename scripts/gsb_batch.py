@@ -12,8 +12,9 @@
 
 并发怎么分（2026-09-21 起）：
 
-1. `--parallel` 是**整个批次共享**的网关额度（默认 4，单 Key 硬上限也是 4，
-   多项目时每个项目不超过自己的份额）；
+1. `--parallel` 是**整个批次共享**的网关额度（默认 5；账号级
+   `max_parallel_requests=6`，保留 1 路余量后整机按 5 收口）。
+   单项目内部再按 A=2、B=3 分模型限流，多项目时每个项目不超过自己的份额；
 2. 项目之间默认**按额度叠着跑**：下一个项目在还有剩余额度时就起，
    每个项目的额度 = 剩余额度 - 在跑项目已经可能占用的部分；
 3. 在跑项目的"可能占用"按 `min(它拿到的额度, 它还剩多少侧)` 算——只剩 1 侧在重试的
@@ -30,12 +31,12 @@
   python3 scripts/gsb_batch.py status --root <父级目录>
   python3 scripts/gsb_batch.py plan   --root <父级目录> --projects cc-01642,cc-02051
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
-      --parallel 4 --execute --confirm BATCH         # 加 --detach 后台跑
+      --parallel 5 --execute --confirm BATCH         # 加 --detach 后台跑
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
-      --parallel 4 --rolling-local --execute --confirm BATCH
+      --parallel 5 --rolling-local --execute --confirm BATCH
       # 本地滚动验收但不提交平台；跑完仍由用户手动发起提交
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
-      --parallel 4 --auto-submit --submit-mode drain \
+      --parallel 5 --auto-submit --submit-mode drain \
       --execute --confirm BATCH                      # 多项目滚动提交
 
 每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
@@ -759,7 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 4 起跑；单项目最高仍为 4，多项目不超过各自份额")
+                       help="默认从 5 起跑；整机最高 5，分侧 A=2/B=3，多项目共享额度")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,

@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-09-29 并发改为整机 5 + A/B 分模型 2/3
+
+- 分模型交叉压测发现账号级 `max_parallel_requests=6`。A=`auto_model/urm`
+  在 2 路时前序复测曾出现 TPM/504；B=`ark/urm-03` 连续多轮 3/3 通过，
+  B4 单轮也通过。保留 1 路余量后，整机安全上限从 3 调整为 5。
+- `DEFAULT_PARALLEL`、`AUTO_PARALLEL_CEILING`、`GATEWAY_CONCURRENCY_CEILING`
+  统一调整为 5；另加 `SIDE_PARALLEL_CEILINGS={"A":2,"B":3}`。
+- 调度器新增 A/B 分侧共享槽位。账号级 `max_parallel_requests`、5xx 或整机压力降
+  整机额度；模型组 TPM/504 只降对应侧；连续稳定后按侧恢复。
+- `SKILL.md`、`references/run-and-retry.md`、批处理、守护脚本示例与测试同步改为
+  整机 5、A2/B3 口径。
+
 ## 2026-09-29 A/B 双模型与新平台模型字段
 
 - 新起容器按侧覆盖主模型、默认别名与子 agent 模型：A=`auto_model/urm`，
@@ -62,7 +74,7 @@
 - `gsb_flow.py` / `gsb_batch.py`：去掉自动草稿与 LLM 复核的开关透传
   （`--auto-author`、`--no-auto-author`、`--no-llm-review` 保留只为兼容旧命令行）。
 - **`--parallel` 的语义**：只表示 Claude 跑题侧的并发；同一把 key 的额度不再被写稿、
-  复核这类辅助调用分走。缺省值仍按 `gsb_common.DEFAULT_PARALLEL`（当前 4）走。
+  复核这类辅助调用分走。缺省值仍按 `gsb_common.DEFAULT_PARALLEL`（当前 3）走。
 
 ## 2026-09-28 单 Key 并发上限调整为 4
 

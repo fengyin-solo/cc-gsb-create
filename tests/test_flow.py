@@ -494,15 +494,15 @@ def test_runner_common_passes_shared_parallel_budget(tmp_path: Path) -> None:
     project = _make_project(tmp_path, ["001-flow"])
     args = _args(
         "run", "--parent", str(project), "--range", "1",
-        "--parallel", "3", "--machine-parallel", "4",
-        "--parallel-ceiling", "4", "--timeout", "70",
+        "--parallel", "3", "--machine-parallel", "3",
+        "--parallel-ceiling", "3", "--timeout", "70",
         "--batch-budget-minutes", "400",
     )
 
     cmd = F._runner_common(project, args)
 
-    assert cmd[cmd.index("--machine-parallel") + 1] == "4"
-    assert cmd[cmd.index("--parallel-ceiling") + 1] == "4"
+    assert cmd[cmd.index("--machine-parallel") + 1] == "3"
+    assert cmd[cmd.index("--parallel-ceiling") + 1] == "3"
     assert cmd[cmd.index("--timeout") + 1] == "70"
     assert cmd[cmd.index("--batch-budget-minutes") + 1] == "400"
 
