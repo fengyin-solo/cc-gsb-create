@@ -1,5 +1,19 @@
 # 变更记录
 
+## 2026-09-30 两侧同模型后，限流不再按侧降档
+
+- 上一条把分侧上限放到了整机上限，但**降档路径还留着按侧**：`throttle()` 收到带
+  `side` 的模型组限流（TPM / rate limit / `throttle|unknown`）时只压低那一侧。
+  2026-09-30 实测 wx10005 跑到 `side_parallel={"A":4,"B":1}`：实际在跑的 A 侧 4 个、
+  B 侧 1 个，B 的 29 条一直排不上，而 A 的 7 条已经 ready。两侧同一个模型，模型组
+  限流是同一个原因，按侧降档只会把撞上的那一侧压死。
+- 新增 `gsb_runner.SIDES_SHARE_MODEL`（`SIDE_MODEL_NAMES` 两侧一致时为真）：
+  为真时 `throttle()` 一律走整机降档，`GatewayPressure` 起进程时把分侧额度直接
+  钉在分侧上限（旧快照里的 A4/B1 会被拉回 5/5），`note_success()` 不再走分侧升档。
+  两侧真用不同模型时，原来的「模型额度只降对应侧」照旧。
+- 测试补了三条：同模型时按侧限流降整机、旧快照的 A4/B1 被拉回、不同模型时仍分侧降档。
+- `SKILL.md` 与 `references/run-and-retry.md` 的并发口径同步。
+
 ## 2026-09-30 B 侧改用 auto_model/urm，分侧并发上限改为整机上限
 
 - `ark/urm-03` 暂不可用，B 侧跑题模型也改成 `auto_model/urm`；新跑两侧同一个模型。

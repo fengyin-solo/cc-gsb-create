@@ -1357,8 +1357,9 @@ def test_gateway_5xx_derates_but_keeps_stability_window(tmp_path: Path) -> None:
     assert pressure.base == 4                    # 窗口没到，不许立刻升回来
 
 
-def test_side_ramp_uses_stability_window(tmp_path: Path) -> None:
-    """分侧升档同样看稳定窗口：并发类限流只降对应侧并清该侧计数，攒够才回。"""
+def test_side_ramp_uses_stability_window(tmp_path: Path, monkeypatch) -> None:
+    """两侧真用不同模型时，分侧升档仍看稳定窗口。"""
+    monkeypatch.setattr(RUN, "SIDES_SHARE_MODEL", False)
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     pressure.stable_since = 0
     pressure.side_stable_since = {side: 0 for side in RUN.SIDE_PARALLEL_CEILINGS}
@@ -1374,8 +1375,34 @@ def test_side_ramp_uses_stability_window(tmp_path: Path) -> None:
     assert pressure.side_limit("A") == 5          # 窗口够久 + 攒够 2 个 → 回到 A 的上限
 
 
-def test_side_parallel_degrades_only_matching_model(tmp_path: Path) -> None:
-    """分侧 TPM/504 只降对应侧；账号级 max_parallel 才降整机。"""
+def test_side_throttle_degrades_machine_when_sides_share_model(
+        tmp_path: Path) -> None:
+    """两侧同模型：模型组限流不再按侧降档，统一降整机，两侧额度都保持上限。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    assert RUN.SIDES_SHARE_MODEL is True
+
+    pressure.throttle(source="throttle|tokens per minute", side="B")
+    assert pressure.parallel == 4                 # 整机降一档，而不是只压 B
+    assert pressure.side_limit("A") == 5
+    assert pressure.side_limit("B") == 5
+
+
+def test_shared_model_ignores_stale_side_degradation(tmp_path: Path) -> None:
+    """两侧同模型：上次按侧压出来的 A=4/B=1 不再带进新进程，直接拉回上限。"""
+    shared = tmp_path / "gateway-pressure.json"
+    shared.write_text(json.dumps({"base_parallel": 5,
+                                  "side_parallel": {"A": 4, "B": 1}}),
+                      encoding="utf-8")
+    pressure = RUN.GatewayPressure(tmp_path / "proj", 5, auto_parallel=True,
+                                   shared_path=shared)
+    assert pressure.side_parallel == {"A": 5, "B": 5}
+    assert pressure.side_limit("A") == 5 and pressure.side_limit("B") == 5
+
+
+def test_side_parallel_degrades_only_matching_model(tmp_path: Path,
+                                                    monkeypatch) -> None:
+    """两侧真用不同模型时，分侧 TPM/504 只降对应侧；账号级 max_parallel 才降整机。"""
+    monkeypatch.setattr(RUN, "SIDES_SHARE_MODEL", False)
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
 
     pressure.throttle(source="throttle|tokens per minute", side="A")

@@ -94,6 +94,10 @@ DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
 GATEWAY_CONCURRENCY_CEILING = 5
 SIDE_PARALLEL_CEILINGS = {"A": GATEWAY_CONCURRENCY_CEILING,
                           "B": GATEWAY_CONCURRENCY_CEILING}
+# 2026-09-30 起两侧跑的是同一个模型，模型组限流（TPM / rate limit / 网关 5xx）对
+# 两侧是同一个原因。再按侧降档只会把撞上的那一侧压死、另一侧占满额度（实测把 B
+# 压到 1 路、A 还是 5 路，B 几十条一直排不上）。模型一致时所有限流都按整机降档。
+SIDES_SHARE_MODEL = len(set(C.SIDE_MODEL_NAMES.values())) == 1
 GLOBAL_THROTTLE_SOURCE_MARKERS = (
     "max_parallel_requests", "5xx_error_status", "502", "503", "504",
     "probe_", "infra|",
@@ -487,8 +491,8 @@ class ClaudeSlots:
     模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
 
     另外留一层 A / B 分侧槽位：分侧上限现在等于整机上限（2026-09-30 起两侧同模型，
-    不再按模型拆额度），槽位落在整机共享目录，多个项目并跑时也不会各自把一整侧的
-    额度重复算一遍。
+    不再按模型拆额度，也不再按侧降档），槽位落在整机共享目录，多个项目并跑时也不会
+    各自把一整侧的额度重复算一遍。
     """
 
     def __init__(self, limit: int, *, lease_dir: Path | None = None,
@@ -2222,8 +2226,8 @@ class GatewayPressure:
 
     `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 2 或 3。
     本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
-    `side_parallel` 再给 A / B 分侧上限；两侧同模型后该上限等于整机上限，
-    只用于分侧降档与恢复，不再把整机额度按侧切开。
+    `side_parallel` 再给 A / B 分侧上限；两侧同模型后该上限恒等于整机上限，
+    模型组限流直接降整机（见 `SIDES_SHARE_MODEL`），不把整机额度按侧切开。
     """
 
     def __init__(self, parent: Path, parallel: int, *,
@@ -2292,7 +2296,14 @@ class GatewayPressure:
             ))
             for side, ceiling in SIDE_PARALLEL_CEILINGS.items()
         }
-        if self.auto_parallel:
+        if SIDES_SHARE_MODEL:
+            # 两侧同模型：分侧额度不参与降档，直接钉在分侧上限。这同时会把旧快照里
+            # 被按侧压低的值（实测 A=4/B=1）拉回来，避免一侧一直排不上。
+            self.side_parallel = {
+                side: int(SIDE_PARALLEL_CEILINGS.get(side) or self.auto_ceiling)
+                for side in SIDE_PARALLEL_CEILINGS
+            }
+        elif self.auto_parallel:
             # 分侧额度与整机基准同口径：新批次从分侧上限起步，不把上一批降下来的
             # 侧值带进来，否则旧的 A2/B3 快照会让新的分侧上限形同虚设。
             self.side_parallel = {
@@ -2411,7 +2422,12 @@ class GatewayPressure:
 
     def throttle(self, *, limit: int | None = None, source: str = "throttle",
                  side: str | None = None, global_scope: bool | None = None) -> dict:
-        """撞限流/网关压力：全局额度降整机，模型额度只降对应侧。"""
+        """撞限流/网关压力：降整机额度。
+
+        两侧跑同一个模型时（`SIDES_SHARE_MODEL`），模型组限流对两侧是同一个原因，
+        只按侧降档会把撞上的那一侧压死、另一侧占满额度，所以统一降整机；只有两侧
+        真的用不同模型时才保留「模型额度只降对应侧」。
+        """
         self.throttle_hits += 1
         self.last_source = source
         self.hits_by_source[source] = int(self.hits_by_source.get(source) or 0) + 1
@@ -2420,7 +2436,8 @@ class GatewayPressure:
         source_lower = str(source or "").lower()
         if global_scope is None:
             global_scope = (
-                side not in SIDE_PARALLEL_CEILINGS
+                SIDES_SHARE_MODEL
+                or side not in SIDE_PARALLEL_CEILINGS
                 or not source_lower
                 or any(marker in source_lower
                        for marker in GLOBAL_THROTTLE_SOURCE_MARKERS)
@@ -2471,7 +2488,7 @@ class GatewayPressure:
                 self.successes = 0
                 self.last_ramp = now
                 changed = True
-        if side in SIDE_PARALLEL_CEILINGS:
+        if side in SIDE_PARALLEL_CEILINGS and not SIDES_SHARE_MODEL:
             ceiling = int(SIDE_PARALLEL_CEILINGS[side])
             self.side_successes[side] = self.side_successes.get(side, 0) + 1
             if (self.side_limit(side) < ceiling
