@@ -1300,8 +1300,8 @@ def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Pat
 
     assert pressure.base == 5 and pressure.parallel == 5
     assert pressure.capacity == 5
-    assert pressure.side_limit("A") == 2
-    assert pressure.side_limit("B") == 3
+    assert pressure.side_limit("A") == 5
+    assert pressure.side_limit("B") == 5
     pressure.throttle(source="test")
     assert pressure.base == 4 and pressure.parallel == 4
     pressure.throttle(source="test")
@@ -1365,13 +1365,13 @@ def test_side_ramp_uses_stability_window(tmp_path: Path) -> None:
     pressure.side_last_ramp = {side: 0 for side in RUN.SIDE_PARALLEL_CEILINGS}
 
     pressure.throttle(source="throttle|tokens per minute", side="A")
-    assert pressure.side_limit("A") == 1          # 只降 A 这一侧
+    assert pressure.side_limit("A") == 4          # 只降 A 这一侧
     assert pressure.parallel == 5                 # 整机不动
     assert pressure.side_successes["A"] == 0      # 并发类限流清该侧计数
     pressure.note_success("A")
-    assert pressure.side_limit("A") == 1          # 只攒到 1 个，还不够
+    assert pressure.side_limit("A") == 4          # 只攒到 1 个，还不够
     pressure.note_success("A")
-    assert pressure.side_limit("A") == 2          # 窗口够久 + 攒够 2 个 → 回到 A 的上限
+    assert pressure.side_limit("A") == 5          # 窗口够久 + 攒够 2 个 → 回到 A 的上限
 
 
 def test_side_parallel_degrades_only_matching_model(tmp_path: Path) -> None:
@@ -1380,13 +1380,13 @@ def test_side_parallel_degrades_only_matching_model(tmp_path: Path) -> None:
 
     pressure.throttle(source="throttle|tokens per minute", side="A")
     assert pressure.parallel == 5
-    assert pressure.side_limit("A") == 1
-    assert pressure.side_limit("B") == 3
+    assert pressure.side_limit("A") == 4
+    assert pressure.side_limit("B") == 5
 
     pressure.throttle(source="throttle|max_parallel_requests", side="B")
     assert pressure.parallel == 4
-    assert pressure.side_limit("A") == 1
-    assert pressure.side_limit("B") == 3
+    assert pressure.side_limit("A") == 4
+    assert pressure.side_limit("B") == 5
 
 
 def test_classify_failure_treats_gateway_5xx_as_pressure() -> None:
@@ -1478,7 +1478,7 @@ def test_machine_lease_caps_concurrency_across_processes(tmp_path: Path) -> None
 
 
 def test_side_leases_are_shared_across_processes(tmp_path: Path) -> None:
-    """A / B 分侧额度也跨进程共享，不让两个项目各自把 A 开满。"""
+    """分侧槽位跨进程共享（这里用 2/3 只是造一个会先满的侧上限）。"""
     lease_dir = tmp_path / "slots"
     one = RUN.ClaudeSlots(5, lease_dir=lease_dir, label="cc-01709",
                           side_limits={"A": 2, "B": 3})
@@ -3788,7 +3788,7 @@ def test_runner_parallel_default_is_three() -> None:
     args = RUN.build_parser().parse_args(["status", "--parent", "."])
     assert args.parallel == 5 == C.DEFAULT_PARALLEL
     assert RUN.GATEWAY_CONCURRENCY_CEILING == 5
-    assert RUN.SIDE_PARALLEL_CEILINGS == {"A": 2, "B": 3}
+    assert RUN.SIDE_PARALLEL_CEILINGS == {"A": 5, "B": 5}
 
 
 def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch) -> None:
@@ -3831,15 +3831,16 @@ def test_pressure_downshift_still_limits_concurrency(tmp_path: Path, monkeypatch
     assert live["peak"] == 1
 
 
-def test_scheduler_uses_side_limits_without_blocking_other_model(tmp_path: Path,
-                                                                monkeypatch) -> None:
-    """A 达到 2 路后，队首 A 不能挡住后面的 B；整机峰值应为 A2+B3。"""
+def test_scheduler_fills_machine_quota_without_side_partition(tmp_path: Path,
+                                                              monkeypatch) -> None:
+    """两侧同模型后不再按侧拆额度：队列把整机 5 路填满，两侧都能排上。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
-    live = {"now": 0, "A": 0, "B": 0, "peak_A": 0, "peak_B": 0}
+    live = {"now": 0, "A": 0, "B": 0, "peak": 0, "peak_A": 0, "peak_B": 0}
 
     def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
                      board=None, mode="run", slots=None):
         live["now"] += 1
+        live["peak"] = max(live["peak"], live["now"])
         live[side] += 1
         live[f"peak_{side}"] = max(live[f"peak_{side}"], live[side])
         try:
@@ -3858,8 +3859,36 @@ def test_scheduler_uses_side_limits_without_blocking_other_model(tmp_path: Path,
     batch = RUN.run_batch(parent, units, _fake_args(parallel=5, no_machine_lease=True),
                           post=True)
     assert len(batch["results"]) == 6
-    assert live["peak_A"] == 2
-    assert live["peak_B"] == 3
+    assert live["peak"] == 5
+    assert live["peak_A"] >= 2 and live["peak_B"] >= 2
+    assert live["now"] == 0
+
+
+def test_side_ceiling_no_longer_caps_one_side_at_two(tmp_path: Path,
+                                                     monkeypatch) -> None:
+    """旧的 A=2 分侧上限没了：单侧也能把整机额度用起来，不被按侧卡住。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
+    live = {"now": 0, "peak": 0}
+
+    def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
+                     board=None, mode="run", slots=None):
+        live["now"] += 1
+        live["peak"] = max(live["peak"], live["now"])
+        try:
+            time.sleep(0.05)
+            return {"ok": True, "verdict": "pushed", "attempt": attempt, "mode": mode,
+                    "seconds": 0.0}
+        finally:
+            live["now"] -= 1
+            if slots is not None:
+                slots.release(side)
+
+    monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
+    monkeypatch.setattr(RUN.C, "kill_side_claude", lambda name, **kw: {})
+    batch = RUN.run_batch(parent, [(task, "A") for task in tasks],
+                          _fake_args(parallel=3, no_machine_lease=True), post=True)
+    assert len(batch["results"]) == 3
+    assert live["peak"] == 3      # 旧口径 A 侧最多 2，这里必须能到 3
     assert live["now"] == 0
 
 

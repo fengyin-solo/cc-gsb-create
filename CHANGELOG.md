@@ -1,14 +1,18 @@
 # 变更记录
 
-## 2026-09-30 B 侧改用 auto_model/urm
+## 2026-09-30 B 侧改用 auto_model/urm，分侧并发上限改为整机上限
 
 - `ark/urm-03` 暂不可用，B 侧跑题模型也改成 `auto_model/urm`；新跑两侧同一个模型。
   改动落在 `gsb_common.SIDE_MODEL_NAMES["B"]`，`gsb_runner.py` 的起跑前探活、逐侧
   容器环境变量与轨迹模型复核都跟着这个常量走。
 - 历史记录不追溯：`runs/<side>/state.json` 里记过的实际模型（含 B 侧跑过的
   `ark/urm-03`）继续按原值写结果表与提交；`LEGACY_MODEL_NAME` 回退口径不变。
-- 分侧并发上限**暂不改动**：仍是 A=2、B=3。原值是 2026-09-29 用 A=`auto_model/urm`、
-  B=`ark/urm-03` 压出来的，两侧同模型后应重新压测再调，先沿用。
+- 分侧并发上限不再按模型拆：`SIDE_PARALLEL_CEILINGS` 从 `{"A":2,"B":3}` 改成
+  两侧都等于整机上限 5。原来的 2/3 是拿两个模型各压一套测出来的，两侧同模型后
+  按侧切额度只会让一侧空着、另一侧排队；实际并发仍由整机 5 与账号级
+  `max_parallel_requests` 收口。分侧降档/恢复逻辑保留（某侧限流只降该侧）。
+- `GatewayPressure` 起批次时不再继承快照里上一批降下来的分侧值（与整机 `base`
+  同一口径），否则旧快照里的 A2/B3 会让新的分侧上限形同虚设。
 - `SKILL.md`、`references/run-and-retry.md`、`references/result-workbook.md`、
   `references/solo-qa-gsb-submit-api.md` 与测试同步；平台选项里仍保留
   `ark/urm-03` 只用于历史记录返修。

@@ -54,9 +54,9 @@ MODEL_ENV_KEYS = (
 # 模型并发默认起点：5 路。
 #
 # 2026-09-29 分模型实测：网关账号级 max_parallel_requests=6；两侧模型请求共用
-# 同一个 key。保留 1 路给生产侧内部请求和抖动余量，整机按 5 收口；分侧上限暂时
-# 保持 A=2、B=3（2026-09-30 起 B 侧也改用 auto_model/urm，两侧同模型，等重新
-# 压测后再调分侧账）。
+# 同一个 key。保留 1 路给生产侧内部请求和抖动余量，整机按 5 收口。2026-09-30 起
+# 两侧同用 auto_model/urm，不再按模型把额度拆成 A2/B3；分侧上限等于整机上限，
+# 实际并发只由整机 5 与账号级额度收口（见 gsb_runner.SIDE_PARALLEL_CEILINGS）。
 # 实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
 DEFAULT_PARALLEL = 5
 

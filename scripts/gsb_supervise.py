@@ -434,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--machine-parallel", type=int, default=0,
                         help="整机共享的网关并发额度（透传给 pipeline；0=沿用整机档位文件里的）")
     parser.add_argument("--auto-parallel", action="store_true", default=True,
-                        help="默认从 5 起跑；整机最高 5，分侧 A=2/B=3（默认开）")
+                        help="默认从 5 起跑；整机最高 5，不再按侧拆额度（默认开）")
     parser.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                         help="固定使用 --parallel，不自动向上探档")
     parser.add_argument("--parallel-ceiling", type=int, default=0,

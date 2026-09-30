@@ -88,11 +88,12 @@ CONCURRENCY_THROTTLE_MARKERS = (
 )
 AUTO_PARALLEL_CEILING = 5                # 单 Key 稳定档最多 5，保留 1 路防抖
 # 账号级 max_parallel_requests=6；整机留 1 路余量后按 5 收口。
-# 分侧上限暂时保持 A=2、B=3：2026-09-30 起 B 侧也改用 auto_model/urm，
-# 两侧同模型的原账面先不动，等重新压测后再调。
+# 2026-09-30 起两侧都用 auto_model/urm，原按模型差异定的 A=2/B=3 不再成立：
+# 分侧上限直接放到整机上限，实际并发由整机 5 与账号级额度统一收口。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
 GATEWAY_CONCURRENCY_CEILING = 5
-SIDE_PARALLEL_CEILINGS = {"A": 2, "B": 3}
+SIDE_PARALLEL_CEILINGS = {"A": GATEWAY_CONCURRENCY_CEILING,
+                          "B": GATEWAY_CONCURRENCY_CEILING}
 GLOBAL_THROTTLE_SOURCE_MARKERS = (
     "max_parallel_requests", "5xx_error_status", "502", "503", "504",
     "probe_", "infra|",
@@ -485,9 +486,9 @@ class ClaudeSlots:
     从铺工作区一路做到推送，收轨迹与推送（单次最慢 108 分钟、累计 7 小时）也占着
     模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
 
-    2026-09-29 再补一层 A / B 分侧额度：账号级 `max_parallel_requests=6`，
-    分侧槽位落在整机共享目录，多个项目并跑时也不会各自把 A 侧撑满。
-    （2026-09-30 起 B 侧也改用 auto_model/urm，分侧账暂时保持 A=2、B=3。）
+    另外留一层 A / B 分侧槽位：分侧上限现在等于整机上限（2026-09-30 起两侧同模型，
+    不再按模型拆额度），槽位落在整机共享目录，多个项目并跑时也不会各自把一整侧的
+    额度重复算一遍。
     """
 
     def __init__(self, limit: int, *, lease_dir: Path | None = None,
@@ -2221,7 +2222,8 @@ class GatewayPressure:
 
     `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 2 或 3。
     本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
-    `side_parallel` 再给 A / B 分侧上限，避免 B 侧还有额度时被 A 侧先撞死。
+    `side_parallel` 再给 A / B 分侧上限；两侧同模型后该上限等于整机上限，
+    只用于分侧降档与恢复，不再把整机额度按侧切开。
     """
 
     def __init__(self, parent: Path, parallel: int, *,
@@ -2290,6 +2292,13 @@ class GatewayPressure:
             ))
             for side, ceiling in SIDE_PARALLEL_CEILINGS.items()
         }
+        if self.auto_parallel:
+            # 分侧额度与整机基准同口径：新批次从分侧上限起步，不把上一批降下来的
+            # 侧值带进来，否则旧的 A2/B3 快照会让新的分侧上限形同虚设。
+            self.side_parallel = {
+                side: int(SIDE_PARALLEL_CEILINGS.get(side) or self.auto_ceiling)
+                for side in SIDE_PARALLEL_CEILINGS
+            }
         side_successes = stored.get("side_successes")
         side_successes = side_successes if isinstance(side_successes, dict) else {}
         self.side_successes = {
@@ -3227,7 +3236,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份；当前整机安全上限为 5）")
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 5 起跑；整机最高 5，分侧 A=2/B=3（默认开）")
+                       help="默认从 5 起跑；整机最高 5，不再按侧拆额度（默认开）")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,

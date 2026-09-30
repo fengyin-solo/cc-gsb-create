@@ -14,7 +14,7 @@
 
 1. `--parallel` 是**整个批次共享**的网关额度（默认 5；账号级
    `max_parallel_requests=6`，保留 1 路余量后整机按 5 收口）。
-   单项目内部再按 A=2、B=3 分侧限流，多项目时每个项目不超过自己的份额；
+   单项目内部不再按侧拆额度（两侧同模型），多项目时每个项目不超过自己的份额；
 2. 项目之间默认**按额度叠着跑**：下一个项目在还有剩余额度时就起，
    每个项目的额度 = 剩余额度 - 在跑项目已经可能占用的部分；
 3. 在跑项目的"可能占用"按 `min(它拿到的额度, 它还剩多少侧)` 算——只剩 1 侧在重试的
@@ -760,7 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         p.add_argument("--parallel", type=int, default=C.DEFAULT_PARALLEL)
         p.add_argument("--auto-parallel", action="store_true", default=True,
-                       help="默认从 5 起跑；整机最高 5，分侧 A=2/B=3，多项目共享额度")
+                       help="默认从 5 起跑；整机最高 5，不按侧拆额度，多项目共享额度")
         p.add_argument("--no-auto-parallel", action="store_false", dest="auto_parallel",
                        help="固定使用 --parallel，不自动向上探档")
         p.add_argument("--parallel-ceiling", type=int, default=0,
