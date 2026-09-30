@@ -10,6 +10,9 @@
 - 改动落在 `gsb_runner.py` 的 `DRAIN_FILE_NAME` / `drain_path()` / `drain_requested()`
   与 `run_batch()` 的排空分支；`SKILL.md` 与 `references/run-and-retry.md` 补了用法，
   测试补了「排空后只有已起跑的侧跑完、其余转 deferred、哨兵被删掉」一例。
+- 启动前就存在的哨兵会被当成「留给更早那个进程的、没被消费掉」，本轮忽略并删掉
+  （`[drain] 忽略启动前遗留的 runner.drain`）：旧版本进程不认这个文件时，文件不会
+  滞留下来把下一轮一开跑就排空。
 
 ## 2026-09-30 两侧同模型后，限流不再按侧降档
 

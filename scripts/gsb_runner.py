@@ -2682,6 +2682,11 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
     side_retry_after = {side: 0.0 for side in C.SIDES}
     drain_honored = False
+    # 启动前就躺着的哨兵是留给更早那个进程的（它可能还不认这个文件，没消费掉）。
+    # 清掉它，只认本轮运行期间新放的排空请求，免得下一轮一开跑就把自己排空。
+    if drain_requested(parent):
+        drain_path(parent).unlink(missing_ok=True)
+        print(f"[drain] 忽略启动前遗留的 {DRAIN_FILE_NAME}", flush=True)
     try:
         while queue or running:
             pressure.relax()

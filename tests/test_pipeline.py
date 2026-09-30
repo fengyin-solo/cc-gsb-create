@@ -3948,6 +3948,34 @@ def test_drain_file_lets_inflight_finish_without_new_starts(tmp_path: Path,
     assert not RUN.drain_path(parent).exists()            # 一次性，不会卡住下一轮
 
 
+def test_stale_drain_file_is_ignored_by_next_round(tmp_path: Path,
+                                                   monkeypatch) -> None:
+    """启动前遗留的排空哨兵是给旧进程的：本轮忽略并清掉，不会一开跑就自己排空。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
+    RUN.drain_path(parent).parent.mkdir(parents=True, exist_ok=True)
+    RUN.drain_path(parent).write_text("", encoding="utf-8")
+    started: list[str] = []
+
+    def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
+                     board=None, mode="run", slots=None):
+        started.append(RUN.unit_key(task, side))
+        try:
+            return {"ok": True, "verdict": "pushed", "attempt": attempt, "mode": mode,
+                    "seconds": 0.0}
+        finally:
+            if slots is not None:
+                slots.release(side)
+
+    monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
+    monkeypatch.setattr(RUN.C, "kill_side_claude", lambda name, **kw: {})
+    units = [(task, side) for task in tasks for side in C.SIDES]
+    batch = RUN.run_batch(parent, units, _fake_args(parallel=4, no_machine_lease=True),
+                          post=True)
+    assert len(started) == len(units)      # 没有被误排空
+    assert not batch["deferred"]
+    assert not RUN.drain_path(parent).exists()
+
+
 def test_parallel_above_gateway_ceiling_is_refused(tmp_path: Path, monkeypatch) -> None:
     """同一把 key 的并发是整机共享的，超过实测上限直接拦下。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])
