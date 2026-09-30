@@ -1,5 +1,30 @@
 # 变更记录
 
+## 2026-09-30 生产阶段取消难度闸门（校验只在出题阶段）
+
+- 背景：题面难度（平台 G16 下限 / G17 上限）在 `$gsb-prompt-create` 出题阶段已经逐条过过
+  一遍（`check_prompt_g16.py`，那边还带「`Bug修复` / `feature迭代` 三档难度都收」的放宽
+  口径），生产阶段再拦一次只是让同一批数据在跑题、落表、建单三处各停一回。现在本 skill
+  **不再加难度闸**：
+  - `gsb_runner.py` 的跑前难度检查只把结果写进 `runs/preflight-difficulty.json` 并打印一行
+    提示，不再 `die` 停批；`--allow-thin-difficulty` 保留兼容、已是空操作，
+    dry-run 输出里的 `难度不达困难` 改名 `题面难度提示`（同一条信息，只是不再当闸）。
+  - `gsb_result.py` 删掉 `difficulty_judgement_problems()`（G16 下限 + G17 上限），
+    `validate_row` 不再把题面难度算成问题；`gsb_submit.py preview/submit` 走同一个
+    `validate_row`，因此建单也不再被它拦。`任务难度` 的**取值合法性**（只能是
+    困难 / 地狱）仍然保留，否则建单会挂。
+  - 新增 `difficulty_advisory()`：题面拿不出两项地狱特征、或产物信号像地狱却还没写过
+    判定时给填值建议；`restage` 由「按 validate_row 的难度问题重写」改成「按这条建议
+    重写」，`--execute` 行为与原来一致（拿不出地狱特征就按困难收）。
+- `gsb_difficulty.py` 的判据本身没动（仍是 `$gsb-prompt-create` 加载的唯一那份），只改了
+  文档口径：它现在是「出题阶段的判据 + 生产阶段的提示来源」，不再当生产闸门。
+- 文档同步：`SKILL.md`（难度判定一节、节拍第 6 步注释、硬规则表的难度行、任务目录文件表）、
+  `references/result-workbook.md`（任务难度怎么判 / 收口重算 / 写表前的校验）。
+- 测试：`test_difficulty_gate_blocks_until_judged` → `test_difficulty_no_longer_blocks_production`
+  （断言标地狱缺特征不再拦表、但建议仍在），`test_difficulty_floor_blocks_a_thin_prompt` →
+  `test_difficulty_floor_is_advisory_only`，`restage` 那条改成由填值建议触发；
+  `gsb_difficulty` 自己的判据单测（含缺陷修复三项的判据）保持不变。
+
 ## 2026-09-30 降档去重 + 软下限，升档补健康探针与冲顶试探
 
 - 现场：wx10005 在 18:06 从网关断连恢复到 `base=1` 之后，要等「第二个侧跑完」才够

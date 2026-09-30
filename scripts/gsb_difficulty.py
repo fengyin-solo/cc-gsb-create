@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
-"""题面难度闸门：平台 G16「困难」下限与 G17「地狱」上限（2026-09-29 起）。
+"""题面难度判据：平台 G16「困难」下限与 G17「地狱」上限（2026-09-29 起）。
+
+## 2026-09-30：生产阶段不再拦，判据只在出题阶段当闸用
+
+难度校验已经全部下移到出题阶段（`$gsb-prompt-create` 的 `check_prompt_g16.py`，
+它直接加载本模块的判据，那边还区分「`Bug修复` / `feature迭代` 三档都收」的放宽口径）。
+所以 `gsb_runner.py` 跑前检查、`gsb_result.py` 写表校验、`gsb_submit.py` 建单复检都
+**不再因为题面难度停人**：跑前的 `difficulty_floor_problems()` 只把结果写进
+`runs/preflight-difficulty.json` 留档，`gsb_result.py` 只留 `difficulty_advisory()` 的
+填值建议。本模块在这条链路里只剩两用途：
+
+1. `evaluate_prompt()` / `floor_problems()` / `hell_problems()` 给出词面判定，供
+   `gsb_result.py difficulty --verbose` 展示与 `suggested_level()` 决定建议档位；
+2. 给 `$gsb-prompt-create` 当唯一那份判据（两边不许各抄一套正则）。
+
+下面保留的是判据本身的来龙去脉（2026-09-29 平台收紧难度质检时的判例）。
 
 ## 为什么要有这一层
 
@@ -48,7 +63,8 @@
    给不出就按 `困难` 收——`困难` 平台照收，比被打回划算。
 
 词面闸门只是兜底，不代表平台一定怎么判；但它是本地唯一能挡住「白跑一轮」的东西，
-所以按「命中即拦、可申诉」的口径用，不要用 `--allow-thin-difficulty` 图省事。
+出题阶段按「命中即拦、可申诉」的口径用；生产阶段（跑题 / 落表 / 建单）只看它的提示，
+不再按它停人。
 """
 
 from __future__ import annotations

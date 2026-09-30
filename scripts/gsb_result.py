@@ -416,41 +416,46 @@ def difficulty_flags(parent: Path, tasks: list[dict] | None = None) -> dict[str,
 
 
 def difficulty_problems(value: str) -> list[str]:
-    """任务难度只在「困难 / 地狱」两档里取值：平台两档都收，写法不对建单会挂。"""
+    """任务难度只在「困难 / 地狱」两档里取值：平台两档都收，写法不对建单会挂。
+
+    这是**字段取值合法性**，不是难度闸门：2026-09-30 起题面难度一律在出题阶段
+    （`$gsb-prompt-create`）校验，生产阶段不再按题面难度拦停。
+    """
     if value in C.DIFFICULTY_LEVELS:
         return []
     return [f"任务难度取值不合法: {value or '<空>'}，"
             f"只能是 {' / '.join(C.DIFFICULTY_LEVELS)}"]
 
 
-def difficulty_judgement_problems(parent: Path, folder: str, facts: dict,
-                                  value: str) -> list[str]:
-    """难度要在验收时判过，而且两档都要按 2026-09-29 的平台口径判。
+def difficulty_advisory(parent: Path, folder: str, row: dict,
+                        detected: dict | None = None) -> list[str]:
+    """难度**填值建议**（提示级，不拦写表、不拦建单）。
 
-    平台这轮口径调整后，两边的风险完全不对称：
+    2026-09-30 起，题面难度在所有生产环节都不再拦停：G16 / G17 的校验在出题阶段
+    （`$gsb-prompt-create` 的 `check_prompt_g16.py`）已经逐条做过一遍，生产阶段再拦一次
+    只会让同一批数据在跑题、落表、建单三个地方各停一回。
 
-    - 题目真实难度不到「困难」→ **G16 直接废弃、不可返修**，所以下限要硬拦；
-    - 标了「地狱」而题面只到「困难」→ **G17 打回**（可返修，但白占一次往返），
-      而且平台两档都收，所以判不准时写「困难」是稳的。
+    这里只保留两条对填值有用的建议：
 
-    以前这里反过来：机器信号说地狱就逼人写地狱。cc10016 就是这么被 G17 打回的
-    （机器看的是产物规模，不是题目设计难度），这一段按新口径重写。
+    - 表里写了「地狱」但题面拿不出两项地狱特征：建议按「困难」收（平台两档都收，
+      困难不会被 G17 打回）；
+    - 产物信号像「地狱」而这一条还没写过题面判定：提醒补一次判定，别让默认值堆满整列。
     """
-    row = workbook_row(parent, folder)
-    prompt = str(row.get("提示词") or "")
-    task_type = str(row.get("任务类型") or "")
+    notes: list[str] = []
+    prompt_row = workbook_row(parent, folder)
+    prompt = str(prompt_row.get("提示词") or "")
     meta = load_task_meta(parent, folder)
-    problems: list[str] = []
-    level = str(value or "").strip()
-    if prompt:
-        problems.extend(D.floor_problems(prompt, task_type, meta))
-        problems.extend(D.hell_problems(level, prompt, meta))
-    if not facts:
-        return problems
-    detected = difficulty_flags(parent).get(folder)
-    # 产物规模没到地狱档、题面却写了地狱：不硬拦（平台两档都收），
-    # 只在 difficulty_hint 里提醒复核，别把它当成不许提交的理由。
-    return problems
+    level = str(row.get("任务难度") or "").strip()
+    if level == C.DIFFICULTY_HELL and prompt:
+        if D.hell_problems(C.DIFFICULTY_HELL, prompt, meta):
+            notes.append("表里写的是地狱，但题面拿不出两项地狱特征，建议按困难收")
+    if detected is None:
+        detected = difficulty_flags(parent).get(folder)
+    explicit, _ = task_meta_difficulty(parent, folder)
+    if (detected and detected.get("等级") == C.DIFFICULTY_HELL
+            and not explicit and level != C.DIFFICULTY_HELL):
+        notes.append("产物信号像地狱，但还没有题面判定；拿得出两项地狱特征再标地狱")
+    return notes
 
 
 def difficulty_hint(parent: Path, folder: str, row: dict) -> str:
@@ -534,10 +539,8 @@ def validate_row(parent: Path, row: dict, *, require_review: bool = True) -> lis
     paths = C.task_paths(parent, folder) if folder else None
     facts = (C.read_json(paths["verify"] / "round-1.facts.json", {}) or {}) if paths else {}
     frozen = bool(folder) and C.is_frozen(parent, folder)
-    if folder and not frozen:
-        # 难度要判一次才算验收完：机器信号说地狱、表里却留困难的，先判（冻结记录不再翻）
-        problems.extend(difficulty_judgement_problems(
-            parent, folder, facts, str(row.get("任务难度", "") or "").strip()))
+    # 2026-09-30 起难度不再在这里拦：题面难度在出题阶段校验，生产阶段只留
+    # `difficulty_advisory()` 的填值建议与 `difficulty_hint()` 的复核提醒。
     if folder:
         reason = C.read_json(paths["verify"] / "round-1.reason.json", {}) or {
             "结论": row.get("GSB 结论", ""), "理由": row.get("GSB 理由", ""),
@@ -764,11 +767,12 @@ def cmd_restage(args) -> None:
 
     验收完一条就写一条，但有两类信号是**随整批变化**的：
     难度相对档（本批改动与需求最重的前 15%）随事实卡变多而变，早写的行可能后来才够得上
-    地狱，于是那一行不再通过闸门；批级查重（句首雷同 / 整句重复 / 长度差）只在两条以上
-    之间成立，新写的行可能让旧行命中。
-    这个命令把影响面列出来；`--execute` 时按机器信号补 `round-1.meta.json` 的判定，
-    并覆盖重写这些行（表里的 `任务难度` 与 `更新时间` 跟着更新）。查重命中的不自动改，
-    列出来等人判断。
+    地狱；批级查重（句首雷同 / 整句重复 / 长度差）只在两条以上之间成立，新写的行可能让
+    旧行命中。
+    难度本身**不再拦表**（2026-09-30 起题面难度在出题阶段校验），这里只处理填值建议：
+    `--execute` 时按机器信号补一次 `round-1.meta.json` 的判定（拿不出两项地狱特征就按
+    困难收），并覆盖重写这些行（表里的 `任务难度` 与 `更新时间` 跟着更新）。
+    查重命中的不自动改，列出来等人判断。
     """
     parent = Path(args.parent).expanduser().resolve()
     numbers = C.parse_range(args.range) if args.range else None
@@ -783,19 +787,22 @@ def cmd_restage(args) -> None:
         if not row:
             continue  # 还没写表的不归这里管：append 那条路自己会判
         problems = validate_row(parent, row)
-        if not problems:
+        detected = flags.get(folder)
+        notes = difficulty_advisory(parent, folder, row, detected)
+        if not problems and not notes:
             continue
-        # 难度类问题（含 2026-09-29 新口径的 G16 / G17）可以按机器信号补判定后重写；
-        # 其余问题属于文案或证据缺失，列出来等人工。
+        # 难度不再拦表（2026-09-30 起在出题阶段校验），但「还没判定」与「写了地狱却拿不出
+        # 地狱特征」这两类填值建议可以在收口时按机器信号补一次；其余问题属于文案或证据
+        # 缺失，列出来等人工。
         def _is_difficulty(problem: str) -> bool:
             return ("任务难度" in problem or "G16" in problem or "G17" in problem
                     or "地狱特征" in problem or "难度特征" in problem)
 
         item = {"编号": task["编号"], "folder": folder, "问题": problems,
-                "难度类": [p for p in problems if _is_difficulty(p)]}
+                "难度类": [p for p in problems if _is_difficulty(p)],
+                "难度建议": notes}
         rest = [p for p in problems if not _is_difficulty(p)]
-        detected = flags.get(folder)
-        if detected and not rest:
+        if notes and detected and not rest:
             item["按机器信号补判定"] = detected["等级"]
             if args.execute:
                 write_difficulty_judgement(parent, folder, detected)

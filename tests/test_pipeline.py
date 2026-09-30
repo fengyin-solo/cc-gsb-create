@@ -902,8 +902,8 @@ def test_detect_difficulty_keeps_small_task_hard() -> None:
     assert C.detect_difficulty(facts)["等级"] == C.DIFFICULTY_HARD
 
 
-def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
-    """题面拿不出两项地狱特征时不许写「地狱」；按 2026-09-29 新口径降成困难就放行。"""
+def test_difficulty_no_longer_blocks_production(tmp_path: Path) -> None:
+    """2026-09-30 起难度不再在生产阶段拦：题面拿不出地狱特征也照常落表。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     task = C.select_tasks(parent, [1])[0]
@@ -911,7 +911,10 @@ def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
     row = RES.row_for(parent, task)
     row["任务难度"] = C.DIFFICULTY_HELL
     problems = RES.validate_row(parent, row)
-    assert any("G17" in item or "地狱特征" in item for item in problems), problems
+    assert not [item for item in problems if "G17" in item or "地狱特征" in item], problems
+    # 闸门没了，填值建议还在：题面拿不出两项地狱特征时建议按困难收
+    notes = RES.difficulty_advisory(parent, folder, row)
+    assert any("地狱特征" in item for item in notes), notes
 
     args = RES.build_parser().parse_args(
         ["difficulty", "--parent", str(parent), "--execute"])
@@ -922,8 +925,8 @@ def test_difficulty_gate_blocks_until_judged(tmp_path: Path) -> None:
     assert not RES.validate_row(parent, RES.row_for(parent, task))
 
 
-def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
-    """G16 下限：题面读不到对应类型的困难特征下限时不许落表。"""
+def test_difficulty_floor_is_advisory_only(tmp_path: Path) -> None:
+    """G16 下限下移到出题阶段：生产阶段只留档提示，写表不再被它拦下。"""
     parent = _build_fake_parent(tmp_path)
     folder = "99000031-codegen-1"
     wb_path = parent / C.WORKBOOK_NAME
@@ -934,11 +937,12 @@ def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
     ws.cell(row=2, column=4).value = "给链接库加一个收藏功能，能登记收藏人和收藏时间，重复收藏给出提示"
     wb.save(wb_path)
     RES.clear_prompt_cache()
+    RES.clear_difficulty_cache()
 
     task = C.select_tasks(parent, [1])[0]
     problems = RES.validate_row(parent, RES.row_for(parent, task))
-    assert any("G16" in item for item in problems), problems
-    # 跑题前也拦：这类题跑完就是废数据
+    assert not [item for item in problems if "G16" in item], problems
+    # 跑前的提示仍然算得出来（只写 runs/preflight-difficulty.json，不停批）
     assert RUN.difficulty_floor_problems(parent, [task])
     # 已经推送/交付完、没有待跑侧的题面不该把整批停住
     assert not RUN.difficulty_floor_problems(parent, [task], set())
@@ -989,8 +993,8 @@ def test_restage_backfills_written_rows_after_batch_signal_changes(tmp_path: Pat
         row["任务难度"] = C.DIFFICULTY_HELL
     RES.write_rows(parent, rows, replace=True)
     RES.clear_difficulty_cache()
-    assert any("G17" in item or "地狱特征" in item
-               for item in RES.validate_row(parent, RES.row_for(parent, task)))
+    # 闸门取消后触发重算的是填值建议：表里写地狱、题面拿不出地狱特征
+    assert RES.difficulty_advisory(parent, folder, RES.row_for(parent, task))
 
     args = RES.build_parser().parse_args(["restage", "--parent", str(parent), "--execute"])
     RES.cmd_restage(args)
@@ -998,8 +1002,8 @@ def test_restage_backfills_written_rows_after_batch_signal_changes(tmp_path: Pat
     assert meta["任务难度"] == C.DIFFICULTY_HARD
     after = {str(row["编号"]): row for row in RES.load_rows(parent)}
     assert after["1"]["任务难度"] == C.DIFFICULTY_HARD
-    assert not [item for item in RES.validate_row(parent, RES.row_for(parent, task))
-                if "G17" in item or "地狱特征" in item]
+    assert not [item for item in RES.difficulty_advisory(parent, folder, after["1"])
+                if "地狱特征" in item]
 
 
 def test_difficulty_accepts_written_hard_override(tmp_path: Path) -> None:

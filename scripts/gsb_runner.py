@@ -1145,17 +1145,20 @@ def t2_asset_problems(parent: Path, tasks: list[dict]) -> list[dict]:
 
 def difficulty_floor_problems(parent: Path, tasks: list[dict],
                               pending_folders: set[str] | None = None) -> list[dict]:
-    """跑题前按平台 G16 口径查一遍题面难度。
+    """按平台 G16 口径看一眼题面难度——**只留档提示，不再拦停**。
 
     平台 2026-09-29 起：题面真实难度不到「困难」的**直接废弃且不可返修**，
     改措辞、改难度字段都没用。cc10016 同一条新规则下 8 条里有 3 条是这样废掉的
-    （A/B 两轮白跑）。所以这道闸放在跑之前，而不是等到写表才发现。
+    （A/B 两轮白跑）。2026-09-30 起这道校验只在出题阶段做一次
+    （`$gsb-prompt-create` 的 `check_prompt_g16.py`，那边还区分「`Bug修复` / `feature迭代`
+    三档都收」的放宽口径），生产阶段不再重复拦：跑题、落表、建单都不看这条。
+    这里的结果写进 `runs/preflight-difficulty.json` 与 dry-run 输出，供人工回头核对。
 
-    判据与申诉口径见 `gsb_difficulty.py`；出题方确判困难时，按对应类型项数把特征按
-    「特征名: 题面原句」写进 `verify/round-1.meta.json` 的 `难度特征` 即可放行。
+    判据见 `gsb_difficulty.py`；确判困难时按对应类型项数把特征按「特征名: 题面原句」写进
+    `verify/round-1.meta.json` 的 `难度特征`，让这份留档和填值建议看起来一致。
 
     `pending_folders` 给了就只看这些还没跑完的任务：已经推送/已交付的题面即使现在读不到
-    困难特征（例如平台已经判废的历史条目），也不该把整条流水线停住。
+    困难特征（例如平台已经判废的历史条目），也不必再出现在提示清单里。
     """
     import gsb_difficulty as D
 
@@ -3252,8 +3255,8 @@ def cmd_run(args) -> None:
                       "batch_budget_minutes": args.batch_budget_minutes,
                       "plan": [unit_key(t, s) for t, s in units],
                       "already_pushed": already,
-                      # 跑之前就能看到哪些题面会被平台按 G16 判废（真跑时会直接拦停）
-                      "难度不达困难": [{"编号": item["编号"], "folder": item["folder"]}
+                      # 出题阶段的难度校验结果，这里只回显提示；跑题不再因它拦停
+                      "题面难度提示": [{"编号": item["编号"], "folder": item["folder"]}
                                        for item in thin]})
         return
     if not units:
@@ -3277,18 +3280,16 @@ def cmd_run(args) -> None:
     C.write_json(parent / "runs" / "preflight-difficulty.json", {
         "updated_at": C.now_iso(),
         "problems": thin_prompts,
-        "allow_thin_difficulty": bool(getattr(args, "allow_thin_difficulty", False)),
+        # 2026-09-30 起难度闸门下移到出题阶段：这份记录只留档，不再拦停跑题
+        "enforced": False,
+        "note": "题面难度在出题阶段（$gsb-prompt-create）校验；生产阶段只留档提示",
     })
-    if thin_prompts and not getattr(args, "allow_thin_difficulty", False):
+    if thin_prompts:
         sample = "；".join(
             f"{item['编号']} {item['folder']}" for item in thin_prompts[:6])
-        C.die(f"跑前难度检查拦下 {len(thin_prompts)} 条题面：{sample}。"
-              "这些题面按平台 G16 口径读不到对应类型的困难特征下限（普通两项；缺陷修复"
-              "三项全备：多模块整合 / 关键设计取舍 / 复杂技术关注点），跑完会被判"
-              "「题目难度达不到困难」直接废弃且不可返修。"
-              "换切入点重写题面，确判困难就按对应项数把特征按「特征名: 题面原句」写进该任务的 "
-              "verify/round-1.meta.json 的「难度特征」；明细见 runs/preflight-difficulty.json。"
-              "确认要冒险跑再加 --allow-thin-difficulty")
+        print(f"[preflight] 题面难度提示 {len(thin_prompts)} 条：{sample}。"
+              "难度校验在出题阶段（$gsb-prompt-create）做，这里只留档、不拦跑题；"
+              "明细见 runs/preflight-difficulty.json。", flush=True)
     budget_warnings = warn_budget_overrides(args)
     preflight = {"ok": True, "skipped": True} if args.skip_preflight else preflight_gateway(args)
     if preflight.get("rate_limited"):
@@ -3516,8 +3517,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="整批墙钟预算，到点不再开新轮")
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
         p.add_argument("--allow-thin-difficulty", action="store_true",
-                       help="跑前难度检查（平台 G16）拦下时照样起跑；默认拦停，"
-                            "因为这类题面跑完会被平台直接废弃且不可返修")
+                       help="（已废弃，保留兼容）跑前难度闸门 2026-09-30 起下移到出题阶段，"
+                            "生产阶段不再因题面难度拦停，这个参数已无作用")
         p.add_argument("--machine-parallel", type=int, default=0,
                        help="整机共享的网关并发额度（写进整机政策文件，0=沿用已设的；"
                             "所有项目共用这一份；当前整机安全上限为 5）")
