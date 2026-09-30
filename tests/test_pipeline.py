@@ -940,6 +940,9 @@ def test_difficulty_floor_blocks_a_thin_prompt(tmp_path: Path) -> None:
     assert any("G16" in item for item in problems), problems
     # 跑题前也拦：这类题跑完就是废数据
     assert RUN.difficulty_floor_problems(parent, [task])
+    # 已经推送/交付完、没有待跑侧的题面不该把整批停住
+    assert not RUN.difficulty_floor_problems(parent, [task], set())
+    assert RUN.difficulty_floor_problems(parent, [task], {task["子文件夹名称"]})
 
 
 def test_bugfix_difficulty_floor_requires_all_three_features() -> None:
