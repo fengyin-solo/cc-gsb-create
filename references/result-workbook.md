@@ -14,7 +14,7 @@
 | Harness | 固定 `Claude Code` |
 | Harness 版本 | 容器内 `claude --version` 取到的主版本号，A/B 必须一致；只填纯版本号（如 `2.1.197`），不能带 `(Claude Code)` 等后缀 |
 | A-模型名称 | A 侧实际模型；新跑固定 `auto_model/urm`，历史任务按当时实际值填 |
-| B-模型名称 | B 侧实际模型；新跑固定 `ark/urm-03`，历史任务按当时实际值填 |
+| B-模型名称 | B 侧实际模型；新跑固定 `auto_model/urm`（B 侧自 2026-09-30 起随 `ark/urm-03` 暂不可用改回同一模型），历史任务按当时实际值填 |
 | 操作系统 | 沿用旧口径，填 `MacOS/Linux` |
 | 环境可复现等级 | 按项目判一次全批复用；由 `gsb_result.py profile --detect` 从仓库实际内容判定，见下 |
 | 初始环境快照 | `https://github.com/<owner>/<repo>/commit/<base_commit>`，40 位完整 SHA |
@@ -80,7 +80,7 @@ python3 scripts/gsb_result.py restage --parent "$PARENT" --execute   # 补判定
 - `初始环境快照` 与两个产物快照都是 40 位 SHA 的 permalink，且两个产物的父提交都等于基准提交；
 - `A-SessionID` 与 `B-SessionID` 都存在且不相等；
 - A / B 两侧模型名称都存在；和 `runs/<side>/state.json` 的实际模型一致。历史记录缺模型
-  字段时按当时实际值回退，不拿新的 B 模型硬卡旧数据；
+  字段时按当时实际值回退，不拿新的 B 侧默认值硬卡旧数据；
 - 轨迹文件与录屏文件真实存在（本地路径模式下）；
 - 轨迹文件路径属于对应那一侧（`traces/A` 不能填成 `traces/B`），
   `A-SessionID` / `B-SessionID` 与事实卡一致；

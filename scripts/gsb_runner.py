@@ -88,7 +88,8 @@ CONCURRENCY_THROTTLE_MARKERS = (
 )
 AUTO_PARALLEL_CEILING = 5                # 单 Key 稳定档最多 5，保留 1 路防抖
 # 账号级 max_parallel_requests=6；整机留 1 路余量后按 5 收口。
-# A 侧先撞 TPM/504，B 侧更稳：分侧上限固定为 A=2、B=3。
+# 分侧上限暂时保持 A=2、B=3：2026-09-30 起 B 侧也改用 auto_model/urm，
+# 两侧同模型的原账面先不动，等重新压测后再调。
 DEFAULT_PARALLEL = C.DEFAULT_PARALLEL
 GATEWAY_CONCURRENCY_CEILING = 5
 SIDE_PARALLEL_CEILINGS = {"A": 2, "B": 3}
@@ -484,9 +485,9 @@ class ClaudeSlots:
     从铺工作区一路做到推送，收轨迹与推送（单次最慢 108 分钟、累计 7 小时）也占着
     模型槽位，等于拿并发去等网络。现在槽位在 `wait_side` 返回时立刻归还。
 
-    2026-09-29 再补一层 A / B 分模型额度：账号级 `max_parallel_requests=6`，但
-    A=auto_model/urm 先撞 TPM/504，B=ark/urm-03 更稳，所以不能只用一个总数池。
-    分侧槽位同样落在整机共享目录，多个项目并跑时也不会各自把 A 侧撑满。
+    2026-09-29 再补一层 A / B 分侧额度：账号级 `max_parallel_requests=6`，
+    分侧槽位落在整机共享目录，多个项目并跑时也不会各自把 A 侧撑满。
+    （2026-09-30 起 B 侧也改用 auto_model/urm，分侧账暂时保持 A=2、B=3。）
     """
 
     def __init__(self, limit: int, *, lease_dir: Path | None = None,
@@ -2220,7 +2221,7 @@ class GatewayPressure:
 
     `base_parallel` 是**整机基准**：并发由整机定，不再由各项目自己传 2 或 3。
     本项目自己的 `--parallel` 只是一道上限（`capacity` 取两者较小的那个）。
-    `side_parallel` 再给 A / B 分模型上限，避免 B 侧还有额度时被 A 侧先撞死。
+    `side_parallel` 再给 A / B 分侧上限，避免 B 侧还有额度时被 A 侧先撞死。
     """
 
     def __init__(self, parent: Path, parallel: int, *,
@@ -2685,7 +2686,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     continue
                 timeout = args.timeout if attempt == 1 else args.retry_timeout
                 if mode == "run":
-                    # 三道闸都要过：整机总额度、A/B 分模型额度、整机共享槽位。
+                    # 三道闸都要过：整机总额度、A/B 分侧额度、整机共享槽位。
                     # 分侧满了不能让队首的 A 挡住后面的 B，所以看 acquire_status
                     # 返回的是 side_full 还是 global_full。
                     capacity = max(

@@ -602,7 +602,7 @@ def test_side_models_are_recorded_from_each_side_not_hardcoded(
     task = C.select_tasks(parent, [1])[0]
     row = RES.row_for(parent, task)
     assert row["A-模型名称"] == "auto_model/urm"
-    assert row["B-模型名称"] == "ark/urm-03"
+    assert row["B-模型名称"] == "auto_model/urm"
     assert RES.validate_row(parent, row) == []
 
     # 历史任务两侧可能都是旧模型；校验只看这一侧实际记录，不按新默认硬卡。
@@ -613,8 +613,8 @@ def test_side_models_are_recorded_from_each_side_not_hardcoded(
               "B-模型名称": C.LEGACY_MODEL_NAME}
     assert RES.validate_row(parent, legacy) == []
 
-    # 结果表和实际侧记录对不上才拦。
-    bad = dict(row)
+    # 结果表和实际侧记录对不上才拦：B 侧历史上跑过 ark/urm-03，现在实际是 auto_model/urm。
+    bad = {**row, "B-模型名称": "ark/urm-03"}
     assert any("B-模型名称与这一侧实际运行模型不一致" in p
                for p in RES.validate_row(parent, bad))
 
@@ -651,7 +651,7 @@ def test_ensure_container_always_recreates_for_attempt_isolation(
     calls["removed"].clear()
     assert C.ensure_container(
         "x-A", tmp_path, tmp_path / "docker.env", "img:new",
-        model="ark/urm-03")["action"] == "recreated"
+        model="auto_model/urm")["action"] == "recreated"
     assert calls["removed"] == ["x-A"]
 
 
@@ -1375,7 +1375,7 @@ def test_side_ramp_uses_stability_window(tmp_path: Path) -> None:
 
 
 def test_side_parallel_degrades_only_matching_model(tmp_path: Path) -> None:
-    """模型侧 TPM/504 只降对应侧；账号级 max_parallel 才降整机。"""
+    """分侧 TPM/504 只降对应侧；账号级 max_parallel 才降整机。"""
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
 
     pressure.throttle(source="throttle|tokens per minute", side="A")
@@ -1680,6 +1680,7 @@ GSB_FIELDS = [
     {"field_key": "harness_version", "label": "Harness 版本", "is_required": True, "options": [], "max_length": 64},
     {"field_key": "x_a_model_name", "label": "A-模型名称", "is_required": True,
      "options": ["auto_model/urm", "ark/urm-03"], "max_length": 0},
+    # 平台 select 仍保留 ark/urm-03 供历史记录返修；新跑两侧都用 auto_model/urm。
     {"field_key": "x_b_model_name", "label": "B-模型名称", "is_required": True,
      "options": ["auto_model/urm", "ark/urm-03"], "max_length": 0},
     {"field_key": "os_platform", "label": "操作系统", "is_required": True,
@@ -1724,7 +1725,7 @@ def _submit_row(tmp_path: Path, **override) -> dict:
         "编号": 1, "子文件夹名称": "demo-1", "User Prompt": "给收藏页加分组视图。",
         "任务类型": "功能迭代", "任务难度": "困难", "语言/框架": "Vue 3 + Vite",
         "Harness": "Claude Code", "Harness 版本": "2.1.197", "操作系统": "MacOS/Linux",
-        "A-模型名称": "auto_model/urm", "B-模型名称": "ark/urm-03",
+        "A-模型名称": "auto_model/urm", "B-模型名称": "auto_model/urm",
         "环境可复现等级": "有外部依赖，未容器化",
         "初始环境快照": f"https://github.com/o/r/commit/{sha}",
         "A-SessionID": "sid-a", "A-轨迹文件": str(work / "traces" / "a.jsonl"),
@@ -1752,7 +1753,7 @@ def test_submit_payload_maps_task_type_and_uploads(tmp_path: Path) -> None:
     assert data["gsb_reason"] == GOOD_REASON
     assert data["os_platform"] == "MacOS/Linux"
     assert data["x_a_model_name"] == "auto_model/urm"
-    assert data["x_b_model_name"] == "ark/urm-03"
+    assert data["x_b_model_name"] == "auto_model/urm"
     assert data["a_trace_file"] == [] and data["b_screencast"] == ""
     assert [u["field_key"] for u in uploads] == ["a_trace_file", "b_trace_file", "a_screencast", "b_screencast"]
     assert [u["kind"] for u in uploads] == ["attachment", "attachment", "video", "video"]

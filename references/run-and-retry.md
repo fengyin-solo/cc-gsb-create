@@ -5,8 +5,8 @@
 - 镜像：`adminfather/benzhi-claude-code2:20260919`（2026-09-19 官方更新版）。这是**多架构**
   镜像，Intel 与 Apple 芯片用同一个镜像名、同一组命令，Docker 自己挑 `linux/amd64` 或
   `linux/arm64`；网关（`https://llm2.jzxhnh.com`）与 Git 都装在镜像里，宿主机不需要装
-  Claude Code 或 Git，也没有启动脚本要下。新跑模型按侧覆盖：A=`auto_model/urm`，
-  B=`ark/urm-03`。
+  Claude Code 或 Git，也没有启动脚本要下。新跑模型两侧都用 `auto_model/urm`（2026-09-30
+  起 `ark/urm-03` 暂不可用，B 侧改回同一模型）。
 - 官方镜像自带的 `entrypoint.sh` 要求"一次任务一个全新容器"（会话标记 + 空轨迹目录）。
   本 skill 也遵守这个边界：每次 attempt 在铺工作区前调用 `docker rm -f` 删除同侧旧容器，
   铺完工作区再新建容器；启动时用 `--entrypoint bash` 覆盖镜像 entrypoint，flags 与官方
@@ -42,13 +42,13 @@
 ## 并发：令牌池
 
 全局同时跑 claude 的容器默认从 5 起，一个任务的两侧各占一个令牌。
-整机总额度 5，其中 A=auto_model/urm 最多 2、B=ark/urm-03 最多 3。
+整机总额度 5，分侧 A 最多 2、B 最多 3（2026-09-30 起两侧都跑 auto_model/urm）。
 其余环节按下面的上限并起来：
 
 | 环节 | 占令牌 | 并行度 |
 |---|---|---|
 | seed（rsync + 校验） | 否 | 6 |
-| 跑 claude | 是 | 整机默认/上限 5；A 侧最多 2、B 侧最多 3；对应模型异常时单独降档 |
+| 跑 claude | 是 | 整机默认/上限 5；A 侧最多 2、B 侧最多 3；对应侧异常时单独降档 |
 | 采集轨迹 + 校验 | 否 | 6 |
 | 提交推送 + 回读 | 否 | 4 |
 | 装依赖 + 构建 | 否 | 2 |
@@ -251,9 +251,11 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 网关返回的账号级硬上限是 `max_parallel_requests=6`；保留 1 路给生产侧内部请求和
 抖动余量，整机按 5 收口。
 
-分侧上限不是拍脑袋：`auto_model/urm` 在高并发下更容易先出 TPM/504，
-`ark/urm-03` 更稳，因此 A 固定最多 2、B 固定最多 3。若某侧撞到模型组限流，
-只降对应侧；只有错误明确是 `max_parallel_requests`、5xx 或整机共享压力时才降整机。
+分侧上限不是拍脑袋：2026-09-29 分模型压测时 `auto_model/urm` 在高并发下更容易先出
+TPM/504，`ark/urm-03` 更稳，当时定的是 A 最多 2、B 最多 3。2026-09-30 起
+`ark/urm-03` 暂不可用、B 侧也改用 `auto_model/urm`，两侧同模型；分侧账暂时保持原值
+（A2/B3），等重新压测后再调。若某侧撞到模型组限流，只降对应侧；只有错误明确是
+`max_parallel_requests`、5xx 或整机共享压力时才降整机。
 
 **降档之后怎么爬回来（2026-09-30 改）**：升档不再要求「连续 6 个侧成功」。一个侧要
 20–60 分钟，6 连成功在最低档时等于 2–6 小时才走一步、四级爬满要 10–24 小时；而实测里
@@ -292,8 +294,11 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 | A2+B2，叠加生产 1 路 = 5 | 连续两轮全过 | 整机按 5 可用 |
 | A2+B3，或 A1+B4，叠加生产 1 路 = 6 | 各出现 1 个 429 | 账号级 `max_parallel_requests=6`，不要顶满 |
 
-结论：**整机默认并发 5，A=2、B=3；A 侧异常单独降档，账号级并发或 5xx 才降整机；
-稳定后再分侧恢复。**
+上面 B 侧的几行是 2026-09-29 用 `ark/urm-03` 测的；2026-09-30 起 B 侧也改用
+`auto_model/urm`，B 侧并发上限应重新压测后再定，现在先沿用 A2/B3。
+
+结论：**整机默认并发 5，分侧 A=2、B=3（两侧同模型后暂时沿用）；A 侧异常单独降档，
+账号级并发或 5xx 才降整机；稳定后再分侧恢复。**
 要固定并发用 `--no-auto-parallel`；多项目共享时 `--parallel-ceiling` 会限制到
 本项目拿到的份额，避免一个项目探满整机额度。`machine-parallel.json` 里的整机政策
 始终是硬上限：政策若低于 5，本批次就从政策值起跑，auto 也不会再升过政策。
@@ -303,8 +308,8 @@ python3 scripts/gsb_supervise.py --parent "$PARENT" --range 1-26 \
 而让两个 worker 抢同一端口。
 
 每次起容器时同时覆盖 `ANTHROPIC_MODEL`、三个默认别名和
-`CLAUDE_CODE_SUBAGENT_MODEL`，避免 B 侧主请求用了新模型、Claude Code 内部子任务又掉回
-旧模型。容器启动后回读 `ANTHROPIC_MODEL`，收轨迹后再按轨迹里的 `model` 值复核；
+`CLAUDE_CODE_SUBAGENT_MODEL`，避免某一侧主请求用了指定模型、Claude Code 内部子任务
+又掉回旧模型。容器启动后回读 `ANTHROPIC_MODEL`，收轨迹后再按轨迹里的 `model` 值复核；
 不一致按这一侧失败处理。`runs/<side>/state.json` 保存实际值，结果表与平台提交只认这个值，
 历史记录缺字段时按当时的 `auto_model/urm` 回退。
 

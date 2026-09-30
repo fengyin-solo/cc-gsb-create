@@ -36,9 +36,12 @@ RESULT_SHEET = "gsb"
 DEFAULT_IMAGE = "adminfather/benzhi-claude-code2:20260919"
 DEFAULT_KEY_FILE = "~/.codex/coding-agent-satisfaction/docker.env"
 LEGACY_MODEL_NAME = "auto_model/urm"
+# 2026-09-30 起 ark/urm-03 暂不可用，B 侧也改用 auto_model/urm，两侧同一个模型。
+# 分侧覆盖与逐侧回读仍然保留：历史任务按 state.json 里记的实际模型提交，
+# 不按这里的新默认值追溯改写。
 SIDE_MODEL_NAMES = {
     "A": "auto_model/urm",
-    "B": "ark/urm-03",
+    "B": "auto_model/urm",
 }
 MODEL_ENV_KEYS = (
     "ANTHROPIC_MODEL",
@@ -50,9 +53,10 @@ MODEL_ENV_KEYS = (
 
 # 模型并发默认起点：5 路。
 #
-# 2026-09-29 分模型实测：网关账号级 max_parallel_requests=6；A=auto_model/urm
-# 与 B=ark/urm-03 共用一个 key。保留 1 路给生产侧内部请求和抖动余量，整机按 5
-# 收口；单模型侧上限按 A=2、B=3，避免 A 侧先撞 TPM/504。
+# 2026-09-29 分模型实测：网关账号级 max_parallel_requests=6；两侧模型请求共用
+# 同一个 key。保留 1 路给生产侧内部请求和抖动余量，整机按 5 收口；分侧上限暂时
+# 保持 A=2、B=3（2026-09-30 起 B 侧也改用 auto_model/urm，两侧同模型，等重新
+# 压测后再调分侧账）。
 # 实际硬上限由 gsb_runner.GATEWAY_CONCURRENCY_CEILING 管。
 DEFAULT_PARALLEL = 5
 

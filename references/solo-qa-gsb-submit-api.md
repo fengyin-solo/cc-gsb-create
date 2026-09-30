@@ -56,7 +56,7 @@
 | `harness` | Harness | select | R L | `Harness`（固定 `Claude Code`） |
 | `harness_version` | Harness 版本 | text | R L | `Harness 版本`（只填纯版本号，如 `2.1.197`；不能带 `(Claude Code)`） |
 | `x_a_model_name` | A-模型名称 | select | R | `A-模型名称`（新跑 `auto_model/urm`；历史任务按实际值） |
-| `x_b_model_name` | B-模型名称 | select | R | `B-模型名称`（新跑 `ark/urm-03`；历史任务按实际值） |
+| `x_b_model_name` | B-模型名称 | select | R | `B-模型名称`（新跑 `auto_model/urm`；历史任务按实际值） |
 | `os_platform` | 操作系统 | select | R L | `操作系统`（`MacOS/Linux` 或 `Windows`） |
 | `repro_level` | 环境可复现等级 | select | R | `环境可复现等级` |
 | `env_snapshot` | 初始环境快照 | url | R | `初始环境快照`（40 位 SHA permalink） |
@@ -78,7 +78,8 @@
 **交付完整性四列的字段名以平台为准**（当前实测叫 `a_score_delivery` / `a_desc_delivery` /
 `b_score_delivery` / `b_desc_delivery`）：`gsb_submit.py` 在 `INTEGRITY_FIELDS` 里按候选顺序
 取第一个在当前 schema 里存在的名字，四个字段一个都对不上就直接报错停下，不猜名字硬发。
-模型名称两列的选项当前都是 `auto_model/urm` / `ark/urm-03`，返修时不锁定。表单字段数和
+模型名称两列的选项当前都是 `auto_model/urm` / `ark/urm-03`（`ark/urm-03` 只留给历史
+记录返修，新跑两侧都用 `auto_model/urm`），返修时不锁定。表单字段数和
 `schema_fingerprint` 会随平台配置变化，每次建单前都要重新取一次 schema
 （`gsb_submit.py` 本来就这么做），别用旧的指纹。
 

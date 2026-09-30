@@ -6,7 +6,8 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 # CC GSB Pair-wise 数据生产
 
 一条数据 = 一道题跑两次。A、B 用同一个提示词、同一个 Harness 与版本、同一台机器，
-但新跑模型按侧固定：A 用 `auto_model/urm`，B 用 `ark/urm-03`。两个会话都只跑首轮，
+但新跑模型两侧固定用 `auto_model/urm`（2026-09-30 起 `ark/urm-03` 暂不可用，B 侧随之
+改回同一模型）。两个会话都只跑首轮，
 不做任何追加交互，也不存在修复轮。两侧都跑完以后，把两次产物一起
 提交推送到 A、B 两条固定分支（单侧先落地只算 `ready`，见下），各录一段 720p 90 秒以内的运行录屏，
 再从过程与产物两方面判断哪一次更好，
@@ -374,7 +375,7 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
 - 全局 `--range` 会套到每个项目上：哪个项目没有这些编号，会在开跑前一次性报出来
   （各项目编号集合不一样，别指望一个 `--range` 通吃）。
 - **并发额度整批共享，不让一个项目吃满**：`--parallel`（默认 5；账号级硬上限 6，保留 1 路余量，见「实测容量」）是整个批次共用的网关额度；
-  其中 A=`auto_model/urm` 最多 2、B=`ark/urm-03` 最多 3，模型侧限流只降对应侧。
+  其中 A 侧最多 2、B 侧最多 3（2026-09-30 起两侧都跑 `auto_model/urm`），模型侧限流只降对应侧。
   下一个项目还有余额时就并排起。在跑项目的占用按
   `min(它拿到的额度, 它还剩多少侧)` 实时算——只剩一两侧在重试的项目再怎么也不会超过 1~2 个槽，
   剩下的额度立刻让给下一个项目。2026-09-21 踩过的坑：cc-01685 只剩 1 侧在重试，
@@ -598,7 +599,7 @@ python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
 | `verify/round-1.integrity-review.json` | `gsb_integrity.py review --execute` 写 | 完整性描述的逐句复核结果，可疑句必须为 0 才允许写表与提交 |
 | `verify/round-1.same-adversarial.json` | `gsb_reason.py adversarial --execute` 写 | 判 Same 的独立复核结果（判定、说明、用到的锚点），判定不是"确实等价"就拦住 |
 | `verify/round-1.reason-review.json` | `gsb_reason.py review --execute` 写 | 逐句复核结果，可疑句必须为 0 才允许写表与提交 |
-| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值。模型不从 meta 覆盖，新的固定口径是 A=`auto_model/urm`、B=`ark/urm-03`。2026-09-29 平台新口径后还要按需写 `难度特征`（G16 申诉：普通类型两项、缺陷修复三项「特征名: 题面原句」）与 `地狱特征`（G17 举证：两项地狱特征原句），原句必须逐字出现在题面里，见「难度判定」一节 |
+| `verify/round-1.meta.json`（可选） | 按题判定 | `任务难度` + `判定依据`、`语言/框架` 等，用来覆盖父目录 `gsb-project-profile.json` 的默认值。模型不从 meta 覆盖，新的固定口径是两侧都用 `auto_model/urm`（B 侧自 2026-09-30 起随 `ark/urm-03` 暂不可用改回）。2026-09-29 平台新口径后还要按需写 `难度特征`（G16 申诉：普通类型两项、缺陷修复三项「特征名: 题面原句」）与 `地狱特征`（G17 举证：两项地狱特征原句），原句必须逐字出现在题面里，见「难度判定」一节 |
 
 判 `Same` 的记录还必须在 `round-1.reason.json` 里带 `Same核查`（`需求覆盖` / `可运行性` /
 `改动质量` / `过程` 四项，每项 ≥30 汉字、合计 ≥120，至少两项落到锚点里的具体对象）；
@@ -639,7 +640,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 闸门 | 由谁拦 | 拦什么 |
 |---|---|---|
 | 同基准提交 | `gsb_runner.py` seed/push | 两侧 HEAD 不等于 `base_commit`、工作区不干净；零改动按无效轮重跑 |
-| 同提示词 / 同 Harness / 分侧模型 | `gsb_runner.py` run、`gsb_result.py validate` | 提示词逐字取自工作簿同一行；两侧使用同一个跑题镜像 `adminfather/benzhi-claude-code2:20260919`、网关 `https://llm2.jzxhnh.com` 与同一个 `claude --version`，但新跑模型固定为 A=`auto_model/urm`、B=`ark/urm-03`；容器实际模型和轨迹里的模型必须与这一侧记录一致。历史记录按当时实际模型提交，不追认新的 B 默认值 |
+| 同提示词 / 同 Harness / 分侧模型 | `gsb_runner.py` run、`gsb_result.py validate` | 提示词逐字取自工作簿同一行；两侧使用同一个跑题镜像 `adminfather/benzhi-claude-code2:20260919`、网关 `https://llm2.jzxhnh.com` 与同一个 `claude --version`，新跑模型两侧固定为 `auto_model/urm`（2026-09-30 起 B 侧随 `ark/urm-03` 暂不可用改回）；容器实际模型和轨迹里的模型必须与这一侧记录一致。历史记录按当时实际模型提交，B 侧跑过的 `ark/urm-03` 不追认新默认值 |
 | 跑前 T2 资产 | `gsb_runner.py` preflight | 仓库自带 `.agents/skills`、`.claude`、`.codex` 或 `CLAUDE.md` 时先停；这些内容一旦被模型读取，平台按 T2 skill/memory 作弊判不可返修。确认要排查才加 `--allow-t2-assets` |
 | 轨迹 T2 早拦 | `gsb_runner.py` trace_safety_problems | 收轨迹后、commit 前扫 skill 路径读取与先验知识自述；命中按 model 风险重跑，不进录屏、不提交 |
 | 容器现场干净 | `gsb_runner.py` run_attempt | 每次 attempt 先归档旧证据，再 `docker rm -f` 删除整只同侧容器，重铺工作区后新建容器；旧 `claude`、`node`、`vite`、端口监听与内存代码都不可能跨轮保留。起跑后仍检查 `/home/node/.claude/projects`、`shell-snapshots`、`todos` 与 `/tmp`，作为发现外部复用容器的双保险 |
