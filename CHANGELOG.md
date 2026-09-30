@@ -1,5 +1,27 @@
 # 变更记录
 
+## 2026-09-30 不再掐掉「正在被网关重试」的侧；软下限 2→3
+
+- 现场（wx10005，60 轮尝试 / 71 个 stream）：**48.2% 的模型墙钟没有产出**——stalled
+  15 轮 7.98h、environment_failed 10 轮 4.80h、timeout 4 轮 4.50h。其中 15 轮 stalled
+  **全部**发生在网关重试中（retries 4~27），被杀那一刻 `last_retry_age` 恰好是
+  180.1 / 180.2 秒：`GATEWAY_SIGNAL_GRACE_SECONDS=180` 的比重试间隔短一点点，正在等
+  下一次重试的进程被判成卡住。13 个被掐的侧里 7 个下次重跑就成功，每次白扔 17~39 分钟。
+  同期数据还显示模型本来就能自己扛过去：成功的 31 轮里 29 轮（94%）撞过 429/5xx 才跑完，
+  中位重试 7 次、最多 50 次。
+- **卡住判定**：保护窗 180→`GATEWAY_SIGNAL_GRACE_SECONDS`（900 秒），并按「最近一次重试
+  间隔 × 3」跟着退避节奏放宽、封顶 `GATEWAY_SIGNAL_GRACE_MAX_SECONDS`（1 小时）；只有
+  「既没有重试/限流信号、也没有任何输出」才判真卡住。被保护时每 5 分钟打一条
+  「已超卡住阈值…继续等它自己恢复」，便于事后核对。按新规则回放这 15 轮，15/15 不再被掐。
+- **软下限**：`AUTO_SOFT_FLOOR` 2→3。同组数据里并发 3/4/5 的成功率是 57%/53%/55%、
+  每小时重试 17.6/17.0/21.5——降并发既没提高成功率、也没减轻网关压力，只是少跑一路。
+- 改动落在 `gsb_runner.py`（`GATEWAY_SIGNAL_GRACE_SECONDS` /
+  `GATEWAY_SIGNAL_GRACE_MAX_SECONDS` / `AUTO_SOFT_FLOOR`、`StreamWatcher.retry_gap`、
+  `StreamWatcher.gateway_grace`、`wait_side` 的保护分支与提示日志、`snapshot()` 增加
+  `retry_gap`），口径同步到 `SKILL.md` 与 `references/run-and-retry.md`，测试补了
+  「保护窗跟退避节奏放宽且封顶」「越过阈值但有网关重试时不判 stalled」两条，
+  并更新软下限断言。
+
 ## 2026-09-30 生产阶段取消难度闸门（校验只在出题阶段）
 
 - 背景：题面难度（平台 G16 下限 / G17 上限）在 `$gsb-prompt-create` 出题阶段已经逐条过过

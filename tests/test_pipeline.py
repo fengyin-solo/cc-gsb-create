@@ -1411,16 +1411,44 @@ def test_shared_model_ignores_stale_side_degradation(tmp_path: Path) -> None:
 
 
 def test_downgrade_soft_floor_keeps_gateway_noise_above_one(tmp_path: Path) -> None:
-    """5xx / unknown 这类证据最多降到软下限；明确的并发类限流才允许降到 1。"""
+    """5xx / unknown 这类证据最多降到软下限 3；明确的并发类限流才允许降到 1。"""
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     for source in ("throttle|5xx_error_status", "throttle|unknown") * 4:
         pressure.last_downgrade = 0            # 跨过去重窗，每次都算一条新证据
         pressure.throttle(source=source)
-    assert pressure.base == RUN.AUTO_SOFT_FLOOR == 2
+    assert pressure.base == RUN.AUTO_SOFT_FLOOR == 3
 
-    pressure.last_downgrade = 0
-    pressure.throttle(source="throttle|max_parallel_requests")
+    for _ in range(5):                         # 自己撞的并发限流才降到最低档
+        pressure.last_downgrade = 0
+        pressure.throttle(source="throttle|max_parallel_requests")
     assert pressure.base == 1                  # 自己撞的并发限流才降到最低档
+
+
+def test_gateway_grace_follows_retry_backoff_and_is_capped(tmp_path: Path) -> None:
+    """保护窗跟着重试退避节奏放宽，但封顶一小时。"""
+    stream = tmp_path / "stream.jsonl"
+    stream.write_text("", encoding="utf-8")
+    watcher = RUN.StreamWatcher(stream)
+    assert watcher.gateway_grace() == RUN.GATEWAY_SIGNAL_GRACE_SECONDS
+    watcher.retry_gap = 400.0                       # 网关退避到 400 秒一次
+    assert watcher.gateway_grace() == 1200          # 3 × 间隔
+    watcher.retry_gap = 4 * 3600.0                  # 退避拉得很长
+    assert watcher.gateway_grace() == RUN.GATEWAY_SIGNAL_GRACE_MAX_SECONDS
+
+
+def test_wait_side_survives_stall_threshold_while_gateway_retries(tmp_path: Path) -> None:
+    """越过卡住阈值时只要网关还在重试就不掐（2026-09-30：15 轮 stalled 全在重试中）。"""
+    parent = tmp_path / "parent"
+    folder = "99000031-codegen-1"
+    runs = parent / folder / "runs" / "A"
+    runs.mkdir(parents=True)
+    (runs / "round-1.stream.jsonl").write_text(
+        '{"type":"system","subtype":"api_retry","attempt":1}\n', encoding="utf-8")
+    task = {"子文件夹名称": folder, "编号": 1, "提示词": "x", "任务类型": "代码生成"}
+    out = RUN.wait_side(parent, task, "A", timeout=0.2, since=time.time(),
+                        stall_seconds=1, tool_stall_seconds=1)
+    assert out.get("timeout") is True
+    assert not out.get("stalled")
 
 
 def test_health_probe_ramps_after_streak_and_never_derates(tmp_path: Path) -> None:

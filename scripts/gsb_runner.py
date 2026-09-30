@@ -95,7 +95,10 @@ DRAIN_FILE_NAME = "runner.drain"
 AUTO_RAMP_SUCCESSES = 1                  # 稳定窗口内至少成功几个侧才尝试升一档
 AUTO_RAMP_COOLDOWN_SECONDS = 300         # 升档后至少稳定这么久才允许继续升
 AUTO_RAMP_STABLE_SECONDS = 300           # 距上次「并发类限流」至少安静这么久才允许升档
-AUTO_SOFT_FLOOR = 2                      # 5xx / unknown / infra 这类非并发证据的最低档
+# 2026-09-30 二次实测（wx10005 60 轮尝试）：并发 3 / 4 / 5 的成功率分别是 57% / 53% / 55%，
+# 每小时重试 17.6 / 17.0 / 21.5——降并发既没提高成功率、也没减轻网关压力，只是少跑一路。
+# 所以软下限抬到 3：5xx / unknown 只把并发压到 3，不再停到 1~2 路慢慢爬。
+AUTO_SOFT_FLOOR = 3                      # 5xx / unknown / infra 这类非并发证据的最低档
 DOWNGRADE_DEDUP_SECONDS = 120            # 同一波抖动里最多扣一档，避免一次连掉几级
 HEALTH_PROBE_SECONDS = 300               # 降档期每 5 分钟发一次真实生成健康探针
 HEALTH_PROBE_OK_STREAK = 3               # 探针连续通过这么多次才允许 +1
@@ -125,7 +128,13 @@ GLOBAL_THROTTLE_SOURCE_MARKERS = (
     "probe_", "infra|",
 )
 # 网关若返回限流或 5xx，调度器按 PRESSURE_STEPS 自动降档并重排，不把整批冻住。
-GATEWAY_SIGNAL_GRACE_SECONDS = 180       # 最近有重试/限流信号时，不判真实 stalled
+# 最近有重试/限流信号时，不判真实 stalled。2026-09-30 实测把它从 180 秒抬到 900 秒：
+# wx10005 有 15 轮被判「卡住」掐掉，全部处于网关重试中（retries 4~27），被杀那一刻的
+# last_retry_age 恰好是 180.1 / 180.2 秒——就是保护窗比重试间隔短一点点，把它判死了。
+# 13 个被掐的侧里有 7 个下次重跑就成功，等于每次白扔 17~39 分钟。
+GATEWAY_SIGNAL_GRACE_SECONDS = 900
+# 退避拉长时保护窗跟着长，但封顶 1 小时（单轮 timeout 本来就是 60 分钟，兜得住）。
+GATEWAY_SIGNAL_GRACE_MAX_SECONDS = 3600
 GATEWAY_WAIT_MAX_SECONDS = 30 * 60       # 单次限流等待上限，保持进程现场不从头重跑
 GATEWAY_WAIT_TOTAL_MAX_SECONDS = 45 * 60 # 单次尝试累计等待上限，避免反复恢复卡死
 GATEWAY_WAIT_POLL_SECONDS = 30
@@ -726,6 +735,7 @@ class StreamWatcher:
         self.bytes = 0
         self.last_retry_at = 0.0
         self.last_throttle_at = 0.0
+        self.retry_gap = 0.0        # 最近一次「相邻两次 api_retry」的间隔
 
     def poll(self) -> None:
         try:
@@ -750,7 +760,10 @@ class StreamWatcher:
         self.retries += retries
         self.retries_since_progress += retries
         if retries:
-            self.last_retry_at = time.time()
+            now = time.time()
+            if self.last_retry_at:
+                self.retry_gap = max(0.0, now - self.last_retry_at)
+            self.last_retry_at = now
         lowered = text.lower()
         if any(token in lowered for token in self.THROTTLE_TOKENS):
             self.throttled += 1
@@ -763,8 +776,21 @@ class StreamWatcher:
             # 有落地动作就说明网关还在供模型干活，连续重试计数清零
             self.retries_since_progress = 0
 
+    def gateway_grace(self, grace_seconds: int | None = None) -> int:
+        """当前生效的保护窗：跟着网关退避节奏放宽，封顶 GATEWAY_SIGNAL_GRACE_MAX_SECONDS。
+
+        网关把重试间隔拉到几分钟时，固定窗会长在边界上（实测 last_retry_age=180.1s
+        被杀），所以按「最近一次重试间隔 × 3」放宽。
+        """
+        grace = max(1, int(GATEWAY_SIGNAL_GRACE_SECONDS
+                           if grace_seconds is None else grace_seconds))
+        if self.retry_gap:
+            grace = min(GATEWAY_SIGNAL_GRACE_MAX_SECONDS,
+                        max(grace, int(self.retry_gap * 3)))
+        return grace
+
     def gateway_signal_recent(self, now: float | None = None,
-                              grace_seconds: int = GATEWAY_SIGNAL_GRACE_SECONDS) -> bool:
+                              grace_seconds: int | None = None) -> bool:
         """最近有没有明确的网关重试/限流信号。
 
         有信号时不能按普通 stalled 处理；否则恰好卡在 429/504 重试等待里的进程
@@ -772,7 +798,7 @@ class StreamWatcher:
         """
         now = time.time() if now is None else now
         latest = max(self.last_retry_at, self.last_throttle_at)
-        return bool(latest and now - latest <= max(1, int(grace_seconds)))
+        return bool(latest and now - latest <= self.gateway_grace(grace_seconds))
 
     def snapshot(self, started: float) -> dict:
         now = time.time()
@@ -781,6 +807,7 @@ class StreamWatcher:
                 "tool_uses": self.tool_uses, "retries": self.retries,
                 "retries_since_progress": self.retries_since_progress,
                 "throttled": self.throttled, "stream_bytes": self.bytes,
+                "retry_gap": round(self.retry_gap, 1) if self.retry_gap else None,
                 "last_retry_age": (round(now - self.last_retry_at, 1)
                                    if self.last_retry_at else None),
                 "last_throttle_age": (round(now - self.last_throttle_at, 1)
@@ -809,6 +836,7 @@ def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float
     deadline = started + timeout
     watcher = StreamWatcher(paths["stream"])
     watcher.offset = max(0, int(start_offset))
+    last_stall_nudge = 0.0
     while time.time() < deadline:
         watcher.poll()
         now = time.time()
@@ -819,12 +847,24 @@ def wait_side(parent: Path, task: dict, side: str, *, timeout: int, since: float
             return {"folder": folder, "side": side, "exit_code": int(text),
                    "progress": watcher.snapshot(started), "offset": watcher.offset}
         gateway_recent = watcher.gateway_signal_recent(now)
-        if (stall_seconds and now - watcher.last_progress > stall_seconds
-                and not gateway_recent):
+        idle_over = bool(stall_seconds and now - watcher.last_progress > stall_seconds)
+        tool_over = bool(tool_stall_seconds
+                         and now - watcher.last_tool_progress > tool_stall_seconds)
+        if (idle_over or tool_over) and gateway_recent:
+            # 已经越过判死线，但网关正在重试：不杀，让它自己恢复（2026-09-30 定）。
+            # 每 5 分钟最多提示一次，方便事后数这条保护救回来多少次。
+            if now - last_stall_nudge >= 300:
+                last_stall_nudge = now
+                latest_signal = max(watcher.last_retry_at, watcher.last_throttle_at)
+                print(f"[{folder}-{side}] 已超卡住阈值（idle {round(now - watcher.last_progress)}s"
+                      f" / tool {round(now - watcher.last_tool_progress)}s），但网关在重试中"
+                      f"（连续重试 {watcher.retries_since_progress} 次，"
+                      f"距上次网关信号 {round(now - latest_signal)}s，"
+                      f"保护窗 {round(watcher.gateway_grace())}s），继续等它自己恢复", flush=True)
+        elif idle_over:
             return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
                     "progress": watcher.snapshot(started), "offset": watcher.offset}
-        if (tool_stall_seconds and now - watcher.last_tool_progress > tool_stall_seconds
-                and not gateway_recent):
+        elif tool_over:
             return {"folder": folder, "side": side, "exit_code": None, "stalled": True,
                     "stall_reason": "thinking_only", "progress": watcher.snapshot(started),
                     "offset": watcher.offset}
