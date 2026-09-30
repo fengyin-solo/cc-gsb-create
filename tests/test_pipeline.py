@@ -404,12 +404,15 @@ def _build_fake_parent(tmp_path: Path) -> Path:
     ws = wb.active
     ws.title = C.WORKBOOK_SHEET
     ws.append(["子文件夹名称", "任务类型", "编号", "提示词", "提示词类型", "状态", "备注", "更新时间"])
-    # 题面要能过 2026-09-29 起的 G16 普通类型下限（三项困难特征至少成立两项）：
-    # 这里给了「多模块整合」（看板与收藏列表、标签页三处一致）
-    # 与「关键设计取舍」（重复收藏只留最新一次、历史按当时标签保留）。
+    # 题面要能过 2026-09-29 G16 下限 + 2026-09-30 硬证据层：
+    # 「多模块整合」（看板与收藏列表、标签页三处一致）
+    # +「关键设计取舍」（重复收藏只留最新一次、历史按当时标签保留）
+    # +「并发与幂等」硬证据（并发提交两次只允许成功一次）；
+    # 少了最后那句就是被平台判废的形态，floor 会直接拦下。
     ws.append([folder, "代码生成", 1,
                "给链接库加一个收藏总览看板：看板上的条数要与收藏列表、标签页三处保持一致；"
-               "同一链接重复收藏只留最新一次，历史收藏仍按当时的标签保留。",
+               "同一链接重复收藏只留最新一次，历史收藏仍按当时的标签保留；"
+               "同一链接并发提交两次收藏只允许成功一次。",
                "主提示词", "已生成", "", ""])
     wb.save(parent / C.WORKBOOK_NAME)
 
@@ -943,7 +946,8 @@ def test_bugfix_difficulty_floor_requires_all_three_features() -> None:
     """缺陷修复必须三项全备；同样两项特征的题按普通类型可过、按缺陷修复不可过。"""
     prompt = (
         "请修复库存看板上的条数与库存列表保持一致；"
-        "历史记录仍按当时的判定口径保留。"
+        "历史记录仍按当时的判定口径保留；"
+        "同一批数据重复送两遍只入一次。"
     )
 
     assert not D.floor_problems(prompt, "代码生成")
@@ -1282,10 +1286,11 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
 
 
 def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
-    """整机稳定档固定最多 5：连续成功不再向上探，撞限流仍按 1 递减。"""
+    """整机稳定档固定最多 5：稳定够久且攒够成功数才升，撞限流仍按 1 递减。"""
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
+    pressure.stable_since = 0
 
     for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
         pressure.note_success()
@@ -1317,11 +1322,53 @@ def test_auto_parallel_respects_shared_machine_policy(tmp_path: Path) -> None:
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
+    pressure.stable_since = 0
     for _ in range(RUN.AUTO_RAMP_SUCCESSES * 2):
         pressure.note_success()
 
     assert pressure.auto_ceiling == 5
     assert pressure.base == 5 and pressure.parallel == 5
+
+
+def test_gateway_5xx_derates_but_keeps_stability_window(tmp_path: Path) -> None:
+    """网关自己的 5xx 只降一档，不清稳定窗口与成功计数；并发类限流才清零。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    pressure.last_ramp = 0
+    pressure.stable_since = time.time() - (RUN.AUTO_RAMP_STABLE_SECONDS + 60)
+    pressure.note_success()                      # 稳定窗口里先攒 1 个成功侧
+    assert pressure.successes == 1
+    window_before = pressure.stable_since
+
+    pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 4                    # 照旧降一档
+    assert pressure.successes == 1               # 但不清零
+    assert pressure.stable_since == window_before
+    pressure.note_success()                      # 攒够 2 个侧 + 窗口够久 → 升回去
+    assert pressure.base == 5
+
+    pressure.throttle(source="throttle|max_parallel_requests")
+    assert pressure.base == 4
+    assert pressure.successes == 0               # 并发类限流清零
+    pressure.note_success()
+    pressure.note_success()
+    assert pressure.base == 4                    # 窗口没到，不许立刻升回来
+
+
+def test_side_ramp_uses_stability_window(tmp_path: Path) -> None:
+    """分侧升档同样看稳定窗口：并发类限流只降对应侧并清该侧计数，攒够才回。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    pressure.stable_since = 0
+    pressure.side_stable_since = {side: 0 for side in RUN.SIDE_PARALLEL_CEILINGS}
+    pressure.side_last_ramp = {side: 0 for side in RUN.SIDE_PARALLEL_CEILINGS}
+
+    pressure.throttle(source="throttle|tokens per minute", side="A")
+    assert pressure.side_limit("A") == 1          # 只降 A 这一侧
+    assert pressure.parallel == 5                 # 整机不动
+    assert pressure.side_successes["A"] == 0      # 并发类限流清该侧计数
+    pressure.note_success("A")
+    assert pressure.side_limit("A") == 1          # 只攒到 1 个，还不够
+    pressure.note_success("A")
+    assert pressure.side_limit("A") == 2          # 窗口够久 + 攒够 2 个 → 回到 A 的上限
 
 
 def test_side_parallel_degrades_only_matching_model(tmp_path: Path) -> None:

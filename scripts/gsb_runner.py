@@ -71,8 +71,21 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
-AUTO_RAMP_SUCCESSES = 6                  # auto 模式下连续成功多少个侧才尝试升一档
+# 2026-09-30 起：升档不再只看「连续 6 个侧」，改成「稳定窗口里攒够几个侧」。
+# 依据：一个侧要 20–60 分钟，6 连成功在 base=1 时等于 2–6 小时才走一步，四级爬满
+# 要 10–24 小时；而近 20 小时实测里最大的一块失败是网关自己的 5xx（+14 次，比
+# 我们自己撞并发的 max_parallel_requests +8 次还多），一次 5xx 就把连续计数清零，
+# 等于让网关的抖动决定我们永远停在低档。现在：5xx 照旧降档但不清稳定窗口，
+# 只有并发类限流才清；稳定够久且攒够 AUTO_RAMP_SUCCESSES 个侧就升一档。
+AUTO_RAMP_SUCCESSES = 2                  # 稳定窗口内至少成功几个侧才尝试升一档
 AUTO_RAMP_COOLDOWN_SECONDS = 900         # 升档后至少稳定这么久才允许继续升
+AUTO_RAMP_STABLE_SECONDS = 900           # 距上次「并发类限流」至少安静这么久才允许升档
+# 只有我们自己撞出来的限流（账号级并发 / rate limit / TPM）才清空稳定窗口；
+# 网关自己吐的 5xx 不属于这一类，降档但不清零。
+CONCURRENCY_THROTTLE_MARKERS = (
+    "max_parallel_requests", "rate_limit", "ratelimit",
+    "tokens_per_minute", "tpm",
+)
 AUTO_PARALLEL_CEILING = 5                # 单 Key 稳定档最多 5，保留 1 路防抖
 # 账号级 max_parallel_requests=6；整机留 1 路余量后按 5 收口。
 # A 侧先撞 TPM/504，B 侧更稳：分侧上限固定为 A=2、B=3。
@@ -1102,7 +1115,8 @@ def t2_asset_problems(parent: Path, tasks: list[dict]) -> list[dict]:
     return problems
 
 
-def difficulty_floor_problems(parent: Path, tasks: list[dict]) -> list[dict]:
+def difficulty_floor_problems(parent: Path, tasks: list[dict],
+                              pending_folders: set[str] | None = None) -> list[dict]:
     """跑题前按平台 G16 口径查一遍题面难度。
 
     平台 2026-09-29 起：题面真实难度不到「困难」的**直接废弃且不可返修**，
@@ -1111,6 +1125,9 @@ def difficulty_floor_problems(parent: Path, tasks: list[dict]) -> list[dict]:
 
     判据与申诉口径见 `gsb_difficulty.py`；出题方确判困难时，按对应类型项数把特征按
     「特征名: 题面原句」写进 `verify/round-1.meta.json` 的 `难度特征` 即可放行。
+
+    `pending_folders` 给了就只看这些还没跑完的任务：已经推送/已交付的题面即使现在读不到
+    困难特征（例如平台已经判废的历史条目），也不该把整条流水线停住。
     """
     import gsb_difficulty as D
 
@@ -1119,6 +1136,8 @@ def difficulty_floor_problems(parent: Path, tasks: list[dict]) -> list[dict]:
         if C.is_skipped(task):
             continue
         folder = task["子文件夹名称"]
+        if pending_folders is not None and folder not in pending_folders:
+            continue
         prompt = str(task.get("提示词") or "")
         if not prompt:
             continue
@@ -2254,6 +2273,9 @@ class GatewayPressure:
         self.throttle_hits = int(stored.get("throttle_hits") or 0)
         self.successes = int(stored.get("successes") or 0)
         self.last_ramp = float(stored.get("last_ramp") or 0.0)
+        # 稳定窗口：只有「并发类限流」才把它拨到当前时间（见 throttle）；
+        # 网关自己吐的 5xx 只降档，不清这个时钟。老快照没有这一项就从现在起算。
+        self.stable_since = float(stored.get("stable_since") or 0.0) or time.time()
         self.limit = stored.get("limit")
         self.last_source = stored.get("last_source") or ""
         hits = stored.get("hits_by_source")
@@ -2284,6 +2306,12 @@ class GatewayPressure:
         side_last_ramp = side_last_ramp if isinstance(side_last_ramp, dict) else {}
         self.side_last_ramp = {
             side: float(side_last_ramp.get(side) or 0.0)
+            for side in SIDE_PARALLEL_CEILINGS
+        }
+        side_stable = stored.get("side_stable_since")
+        side_stable = side_stable if isinstance(side_stable, dict) else {}
+        self.side_stable_since = {
+            side: float(side_stable.get(side) or 0.0) or self.stable_since
             for side in SIDE_PARALLEL_CEILINGS
         }
         self.migrated_from = stored.get("migrated_from")
@@ -2320,10 +2348,15 @@ class GatewayPressure:
             "configured_ceiling": self.auto_ceiling if self.auto_parallel else self.cli_base,
             "successes": self.successes,
             "last_ramp": round(self.last_ramp, 1) if self.last_ramp else 0,
+            "stable_since": round(self.stable_since, 1) if self.stable_since else 0,
             "side_parallel": {side: self.side_limit(side)
                               for side in SIDE_PARALLEL_CEILINGS},
             "side_ceilings": dict(SIDE_PARALLEL_CEILINGS),
             "side_successes": dict(self.side_successes),
+            "side_stable_since": {
+                side: round(value, 1) if value else 0
+                for side, value in self.side_stable_since.items()
+            },
             "side_last_throttle": {
                 side: round(value, 1) if value else 0
                 for side, value in self.side_last_throttle.items()
@@ -2383,8 +2416,13 @@ class GatewayPressure:
                        for marker in GLOBAL_THROTTLE_SOURCE_MARKERS)
             )
         now = time.time()
+        # 只有并发类限流才把「稳定窗口」清零重算；网关自己的 5xx 只降档。
+        concurrency_fault = any(marker in source_lower
+                                for marker in CONCURRENCY_THROTTLE_MARKERS)
         if global_scope:
-            self.successes = 0
+            if concurrency_fault:
+                self.successes = 0
+                self.stable_since = now
             self.last_throttle = now
             if self.auto_parallel:
                 self.base = max(self.auto_floor, self.base - 1)
@@ -2394,13 +2432,20 @@ class GatewayPressure:
         elif side in SIDE_PARALLEL_CEILINGS:
             current = self.side_limit(side)
             self.side_parallel[side] = max(1, current - 1)
-            self.side_successes[side] = 0
+            if concurrency_fault:
+                self.side_successes[side] = 0
+                self.side_stable_since[side] = now
             self.side_last_throttle[side] = now
         self.save()
         return self.snapshot()
 
     def note_success(self, side: str | None = None) -> dict | None:
-        """记录一次成功；全局与分侧都按连续稳定慢慢放回。"""
+        """记录一次成功；全局与分侧都按「稳定窗口 + 攒够成功数」慢慢放回。
+
+        升档条件（2026-09-30 起）：距上次并发类限流至少 AUTO_RAMP_STABLE_SECONDS，
+        距上次升档至少 AUTO_RAMP_COOLDOWN_SECONDS，且这段时间里成功了
+        AUTO_RAMP_SUCCESSES 个侧。网关自己的 5xx 不清稳定窗口，只降档。
+        """
         if not self.auto_parallel:
             return None
         now = time.time()
@@ -2409,7 +2454,8 @@ class GatewayPressure:
             self.successes += 1
             if (self.base < self.auto_ceiling
                     and self.successes >= AUTO_RAMP_SUCCESSES
-                    and now - max(self.last_throttle, self.last_ramp)
+                    and now - self.stable_since >= AUTO_RAMP_STABLE_SECONDS
+                    and now - max(self.stable_since, self.last_ramp)
                     >= AUTO_RAMP_COOLDOWN_SECONDS):
                 self.base += 1
                 self.successes = 0
@@ -2420,7 +2466,9 @@ class GatewayPressure:
             self.side_successes[side] = self.side_successes.get(side, 0) + 1
             if (self.side_limit(side) < ceiling
                     and self.side_successes[side] >= AUTO_RAMP_SUCCESSES
-                    and now - max(self.side_last_throttle.get(side, 0.0),
+                    and now - self.side_stable_since.get(side, 0.0)
+                    >= AUTO_RAMP_STABLE_SECONDS
+                    and now - max(self.side_stable_since.get(side, 0.0),
                                   self.side_last_ramp.get(side, 0.0))
                     >= AUTO_RAMP_COOLDOWN_SECONDS):
                 self.side_parallel[side] += 1
@@ -2895,7 +2943,8 @@ def cmd_run(args) -> None:
             continue
         units.append((task, side))
     if not args.execute:
-        thin = difficulty_floor_problems(parent, tasks)
+        thin = difficulty_floor_problems(
+            parent, tasks, {task["子文件夹名称"] for task, _ in units})
         C.print_json({"parent": str(parent), "dry_run": True, "units": len(units),
                       "parallel": args.parallel, "post": args.post,
                       "downstream": bool(getattr(args, "downstream", False)
@@ -2927,7 +2976,8 @@ def cmd_run(args) -> None:
         C.die(f"跑前 T2 检查拦下 {len(t2_assets)} 处 skill / memory 资产：{sample}。"
               "这些轮次即使跑完也会被平台判不可返修；先从基线移除，"
               "确认要冒险跑再加 --allow-t2-assets")
-    thin_prompts = difficulty_floor_problems(parent, tasks)
+    thin_prompts = difficulty_floor_problems(
+        parent, tasks, {task["子文件夹名称"] for task, _ in units})
     C.write_json(parent / "runs" / "preflight-difficulty.json", {
         "updated_at": C.now_iso(),
         "problems": thin_prompts,

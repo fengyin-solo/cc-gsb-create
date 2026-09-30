@@ -142,6 +142,130 @@ REFACTOR_MERGE_PATTERNS = [
     r"(各写了一遍|写了三份|散在|各算各的|各按各的)",
 ]
 
+# ---------------------------------------------------------------------------
+# 硬证据层（2026-09-30 新增）
+#
+# 上面三组特征是「词面计数」，只数够两项是不够的：平台判 G16 看的是这道题有没有逼出
+# 体系级的设计或技术判断。cc10016 与 cc10017 平台累计判废 15 条，本地闸门全部放行，
+# 被放行的都是同一类弱证据：
+#
+#   - 本模块概览/看板/统计数字与列表一致（平台判词：#14「保持概览一致，属常规局部到
+#     跨层实现」；#3「需理解跨视图数据流并处理若干业务规则」）；
+#   - 「以后端返回为准、前端不再重算」（平台判词：#14「无架构取舍」）；
+#   - 单独一句「历史按当时口径保留」（平台判词：#3「若干业务规则」）；
+#   - 批量逐条回执 / 只跳过那一条（平台 #2 判词明确否定批量部分失败）；
+#   - 把散在几处的同一段判断收拢成一份（平台 #31 判词明确否定跨调用点重构）。
+#
+# 所以 2026-09-30 起改成两层判据：三项特征照旧计数，但**至少要有一项落到下面的硬证据组**，
+# 否则判「不达困难」。标定语料见
+# $gsb-prompt-create/tests/fixtures/g16-corpus.json（15 条平台判废 + 33 条质检通过）：
+# 加上这一层之后 15 条全部拦下、33 条一条不误伤。
+# ---------------------------------------------------------------------------
+
+HARD_EVIDENCE_PATTERNS = {
+    "状态机与单向推进": [
+        r"(跳级|越级|跨级|倒序|逆序)[^。；]{0,14}(拦|挡|拒|不允许|不能|禁止|说明)",
+        r"(不允许|不能|禁止|不许)[^。；]{0,10}(跳级|越级|倒序|回退|回到|退回)",
+        r"(单向|只能顺着|按顺序流转|不允许回退|不许回退|不允许回到|不能再回到)",
+        r"(状态|环节)[^。；]{0,12}(只能|按|顺着)[^。；]{0,30}(流转|推进|走|往下|依次)",
+        r"(状态)[^。；]{0,26}(按|依次)[^。；]{0,30}(流转)",
+    ],
+    "并发与幂等": [
+        r"(并发|同时提交|同时操作|竞态|连续提交两次|连续点两次)[^。；]{0,26}(只|唯一|一次|拒绝|拦住|拦下)",
+        r"(重复|连续|再次)[^。；、，]{0,6}"
+        r"(提交|送|导出|作废|交接|安排|评估|收尾|扣减|出库|复核|续签|导入|初始化|装载)"
+        r"[^。；]{0,12}"
+        r"(只生效|只扣|只算|只走|只入|只记|只认|只写入|只留|只保留|不会多出|不产生重复|不重复|按失败处理)",
+        r"(反复|重复)[^。；]{0,8}(初始化|装载|安装|导入)[^。；]{0,16}(不会多出|不产生重复|不重复)",
+    ],
+    "权限与归属": [
+        r"(越权)",
+        r"(只有|仅)[^。；]{0,14}(本单位|本机构|本部门|管理员|本人)[^。；]{0,14}(才|可以|有权|维护|能)",
+        r"(只读|只能查看|不能改动|只可查看)[^。；]{0,20}(改动|修改|操作|权限|归属|只读)",
+        r"(跨单位|跨班组|跨机构|跨部门|跨区域|跨科室)[^。；]{0,16}(改动|修改|提交|操作|拦下|拦截|拒绝)",
+        r"(归属|权限)[^。；]{0,18}(过滤|拦截|拒绝|对照|判定)",
+        r"(同一个人的时候|同一人)[^。；]{0,12}(不予受理|拒绝|不允许)",
+        r"(共用的|共享的)[^。；]{0,10}信息[^。；]{0,10}(只读|不能改动)",
+    ],
+    "事务与落库一致性": [
+        r"(落库|持久化|缓存|事务|内存)[^。；]{0,26}(不一致|对不上|不是同一份|丢失|没变|退回|回显|残留|白干)",
+        r"(字段|数据|值)[^。；]{0,16}(没落库|没有落库|存不全|丢了|丢失|只剩占位)",
+        r"(没有落库|未落库|只写|没有写)[^。；]{0,12}(必填|其余|其他|字段|落库)",
+        r"(退回)[^。；]{0,16}(待核算|待)[^。；]{0,14}(清空|归零)",
+        r"(清空)[^。；]{0,20}(付款|本次|中间)",
+        r"(互斥)",
+        r"(原班组只读|转为只读)",
+    ],
+    "断点续做与失败链路": [
+        r"(中断|断线|失败|报错|没成|没存成|取不到)[^。；]{0,18}"
+        r"(接着走|接着|续做|重试|重新加载|重新取|兜底|恢复|从失败那一行|再试一次)",
+    ],
+    "口径版本化与重算": [
+        r"(口径|阈值|范围|峰谷时段|判定标准)[^。；]{0,14}(调整|变更|修改)[^。；]{0,18}(按新|重算|重判|重新判定)",
+        r"(按新口径|按新的|新一套)[^。；]{0,18}(重算|重判|判|算|登记)",
+        r"(重算)[^。；]{0,16}(已补录|已生成|已有|存量|历史)?[^。；]{0,12}(数据|记录|结果|总量)",
+    ],
+    "迁移与存量回填": [
+        r"(迁移|回填|补数|存量数据)",
+        r"(按采集顺序回填|历史数据|存量)[^。；]{0,18}(回填|补|迁移|兼容)",
+    ],
+    "另一个业务面跟着变": [
+        r"(生成|落到|写回|回写|计入|重算|放回|反映到|写入)[^。；]{0,14}"
+        r"(待整改|待办|待审|待处理|清单|工作台|台账|待复核)",
+        r"(动作|状态|结论|结果|收款)[^。；]{0,12}(回写|同步到|反映到|落到|驱动|反映在)"
+        r"[^。；]{0,20}(列表|详情|清单|汇总|统计|待审|待办)",
+        r"(打包|导出|另存)[^。；]{0,30}(覆盖而不是追加|覆盖上一次|覆盖旧包|同时修改|并发)",
+        r"(与|和|跟)[^。；]{0,12}(终止|打回|确认)[^。；]{0,12}(路径|流程)[^。；]{0,10}(不要互相覆盖|互斥)",
+    ],
+    "冲突口径与优先级裁决": [
+        r"(优先级|优先处理|谁说了算|谁优先)",
+        r"(冲突|打架|不一致)[^。；]{0,24}(以[^。；]{0,12}为准|优先级|按[^。；]{0,6}优先)",
+    ],
+}
+
+# 每个硬证据组归到哪一项困难特征上（申诉、逐条自查、报告都按这个口径说）。
+HARD_EVIDENCE_FEATURE = {
+    "状态机与单向推进": "复杂技术关注点",
+    "并发与幂等": "复杂技术关注点",
+    "权限与归属": "复杂技术关注点",
+    "事务与落库一致性": "复杂技术关注点",
+    "断点续做与失败链路": "复杂技术关注点",
+    "口径版本化与重算": "关键设计取舍",
+    "迁移与存量回填": "关键设计取舍",
+    "冲突口径与优先级裁决": "关键设计取舍",
+    "另一个业务面跟着变": "多模块整合",
+}
+
+# 组名列表给外部脚本/文档用：报告里要能直接打印这一条靠的是哪一组硬证据。
+HARD_EVIDENCE_KEYS = tuple(HARD_EVIDENCE_PATTERNS)
+
+# 平台判词点名否定过、只能当弱证据的写法：命中它们不算困难，只用来解释为什么被拦。
+WEAK_EVIDENCE_PATTERNS = {
+    "本模块概览/看板/统计与列表一致": [
+        r"(概览|看板|首页|总览|统计|报表|汇总|卡片|运营页|工作台)[^。；]{0,18}"
+        r"(条数|数量|台数|个数|数字|合计|值)[^。；]{0,16}(一致|对得上|同一份|同源|跟着|重算)",
+        r"[^。；]{0,16}(概览|看板|首页|总览|统计|报表|汇总|卡片|运营页|工作台)"
+        r"[^。；]{0,14}(一致|对得上|同一份|同源|跟着)",
+    ],
+    "以后端返回为准、前端不再重算": [
+        r"(以后端|由后端|后端返回)[^。；]{0,16}(为准|一次取数|一次算好|定结果)",
+        r"(前端不再各自重算|前端不重算)",
+    ],
+    "只有一句历史按当时口径保留": [
+        r"(历史|既有|原有)[^。；]{0,14}(按当时|按原)[^。；]{0,12}"
+        r"(保留|不变|结论|口径|取值|等级|规则|范围|阈值)",
+    ],
+    "批量逐条回执或只跳过那一条": [
+        r"(批量|一次选中多条|多选|勾选)[^。；]{0,20}(逐条|逐行|只跳过|其余照常|单独列出|单独报|不参与)",
+        r"(逐条给出|逐行校验|只跳过那一条|其余照常)",
+    ],
+    "把几处判断收拢成一份": [
+        r"(收拢|合并|抽取|并成|统一写法|聚合)[^。；]{0,14}(一份|一处|一个|同一)",
+        r"(各写了一遍|写了三份|散在|各算各的|各按各的)",
+    ],
+}
+
+
 FEATURE_PATTERNS = {
     "多模块整合": INTEGRATION_PATTERNS,
     "关键设计取舍": DESIGN_PATTERNS,
@@ -166,6 +290,47 @@ HELL_KEYWORDS = {
     "正确性依赖大量边界场景": ("边界", "极值", "空值", "缺省", "缺失", "并发", "超时",
                                "异常", "兼容", "越界", "回退"),
 }
+# 「正确性依赖大量边界场景」原来只靠关键词计数，这里补上真正逐类命中的口径。
+HELL_BOUNDARY_PATTERNS = [
+    r"(空数据|无数据|没有数据|空态|空表)",
+    r"(失败|重试|报错|异常|超时|断开|断线)",
+    r"(重复提交|并发|越权|权限不足|越界)",
+    r"(边界|超出|无效|缺失|非法|空缺)",
+    r"(网络|离线|降级|兜底)",
+]
+
+
+def _tail_only_hard_evidence(text: str, hard: dict) -> bool:
+    """硬证据只出现在最后一句时给个提示。
+
+    平台否定过的形状里，主诉求是「列表/筛选/概览一致」，末尾再补一句「断线重试接着走」
+    并不改变真实难度；这类题面过闸门但仍有被 G16 判废的风险，要人工复核主诉求。
+    """
+    if not hard:
+        return False
+    cut = text.rstrip("。；！？!? \t\r\n").rfind("。")
+    if cut < 0:
+        return False
+    for group in hard:
+        for pattern in HARD_EVIDENCE_PATTERNS[group]:
+            for match in re.finditer(pattern, text):
+                if match.start() <= cut:
+                    return False
+    return True
+
+
+def hell_signals(text: str) -> dict:
+    """G17 地狱档的四类信号（与 `hell_problems` 的申诉口径配套）。"""
+    text = str(text or "")
+    signals = {
+        name: [key for key in keys if key in text]
+        for name, keys in HELL_KEYWORDS.items()
+    }
+    boundary = sum(1 for pattern in HELL_BOUNDARY_PATTERNS if re.search(pattern, text))
+    signals["正确性依赖大量边界场景"] = (
+        [f"命中 {boundary} 类边界场景"] if boundary >= 3 else []
+    )
+    return {name: evidence for name, evidence in signals.items() if evidence}
 
 
 def _find(patterns: list[str], text: str) -> list[str]:
@@ -212,13 +377,35 @@ def evaluate_prompt(text: str, task_type: str = "") -> dict:
     ranked = sorted((name for name, ev in features.items() if ev),
                     key=lambda name: positions[name])
     required = required_feature_count(task_type)
+    hard = {name: ev for name, ev in
+            ((name, _find(patterns, text)) for name, patterns in HARD_EVIDENCE_PATTERNS.items())
+            if ev}
+    weak = {name: ev for name, ev in
+            ((name, _find(patterns, text)) for name, patterns in WEAK_EVIDENCE_PATTERNS.items())
+            if ev}
+    hard_features = [name for name in FEATURE_KEYS
+                     if name in {HARD_EVIDENCE_FEATURE[group] for group in hard}]
+    # 2026-09-30 起：三项特征计数照旧，但至少要有一项落到硬证据组，否则不达困难。
+    meets_floor = len(ranked) >= required and bool(hard)
+    hints: list[str] = []
+    if hard and _tail_only_hard_evidence(text, hard):
+        hints.append(
+            "硬证据只出现在末句：主诉求仍是列表/筛选/概览这一档的话，平台照样判中等，"
+            "人工复核这条题的主诉求是不是真难点"
+        )
     return {
         "特征": {name: ev for name, ev in features.items() if ev},
         "特征数": len(ranked),
         "要求特征数": required,
+        "硬证据": hard,
+        "硬证据组": list(hard),
+        "硬证据数": len(hard),
+        "硬特征": hard_features,
+        "弱证据": weak,
+        "提示": hints,
         "中等模板": medium_template,
         "中等证据": {name: ev for name, ev in medium.items() if ev},
-        "建议档位": "困难" if len(ranked) >= required else "不达困难",
+        "建议档位": "困难" if meets_floor else "不达困难",
     }
 
 
@@ -230,15 +417,19 @@ def _quote_in_prompt(quote: str, prompt: str) -> bool:
 
 
 def _collect_proofs(raw, prompt: str, keywords: dict, allowed: tuple,
-                    patterns: dict | None = None) -> tuple[list[str], list[str], list[str]]:
+                    patterns: dict | None = None,
+                    hard_patterns: dict | None = None) -> tuple[list[str], list[str], list[str], list[str]]:
     """把「特征名: 题面原句」这类申诉拆开核对。
 
-    返回 (成立的特征, 其中证据够硬的, 不成立的原因)。原句必须逐字出现在题面里；
-    对应项数里至少要有一项能对上该特征的句式或带上两个关键词，避免随手抄两句空话就过。
+    返回 (成立的特征, 其中证据够硬的, 其中带硬证据的, 不成立的原因)。原句必须逐字出现在
+    题面里；对应项数里至少要有一项能对上该特征的句式或带上两个关键词，避免随手抄两句
+    空话就过；`hard_patterns` 给了的话，还要至少有一项原句本身带上硬证据，否则这类申诉
+    会和词面闸门一样被「概览一致」这种弱证据糊过去。
     """
     patterns = patterns or {}
+    hard_patterns = hard_patterns or {}
     if not raw:
-        return [], [], []
+        return [], [], [], []
     items = list(raw.items()) if isinstance(raw, dict) else []
     if isinstance(raw, str):
         items = []
@@ -251,6 +442,7 @@ def _collect_proofs(raw, prompt: str, keywords: dict, allowed: tuple,
             items.append((head.strip(), tail.strip()))
     ok: list[str] = []
     strong: list[str] = []
+    hard: list[str] = []
     bad: list[str] = []
     for name, proof in items:
         name = str(name or "").strip()
@@ -269,7 +461,9 @@ def _collect_proofs(raw, prompt: str, keywords: dict, allowed: tuple,
         ok.append(name)
         if matched_pattern or matched_keyword >= 2:
             strong.append(name)
-    return ok, strong, bad
+        if any(_find(patterns_list, proof) for patterns_list in hard_patterns.values()):
+            hard.append(name)
+    return ok, strong, hard, bad
 
 
 def floor_problems(prompt: str, task_type: str = "", meta: dict | None = None) -> list[str]:
@@ -278,34 +472,50 @@ def floor_problems(prompt: str, task_type: str = "", meta: dict | None = None) -
     prompt = str(prompt or "")
     verdict = evaluate_prompt(prompt, task_type)
     required = required_feature_count(task_type)
-    proofs, strong, bad = _collect_proofs(
-        meta.get("难度特征"), prompt, FEATURE_KEYWORDS, FEATURE_KEYS, FEATURE_PATTERNS)
+    proofs, strong, hard, bad = _collect_proofs(
+        meta.get("难度特征"), prompt, FEATURE_KEYWORDS, FEATURE_KEYS, FEATURE_PATTERNS,
+        HARD_EVIDENCE_PATTERNS)
     if proofs:
-        if len(set(proofs)) >= required and strong:
+        if len(set(proofs)) >= required and strong and hard:
             return []
         detail = "；".join(bad[:2])
         return [f"G16 难度下限：难度特征申诉不成立（写到 {len(set(proofs))} 项"
-                f"{'、'.join(proofs) or '无'}，够硬的 {len(strong)} 项）。"
-                f"要 {required} 项逐字来自题面的原句、且至少一项能对上该特征的句式或两个关键词"
+                f"{'、'.join(proofs) or '无'}，够硬的 {len(strong)} 项，带硬证据的 {len(hard)} 项）。"
+                f"要 {required} 项逐字来自题面的原句、且至少一项能对上该特征的句式或两个关键词，"
+                f"并且至少一项落在硬证据上（{' / '.join(HARD_EVIDENCE_KEYS)}）"
                 f"{'：' + detail if detail else ''}"]
-    if verdict["特征数"] >= required:
+    if verdict["特征数"] >= required and verdict["硬证据"]:
         return []
     shape = medium_shape_reasons(prompt, task_type)
     found = "、".join(verdict["特征"]) or "无"
     shape_note = f"（还落在平台判词点名过的中等形状上：{'；'.join(shape)}）" if shape else ""
-    if required == MIN_FEATURES:
-        first = f"G16 难度下限：题面只读出 {found} 这一档困难特征，凑不满两项{shape_note}。"
+    if verdict["特征数"] < required:
+        if required == MIN_FEATURES:
+            first = f"G16 难度下限：题面只读出 {found} 这一档困难特征，凑不满两项{shape_note}。"
+        else:
+            first = (
+                "G16 难度下限：缺陷修复必须同时成立多模块整合、关键设计取舍、复杂技术关注点三项，"
+                f"题面只读出 {found}{shape_note}。"
+            )
     else:
+        # 特征数够了但一项硬证据都没有：这正是 cc10016 / cc10017 被判废 15 条的形态。
+        weak = "；".join(f"{name}（{'、'.join(evidence[:2])}）"
+                        for name, evidence in verdict["弱证据"].items()) or "无"
         first = (
-            "G16 难度下限：缺陷修复必须同时成立多模块整合、关键设计取舍、复杂技术关注点三项，"
-            f"题面只读出 {found}{shape_note}。"
+            f"G16 难度下限：三项特征只由弱证据撑着（{weak}），一项硬证据都没有，"
+            "平台会判「无架构级取舍」直接废弃。弱证据是判词点名否定过的写法："
+            "本模块概览/看板/统计数字与列表一致、以后端返回为准而前端不再重算、"
+            "单独一句历史按当时口径保留、批量逐条回执、把几处判断收拢成一份"
+            f"{shape_note}。"
         )
     return [
         first,
         "平台 2026-09-29 的新口径下，这一档跑完会按「题目难度达不到困难」直接废弃且不可返修"
-        "（cc10016 在 11:00 之后提交的 5 条全部出问题：4 条废弃 + 1 条返修）。"
-        "换切入点在题面里补进真正的多模块后果或关键设计取舍；确判困难，就在 "
-        f"verify/round-1.meta.json 的「难度特征」里按「特征名: 题面原句」申诉{required}项"
+        "（cc10016 与 cc10017 累计 15 条被判废，本地词面闸门当时全部放行）。"
+        "换切入点在题面里补一项硬证据："
+        f"{' / '.join(HARD_EVIDENCE_KEYS)}；确判困难，就在 "
+        f"verify/round-1.meta.json 的「难度特征」里按「特征名: 题面原句」申诉{required}项，"
+        "其中至少一项要落在硬证据上"
     ]
 
 
@@ -344,7 +554,7 @@ def hell_problems(level: str, prompt: str, meta: dict | None = None) -> list[str
         return []
     meta = meta or {}
     proofs, strong, bad = _collect_proofs(meta.get("地狱特征"), str(prompt or ""),
-                                          HELL_KEYWORDS, HELL_KEYS)
+                                          HELL_KEYWORDS, HELL_KEYS)[:3]
     if len(proofs) >= MIN_HELL_FEATURES:
         return []
     detail = "；".join(bad[:2])

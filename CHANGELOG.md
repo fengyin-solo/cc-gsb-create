@@ -1,5 +1,22 @@
 # 变更记录
 
+## 2026-09-30 升档改为「稳定窗口 + 2 个成功侧」，5xx 不再清零
+
+- 实测数据（本机共享档位文件，2026-09-30 08:48）：近 20 小时最大的一块失败是
+  **网关自己吐的 5xx（+14 次）**，比我们自己撞并发的 `max_parallel_requests`（+8 次）
+  还多；同一天阶梯压测显示 1→3 路稳定、6 路开始大量超时，60 字回复要 40–80 秒。
+- 旧规则「连续 6 个侧成功才升一档」在 base=1 时要 2–6 小时才走一步，四级爬满
+  10–24 小时；且任何一次限流（含网关自己的 5xx）都会把连续计数清零，实际表现是
+  「降下去就基本回不来」。
+- 新规则：`AUTO_RAMP_SUCCESSES=2` + `AUTO_RAMP_STABLE_SECONDS=900` +
+  `AUTO_RAMP_COOLDOWN_SECONDS=900` 三条同时满足才升一档；**只有并发类限流**
+  （`max_parallel_requests` / rate limit / TPM）才清稳定窗口与成功计数，
+  **5xx 照旧降一档但不清零**。1→5 预计约 1 小时爬满。
+- 改动落在 `gsb_runner.py`（`CONCURRENCY_THROTTLE_MARKERS`、`stable_since` /
+  `side_stable_since`、`throttle`、`note_success`），口径同步到 `SKILL.md` 与
+  `references/run-and-retry.md`，测试补了「5xx 降档但保留窗口」与
+  「分侧按稳定窗口升档」两例。
+
 ## 2026-09-29 并发改为整机 5 + A/B 分模型 2/3
 
 - 分模型交叉压测发现账号级 `max_parallel_requests=6`。A=`auto_model/urm`
