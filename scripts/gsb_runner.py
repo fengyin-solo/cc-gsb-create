@@ -82,14 +82,31 @@ DRAIN_FILE_NAME = "runner.drain"
 # 我们自己撞并发的 max_parallel_requests +8 次还多），一次 5xx 就把连续计数清零，
 # 等于让网关的抖动决定我们永远停在低档。现在：5xx 照旧降档但不清稳定窗口，
 # 只有并发类限流才清；稳定够久且攒够 AUTO_RAMP_SUCCESSES 个侧就升一档。
-AUTO_RAMP_SUCCESSES = 2                  # 稳定窗口内至少成功几个侧才尝试升一档
-AUTO_RAMP_COOLDOWN_SECONDS = 900         # 升档后至少稳定这么久才允许继续升
-AUTO_RAMP_STABLE_SECONDS = 900           # 距上次「并发类限流」至少安静这么久才允许升档
+#
+# 2026-09-30 二次调整，取自 wx10005 的实测时间线：18:06 从断连恢复后 base=1，
+# 一直等到 19:32 才有「第二个侧跑完」凑够升档条件，中间 86 分钟只用 1 路在跑；
+# 20:47 一次 5xx 又把刚升上去的 2 打回 1。问题在于升档的证据源只有「侧跑完」——
+# 网关已经好了，调度器却在等一个几十分钟的任务落地。现在补两条主动通道：
+#   * 健康探针：降档期每 5 分钟发一次真实生成（几十 token），连续通过就 +1 档；
+#   * 冲顶试探：降档满 20 分钟直接冲回满速，跑 5 分钟观察窗，用真实流量判断满档
+#     能不能站住；窗内撞限流就退回试探前的档位，这一刀不叠加进生产降档。
+# 同时给降档加去重窗与软下限：一波抖动只扣一档，5xx / unknown 这类不能证明是我们
+# 并发打高的证据最多降到 AUTO_SOFT_FLOOR，不再一路压到 1。
+AUTO_RAMP_SUCCESSES = 1                  # 稳定窗口内至少成功几个侧才尝试升一档
+AUTO_RAMP_COOLDOWN_SECONDS = 300         # 升档后至少稳定这么久才允许继续升
+AUTO_RAMP_STABLE_SECONDS = 300           # 距上次「并发类限流」至少安静这么久才允许升档
+AUTO_SOFT_FLOOR = 2                      # 5xx / unknown / infra 这类非并发证据的最低档
+DOWNGRADE_DEDUP_SECONDS = 120            # 同一波抖动里最多扣一档，避免一次连掉几级
+HEALTH_PROBE_SECONDS = 300               # 降档期每 5 分钟发一次真实生成健康探针
+HEALTH_PROBE_OK_STREAK = 3               # 探针连续通过这么多次才允许 +1
+SPIKE_INTERVAL_SECONDS = 20 * 60         # 降档满这么久就冲一次满档试探
+SPIKE_FAIL_BACKOFF_SECONDS = 40 * 60     # 试探失败后隔这么久再试
+SPIKE_WATCH_SECONDS = 5 * 60             # 冲顶后的观察窗：窗内没再撞限流就算站住
 # 只有我们自己撞出来的限流（账号级并发 / rate limit / TPM）才清空稳定窗口；
 # 网关自己吐的 5xx 不属于这一类，降档但不清零。
 CONCURRENCY_THROTTLE_MARKERS = (
     "max_parallel_requests", "rate_limit", "ratelimit",
-    "tokens_per_minute", "tpm",
+    "tokens_per_minute", "tpm", "probe_limited",
 )
 AUTO_PARALLEL_CEILING = 5                # 单 Key 稳定档最多 5，保留 1 路防抖
 # 账号级 max_parallel_requests=6；整机留 1 路余量后按 5 收口。
@@ -1676,14 +1693,31 @@ def watch_status(parent: Path, args) -> None:
             pressure = (heartbeat.get("gateway") or C.read_json(pressure_path(parent), {}) or {})
             pressure_text = ""
             if pressure:
+                def _clock(value) -> str:
+                    try:
+                        stamp = float(value or 0)
+                    except (TypeError, ValueError):
+                        return "-"
+                    return time.strftime("%H:%M", time.localtime(stamp)) if stamp else "-"
+
                 pressure_text = (f" 网关并发 {pressure.get('parallel', '?')}"
                                  f"/{pressure.get('base_parallel', '?')}（整机基准）")
                 if pressure.get("cli_parallel"):
                     pressure_text += f" 本项目上限 {pressure['cli_parallel']}"
                 pressure_text += f"（限流 {pressure.get('throttle_hits', 0)} 次"
+                if pressure.get("downgrades_skipped"):
+                    pressure_text += f"，去重挡下 {pressure['downgrades_skipped']} 次"
                 if pressure.get("limit"):
                     pressure_text += f"，key 上限 {pressure['limit']}"
                 pressure_text += "）"
+                if pressure.get("spike_active"):
+                    pressure_text += (f" 冲顶试探中（试探前 {pressure.get('spike_from', '?')}，"
+                                      f"到 {_clock(pressure.get('spike_until'))}）")
+                elif pressure.get("next_spike_at"):
+                    pressure_text += (f" 下次冲顶试探 {_clock(pressure.get('next_spike_at'))}"
+                                      f"（已失败 {pressure.get('spike_failures', 0)} 次）")
+                if pressure.get("probe_ok_streak"):
+                    pressure_text += f" 健康探针连续 {pressure['probe_ok_streak']} 次通过"
             print(f"== {C.now_iso()} 在跑 {len(running)} 侧 "
                   f"已用 {heartbeat.get('elapsed', 0)}s "
                   f"deferred {len(heartbeat.get('deferred') or [])}{pressure_text} ==", flush=True)
@@ -1974,7 +2008,8 @@ def resume_action(probe: dict, *, cause: str, ok_streak: int, now: float,
     动作：
       wait            继续暂停（还没连续通过，或者还没冻够时间）
       resume          探活连续通过，恢复正常并发
-      resume_soft     探活连续通过，但先降一档再跑（因基础设施故障暂停过的）
+      resume_soft     探活连续通过，按当前档位恢复（因基础设施故障暂停过的；升档交给
+                      健康探针与冲顶试探，不再顺手降一档）
       resume_limited  探活直接报限流：结束暂停并按降档并发继续
       give_up         冻满 INFRA_PAUSE_MAX_SECONDS，照常排队（不 mass defer）
     """
@@ -2296,6 +2331,33 @@ class GatewayPressure:
         # 稳定窗口：只有「并发类限流」才把它拨到当前时间（见 throttle）；
         # 网关自己吐的 5xx 只降档，不清这个时钟。老快照没有这一项就从现在起算。
         self.stable_since = float(stored.get("stable_since") or 0.0) or time.time()
+        # 2026-09-30 二次调整：降档去重、健康探针与冲顶试探的现场。
+        # 试探是一次进程内冲刺，新进程的 base 本来就会回到满速，所以载入时把已经
+        # 过期的观察窗直接判为结束，不把上一次的试探状态带进新一轮。
+        self.soft_floor = max(1, min(AUTO_SOFT_FLOOR, int(self.auto_ceiling)))
+        self.last_downgrade = float(stored.get("last_downgrade") or 0.0)
+        self.downgrades_skipped = int(stored.get("downgrades_skipped") or 0)
+        self.probe_ok_streak = int(stored.get("probe_ok_streak") or 0)
+        self.probe_failures = int(stored.get("probe_failures") or 0)
+        self.last_probe = float(stored.get("last_probe") or 0.0)
+        self.last_probe_ok = stored.get("last_probe_ok")
+        self.next_spike_at = float(stored.get("next_spike_at") or 0.0)
+        self.last_spike = float(stored.get("last_spike") or 0.0)
+        self.spike_failures = int(stored.get("spike_failures") or 0)
+        self.spike_passes = int(stored.get("spike_passes") or 0)
+        self.last_spike_result = stored.get("last_spike_result") or ""
+        self.spike_from = int(stored.get("spike_from") or 0)
+        self.spike_until = float(stored.get("spike_until") or 0.0)
+        self.spike_active = (bool(stored.get("spike_active"))
+                             and self.spike_until > time.time())
+        if self.auto_parallel:
+            # 新批次的 base 已经回到满速，降档去重窗、试探时钟与观察窗都从这一轮
+            # 重新起算：否则一次重启撞上的第一次 5xx 会被"去重"吃掉、不降档。
+            self.last_downgrade = 0.0
+            self.next_spike_at = 0.0
+            self.spike_active = False
+            self.spike_from = 0
+            self.spike_until = 0.0
         self.limit = stored.get("limit")
         self.last_source = stored.get("last_source") or ""
         hits = stored.get("hits_by_source")
@@ -2383,6 +2445,21 @@ class GatewayPressure:
             "successes": self.successes,
             "last_ramp": round(self.last_ramp, 1) if self.last_ramp else 0,
             "stable_since": round(self.stable_since, 1) if self.stable_since else 0,
+            "soft_floor": self.soft_floor if self.auto_parallel else None,
+            "last_downgrade": round(self.last_downgrade, 1) if self.last_downgrade else 0,
+            "downgrades_skipped": self.downgrades_skipped,
+            "probe_ok_streak": self.probe_ok_streak,
+            "probe_failures": self.probe_failures,
+            "last_probe": round(self.last_probe, 1) if self.last_probe else 0,
+            "last_probe_ok": self.last_probe_ok,
+            "next_spike_at": round(self.next_spike_at, 1) if self.next_spike_at else 0,
+            "last_spike": round(self.last_spike, 1) if self.last_spike else 0,
+            "spike_active": self.spike_active,
+            "spike_until": round(self.spike_until, 1) if self.spike_until else 0,
+            "spike_from": self.spike_from,
+            "spike_failures": self.spike_failures,
+            "spike_passes": self.spike_passes,
+            "last_spike_result": self.last_spike_result,
             "side_parallel": {side: self.side_limit(side)
                               for side in SIDE_PARALLEL_CEILINGS},
             "side_ceilings": dict(SIDE_PARALLEL_CEILINGS),
@@ -2456,6 +2533,18 @@ class GatewayPressure:
                        for marker in GLOBAL_THROTTLE_SOURCE_MARKERS)
             )
         now = time.time()
+        # 冲顶试探期间撞限流：判这次试探没站住，回到试探前的档位。这一刀只记证据、
+        # 不叠加进生产降档——否则"试一下"会变成"再罚一次"，一次抖动直接掉到谷底。
+        if self.auto_parallel and self.spike_active:
+            self.spike_active = False
+            self.spike_until = 0.0
+            self.spike_failures += 1
+            self.last_spike_result = "failed"
+            self.base = max(self.auto_floor,
+                            min(int(self.spike_from or self.base), self.auto_ceiling))
+            self.next_spike_at = now + SPIKE_FAIL_BACKOFF_SECONDS
+            self.save()
+            return self.snapshot()
         # 只有并发类限流才把「稳定窗口」清零重算；网关自己的 5xx 只降档。
         concurrency_fault = any(marker in source_lower
                                 for marker in CONCURRENCY_THROTTLE_MARKERS)
@@ -2465,7 +2554,18 @@ class GatewayPressure:
                 self.stable_since = now
             self.last_throttle = now
             if self.auto_parallel:
-                self.base = max(self.auto_floor, self.base - 1)
+                # 5xx / unknown / infra 这类证据不能证明是我们并发打高了，最多降到
+                # 软下限；只有明确的并发类限流才允许一路降到 1。
+                floor = self.auto_floor if concurrency_fault else self.soft_floor
+                if now - self.last_downgrade >= DOWNGRADE_DEDUP_SECONDS:
+                    if self.base >= self.auto_ceiling:
+                        # 第一次从满档掉下来：冲顶试探的时钟从这里开始走
+                        self.next_spike_at = now + SPIKE_INTERVAL_SECONDS
+                    self.last_downgrade = now
+                    self.base = max(floor, self.base - 1)
+                else:
+                    # 同一波抖动里的第二次起只记证据：一次 5xx 不该连扣两三档
+                    self.downgrades_skipped += 1
                 self.level = 0
             elif self.level < len(PRESSURE_STEPS) - 1:
                 self.level += 1
@@ -2480,17 +2580,18 @@ class GatewayPressure:
         return self.snapshot()
 
     def note_success(self, side: str | None = None) -> dict | None:
-        """记录一次成功；全局与分侧都按「稳定窗口 + 攒够成功数」慢慢放回。
+        """记录一次成功；全局与分侧都按「稳定窗口 + 攒够成功数」放回一档。
 
-        升档条件（2026-09-30 起）：距上次并发类限流至少 AUTO_RAMP_STABLE_SECONDS，
+        升档条件（2026-09-30 二次调整）：距上次并发类限流至少 AUTO_RAMP_STABLE_SECONDS，
         距上次升档至少 AUTO_RAMP_COOLDOWN_SECONDS，且这段时间里成功了
         AUTO_RAMP_SUCCESSES 个侧。网关自己的 5xx 不清稳定窗口，只降档。
+        冲顶试探期间由真实流量判定，这里不再重复升档。
         """
         if not self.auto_parallel:
             return None
         now = time.time()
         changed = False
-        if self.level <= 0:
+        if self.level <= 0 and not self.spike_active:
             self.successes += 1
             if (self.base < self.auto_ceiling
                     and self.successes >= AUTO_RAMP_SUCCESSES
@@ -2517,6 +2618,83 @@ class GatewayPressure:
                 changed = True
         self.save()
         return self.snapshot() if changed else None
+
+    def needs_probe(self) -> bool:
+        """只在降档期发健康探针：满档没得升，冲顶试探窗口由真实流量判。"""
+        return (self.auto_parallel and not self.spike_active
+                and self.base < self.auto_ceiling)
+
+    def note_probe(self, ok: bool) -> dict | None:
+        """健康探针结果：连续通过就 +1 档；失败只清连续计数，绝不降档。
+
+        探针是一次几十 token 的真实生成，比一条侧便宜几个数量级，用来回答
+        "网关已经好了但我们还没有侧跑完"这一个问题；它证明不了长请求的并发额度，
+        所以每次只 +1 档，真正的满档判断交给冲顶试探。
+        """
+        if not self.auto_parallel:
+            return None
+        now = time.time()
+        self.last_probe = now
+        self.last_probe_ok = bool(ok)
+        if not ok:
+            self.probe_failures += 1
+            self.probe_ok_streak = 0
+            self.save()
+            return None
+        self.probe_ok_streak += 1
+        changed = False
+        if (self.base < self.auto_ceiling
+                and not self.spike_active
+                and self.probe_ok_streak >= HEALTH_PROBE_OK_STREAK
+                and now - self.stable_since >= AUTO_RAMP_STABLE_SECONDS
+                and now - max(self.stable_since, self.last_ramp)
+                >= AUTO_RAMP_COOLDOWN_SECONDS):
+            self.base += 1
+            self.successes = 0
+            self.probe_ok_streak = 0
+            self.last_ramp = now
+            changed = True
+        self.save()
+        return self.snapshot() if changed else None
+
+    def maybe_start_spike(self, now: float | None = None) -> dict | None:
+        """降档满 SPIKE_INTERVAL_SECONDS 就把档位冲回满速，试一次满档。
+
+        试探的时钟在「第一次从满档掉下来」时上弦，之后的抖动不会把它一直往后推；
+        试探中撞到的限流由 `throttle()` 判失败并退回试探前的档位。
+        """
+        if not self.auto_parallel or self.spike_active:
+            return None
+        if self.base >= self.auto_ceiling:
+            return None
+        now = time.time() if now is None else now
+        if not self.next_spike_at or now < self.next_spike_at:
+            return None
+        self.spike_active = True
+        self.spike_from = int(self.base)
+        self.spike_until = now + SPIKE_WATCH_SECONDS
+        self.last_spike = now
+        self.last_spike_result = "running"
+        self.base = self.auto_ceiling
+        self.successes = 0
+        self.save()
+        return self.snapshot()
+
+    def settle_spike(self, now: float | None = None) -> dict | None:
+        """观察窗过完还在满档就算试探成功；还在窗内返回 None。"""
+        if not self.auto_parallel or not self.spike_active:
+            return None
+        now = time.time() if now is None else now
+        if now < self.spike_until:
+            return None
+        self.spike_active = False
+        self.spike_until = 0.0
+        self.spike_from = 0
+        self.spike_passes += 1
+        self.last_spike_result = "passed"
+        self.probe_ok_streak = 0
+        self.save()
+        return self.snapshot()
 
     def relax(self) -> bool:
         """安静够久就把并发放回一档，返回档位有没有变。"""
@@ -2648,13 +2826,13 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             print(f"[pause] 等网关恢复已超过 {INFRA_PAUSE_MAX_SECONDS // 60} 分钟，"
                   "暂停结束、未跑的侧照常排队（按侧重排，不再整批 deferred）", flush=True)
             return True
-        # 探活确实连续通过了：但因基础设施故障暂停过的，恢复时先降一档再跑，
-        # 别把满并发直接送回去（探针过得去不等于长请求过得去）。
+        # 探活确实连续通过了：不再顺手再降一档。恢复之后要不要往上走交给健康探针
+        # 与冲顶试探判，「恢复了反而先罚一档」只会让本来就慢的升档更慢。
         pause["active"] = False
         if action == "resume_soft":
-            snapshot = pressure.throttle(source="probe_recovered")
             print(f"[pause] 网关连续 {INFRA_PROBE_OK_STREAK} 次探活通过，"
-                  f"按降档并发 {snapshot['parallel']} 继续排队", flush=True)
+                  f"按当前并发 {pressure.parallel} 继续排队"
+                  "（升档交给健康探针与冲顶试探）", flush=True)
         else:
             print("[pause] 网关已恢复，继续排队", flush=True)
         return True
@@ -2680,6 +2858,65 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     # “等待中的侧”和重新跑起来的模型槽位，真正限流仍由 claude_slots 控制。
     pool_capacity = max(1, slot_limit) * 2 + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
+
+    # 2026-09-30 二次调整：降档期的两条主动通道。
+    #   * 健康探针每 HEALTH_PROBE_SECONDS 发一次真实生成，连续通过就 +1 档。探针走
+    #     线程池的空闲工人，不占模型槽位；失败也不降档（几十 token 的短请求证明不了
+    #     长请求的并发额度）。
+    #   * 冲顶试探把档位直接送回满速跑一个观察窗，用真实流量判满档能不能站住。
+    probe_slot: dict = {"future": None, "last_start": 0.0}
+
+    def probe_gateway_health() -> None:
+        needs_probe = getattr(pressure, "needs_probe", None)
+        note_probe = getattr(pressure, "note_probe", None)
+        if not callable(needs_probe) or not callable(note_probe):
+            return
+        now = time.time()
+        future = probe_slot["future"]
+        if future is not None and future.done():
+            probe_slot["future"] = None
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001 - 探针自己出错按未通过处理
+                result = {"ok": False, "reason": f"probe_crashed:{type(exc).__name__}"}
+            ok = bool(result.get("ok"))
+            ramp = note_probe(ok)
+            if ok:
+                print(f"[probe] 网关健康探针通过（连续 {pressure.probe_ok_streak}"
+                      f"/{HEALTH_PROBE_OK_STREAK} 次）", flush=True)
+                if ramp:
+                    print(f"[parallel] 探针连续通过，自动升档到 {ramp['parallel']}"
+                          f"（基准 {ramp['base_parallel']}）", flush=True)
+            else:
+                print(f"[probe] 网关健康探针未通过："
+                      f"{result.get('reason') or result.get('detail') or '未知原因'}"
+                      "（只清连续计数，不降档）", flush=True)
+        if (probe_slot["future"] is None
+                and needs_probe()
+                and not pause["active"]
+                and claude_slots.in_use < pressure_machine_limit()
+                and now - probe_slot["last_start"] >= HEALTH_PROBE_SECONDS):
+            probe_slot["last_start"] = now
+            probe_slot["future"] = pool.submit(probe_gateway_quick, args)
+
+    def pressure_spike_tick() -> None:
+        """降档够久就直接冲回满档，用真实流量判满档能不能站住。"""
+        start_spike = getattr(pressure, "maybe_start_spike", None)
+        settle_spike = getattr(pressure, "settle_spike", None)
+        if not callable(start_spike) or not callable(settle_spike):
+            return
+        if pause["active"] or not queue:
+            return
+        started = start_spike()
+        if started:
+            print(f"[spike] 已降档超过 {SPIKE_INTERVAL_SECONDS // 60} 分钟，直接冲回满档 "
+                  f"{started['parallel']}（试探前 {started['spike_from']}），"
+                  f"观察 {SPIKE_WATCH_SECONDS // 60} 分钟", flush=True)
+            return
+        settled = settle_spike()
+        if settled:
+            print(f"[spike] 观察窗内没有再撞限流，保留满档 {settled['parallel']}", flush=True)
+
     side_retry_after = {side: 0.0 for side in C.SIDES}
     drain_honored = False
     # 启动前就躺着的哨兵是留给更早那个进程的（它可能还不认这个文件，没消费掉）。
@@ -2690,6 +2927,9 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     try:
         while queue or running:
             pressure.relax()
+            # 降档期的主动恢复通道：先收健康探针结果，再看要不要冲顶。
+            probe_gateway_health()
+            pressure_spike_tick()
             # 协作式排空：收到 runs/runner.drain 后不再起新轮，在跑的侧照常跑完并
             # 走完录屏/事实卡，这一轮结束后下一轮自然换新代码、新口径。
             if not drain_honored and drain_requested(parent):

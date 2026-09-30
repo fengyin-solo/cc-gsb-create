@@ -1,5 +1,31 @@
 # 变更记录
 
+## 2026-09-30 降档去重 + 软下限，升档补健康探针与冲顶试探
+
+- 现场：wx10005 在 18:06 从网关断连恢复到 `base=1` 之后，要等「第二个侧跑完」才够
+  升档条件，直到 19:32 才升到 2——中间 **86 分钟只用 1 路在跑**；20:47 一次 5xx 又把
+  刚升上去的 2 打回 1。整机共享档位文件里 22 次降档只有 2 次是 `rate_limit`（能证明是
+  我们并发打高），其余是 5xx 9 次、unknown 8 次。根因是升档的证据源只有「侧跑完」
+  这一个，一个侧要 20–60 分钟，网关好了调度器也不知道。
+- **降档加了刹车**：`DOWNGRADE_DEDUP_SECONDS`（120 秒）内同一波抖动只扣一档，之后只记
+  `downgrades_skipped`；非并发类证据（5xx / unknown / infra）最多降到 `AUTO_SOFT_FLOOR`
+  （2），只有 `max_parallel_requests` / rate limit / TPM / `probe_limited` 才允许降到 1；
+  网关从断连恢复后不再走「顺手再降一档」（`resume_soft` 只打印当前档位）。
+- **升档补两条主动通道**：降档期每 `HEALTH_PROBE_SECONDS`（5 分钟）发一次真实生成
+  健康探针，连续 `HEALTH_PROBE_OK_STREAK`（3）次通过就 +1 档（探针失败只清连续计数、
+  绝不降档，且不占模型槽位）；降档满 `SPIKE_INTERVAL_SECONDS`（20 分钟）直接**冲顶**
+  回满档跑 `SPIKE_WATCH_SECONDS`（5 分钟）观察窗，窗内撞限流就退回试探前的档位（只记
+  `spike_failures`，不叠加进生产降档），失败后 `SPIKE_FAIL_BACKOFF_SECONDS`（40 分钟）
+  再试，窗内干净就保留满档。
+- 原有闸门同时放宽：`AUTO_RAMP_SUCCESSES` 2→1，`AUTO_RAMP_STABLE_SECONDS` /
+  `AUTO_RAMP_COOLDOWN_SECONDS` 900→300 秒。三条升档通道都受这两条窗口约束。
+- 改动落在 `gsb_runner.py`（`AUTO_SOFT_FLOOR` / `DOWNGRADE_DEDUP_SECONDS` /
+  `HEALTH_PROBE_*` / `SPIKE_*`、`GatewayPressure.throttle/note_success/note_probe/
+  maybe_start_spike/settle_spike`、`run_batch` 的 `probe_gateway_health` 与
+  `pressure_spike_tick`、`try_resume`、`status --watch`），口径同步到 `SKILL.md` 与
+  `references/run-and-retry.md`，测试补了去重窗、软下限、探针升档不降档、冲顶成功/失败
+  四条，并更新了原先按「2 个成功侧 + 900 秒」写的断言。
+
 ## 2026-09-30 新增协作式排空 runs/runner.drain
 
 - 之前只有「杀掉进程」和「等预算到点」两种停止方式，改口径时要么丢掉在跑的侧、

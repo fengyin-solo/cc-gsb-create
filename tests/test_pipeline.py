@@ -1289,7 +1289,7 @@ def test_gateway_pressure_steps_down_and_relaxes(tmp_path: Path, monkeypatch) ->
 
 
 def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Path) -> None:
-    """整机稳定档固定最多 5：稳定够久且攒够成功数才升，撞限流仍按 1 递减。"""
+    """整机稳定档固定最多 5：稳定够久且攒够成功数才升；降档带去重窗，一波抖动只扣一档。"""
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     pressure.last_throttle = 0
     pressure.last_ramp = 0
@@ -1304,6 +1304,12 @@ def test_auto_parallel_ramps_after_successes_and_drops_on_throttle(tmp_path: Pat
     assert pressure.side_limit("B") == 5
     pressure.throttle(source="test")
     assert pressure.base == 4 and pressure.parallel == 4
+    # 同一波抖动：去重窗内第二次只记证据，不继续扣档
+    pressure.throttle(source="test")
+    assert pressure.base == 4
+    assert pressure.downgrades_skipped == 1
+    # 过了去重窗再撞，才允许继续降
+    pressure.last_downgrade = 0
     pressure.throttle(source="test")
     assert pressure.base == 3 and pressure.parallel == 3
 
@@ -1346,13 +1352,13 @@ def test_gateway_5xx_derates_but_keeps_stability_window(tmp_path: Path) -> None:
     assert pressure.base == 4                    # 照旧降一档
     assert pressure.successes == 1               # 但不清零
     assert pressure.stable_since == window_before
-    pressure.note_success()                      # 攒够 2 个侧 + 窗口够久 → 升回去
+    pressure.note_success()                      # 窗口够久 + 有成功侧 → 升回去
     assert pressure.base == 5
 
+    pressure.last_downgrade = 0                  # 跨过去重窗，这一次是新的证据
     pressure.throttle(source="throttle|max_parallel_requests")
     assert pressure.base == 4
     assert pressure.successes == 0               # 并发类限流清零
-    pressure.note_success()
     pressure.note_success()
     assert pressure.base == 4                    # 窗口没到，不许立刻升回来
 
@@ -1360,6 +1366,7 @@ def test_gateway_5xx_derates_but_keeps_stability_window(tmp_path: Path) -> None:
 def test_side_ramp_uses_stability_window(tmp_path: Path, monkeypatch) -> None:
     """两侧真用不同模型时，分侧升档仍看稳定窗口。"""
     monkeypatch.setattr(RUN, "SIDES_SHARE_MODEL", False)
+    monkeypatch.setattr(RUN, "AUTO_RAMP_SUCCESSES", 2)
     pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
     pressure.stable_since = 0
     pressure.side_stable_since = {side: 0 for side in RUN.SIDE_PARALLEL_CEILINGS}
@@ -1397,6 +1404,75 @@ def test_shared_model_ignores_stale_side_degradation(tmp_path: Path) -> None:
                                    shared_path=shared)
     assert pressure.side_parallel == {"A": 5, "B": 5}
     assert pressure.side_limit("A") == 5 and pressure.side_limit("B") == 5
+
+
+def test_downgrade_soft_floor_keeps_gateway_noise_above_one(tmp_path: Path) -> None:
+    """5xx / unknown 这类证据最多降到软下限；明确的并发类限流才允许降到 1。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    for source in ("throttle|5xx_error_status", "throttle|unknown") * 4:
+        pressure.last_downgrade = 0            # 跨过去重窗，每次都算一条新证据
+        pressure.throttle(source=source)
+    assert pressure.base == RUN.AUTO_SOFT_FLOOR == 2
+
+    pressure.last_downgrade = 0
+    pressure.throttle(source="throttle|max_parallel_requests")
+    assert pressure.base == 1                  # 自己撞的并发限流才降到最低档
+
+
+def test_health_probe_ramps_after_streak_and_never_derates(tmp_path: Path) -> None:
+    """降档期健康探针连续通过就 +1 档；探针失败只清连续计数，不降档。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    pressure.stable_since = 0
+    pressure.last_ramp = 0
+    pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 4
+    assert pressure.needs_probe() is True
+
+    for _ in range(RUN.HEALTH_PROBE_OK_STREAK - 1):
+        assert pressure.note_probe(True) is None
+    ramp = pressure.note_probe(True)
+    assert ramp and pressure.base == 5
+
+    pressure.last_downgrade = 0
+    pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 4
+    pressure.note_probe(False)
+    assert pressure.base == 4                  # 探针失败不降档
+    assert pressure.probe_ok_streak == 0
+
+
+def test_spike_jumps_back_to_ceiling_and_falls_back_on_throttle(tmp_path: Path) -> None:
+    """冲顶试探到点直接回满档；窗内撞限流退回试探前档位，且不叠加进生产降档。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    for _ in range(2):
+        pressure.last_downgrade = 0
+        pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 3
+    assert pressure.maybe_start_spike() is None          # 降档满 20 分钟之前不冲顶
+
+    started = pressure.maybe_start_spike(now=pressure.next_spike_at + 1)
+    assert started and pressure.base == 5 and pressure.spike_active
+    assert pressure.needs_probe() is False               # 试探期间由真实流量判，不发探针
+
+    pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 3                            # 回到试探前的档位，不是再扣一档
+    assert pressure.spike_active is False
+    assert pressure.spike_failures == 1
+    assert pressure.next_spike_at > time.time()          # 失败后退避，过一会儿再试
+
+
+def test_spike_keeps_ceiling_when_watch_window_is_clean(tmp_path: Path) -> None:
+    """观察窗内没再撞限流就保留满档，并记一次成功的冲顶试探。"""
+    pressure = RUN.GatewayPressure(tmp_path, 5, auto_parallel=True)
+    pressure.last_downgrade = 0
+    pressure.throttle(source="throttle|5xx_error_status")
+    assert pressure.base == 4
+    started = pressure.maybe_start_spike(now=pressure.next_spike_at + 1)
+    assert started and pressure.base == 5
+    assert pressure.settle_spike(now=time.time()) is None
+    settled = pressure.settle_spike(now=pressure.spike_until + 1)
+    assert settled and settled["parallel"] == 5
+    assert pressure.spike_passes == 1 and pressure.spike_active is False
 
 
 def test_side_parallel_degrades_only_matching_model(tmp_path: Path,
