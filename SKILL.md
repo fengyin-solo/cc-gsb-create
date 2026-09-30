@@ -273,6 +273,17 @@ python3 scripts/gsb_runner.py resume --parent "$PARENT" --range 1-21 \
   --parallel 5 --detach --execute --confirm RUN
 ```
 
+**规则改了、又不想杀掉正在跑的侧**（例如换了模型口径或并发口径）：放一个排空哨兵，
+让在跑的侧先跑完，下一轮再换新代码：
+
+```bash
+touch "$PARENT/runs/runner.drain"      # 一次性；被调度器读到后自动删除
+```
+
+调度器收到后不再起新的模型轮，正在跑的侧照常跑完并走完录屏与事实卡，这一轮结束后
+自然退出；下一轮生产（flow 的下一次生产轮，或手动 `resume`）就用新代码、新口径。
+没被排空的侧会写成 `deferred`，`resume` 会把它们捡回来。
+
 ## 可选滚动模式：一边生产，一边验收，一边窗口提交
 
 默认到本地结果表为止，继续用上面的 `gsb_supervise.py`。只有当用户明确要一边生产、

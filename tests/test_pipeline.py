@@ -3919,6 +3919,35 @@ def test_side_ceiling_no_longer_caps_one_side_at_two(tmp_path: Path,
     assert live["now"] == 0
 
 
+def test_drain_file_lets_inflight_finish_without_new_starts(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    """协作式排空：放 runs/runner.drain 后不再起新轮，在跑的侧落地了才退出。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
+    started: list[str] = []
+
+    def fake_attempt(parent, task, side, args, attempt, *, post, timeout,
+                     board=None, mode="run", slots=None):
+        started.append(RUN.unit_key(task, side))
+        RUN.drain_path(parent).write_text("", encoding="utf-8")   # 第一批起跑后请求排空
+        try:
+            time.sleep(0.2)
+            return {"ok": True, "verdict": "pushed", "attempt": attempt, "mode": mode,
+                    "seconds": 0.0}
+        finally:
+            if slots is not None:
+                slots.release(side)
+
+    monkeypatch.setattr(RUN, "run_attempt", fake_attempt)
+    monkeypatch.setattr(RUN.C, "kill_side_claude", lambda name, **kw: {})
+    units = [(task, side) for task in tasks for side in C.SIDES]
+    batch = RUN.run_batch(parent, units, _fake_args(parallel=2, no_machine_lease=True),
+                          post=True)
+    assert len(started) == 2                              # 只有排空前已起跑的侧跑完
+    assert len(batch["results"]) == 2
+    assert len(batch["deferred"]) == len(units) - 2
+    assert not RUN.drain_path(parent).exists()            # 一次性，不会卡住下一轮
+
+
 def test_parallel_above_gateway_ceiling_is_refused(tmp_path: Path, monkeypatch) -> None:
     """同一把 key 的并发是整机共享的，超过实测上限直接拦下。"""
     parent, tasks = _scheduler_parent(tmp_path, ["t1"])

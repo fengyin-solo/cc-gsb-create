@@ -71,6 +71,11 @@ REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免�
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
+
+# 协作式排空：放这个文件后，调度器不再起新的模型轮，已经起跑的侧照常跑完并走完
+# 录屏/事实卡，然后这一轮自然退出。用于「规则改了但不想杀掉在跑的侧」的交接：
+# 跑完这一轮，下一轮（flow 的下一次生产 / 手动 resume）自然用新代码和新口径。
+DRAIN_FILE_NAME = "runner.drain"
 # 2026-09-30 起：升档不再只看「连续 6 个侧」，改成「稳定窗口里攒够几个侧」。
 # 依据：一个侧要 20–60 分钟，6 连成功在 base=1 时等于 2–6 小时才走一步，四级爬满
 # 要 10–24 小时；而近 20 小时实测里最大的一块失败是网关自己的 5xx（+14 次，比
@@ -1571,6 +1576,14 @@ def _side_units(tasks: list[dict], sides: tuple[str, ...]) -> list[tuple[dict, s
     return [(task, side) for task in tasks for side in sides]
 
 
+def drain_path(parent: Path) -> Path:
+    return Path(parent) / "runs" / DRAIN_FILE_NAME
+
+
+def drain_requested(parent: Path) -> bool:
+    return drain_path(parent).exists()
+
+
 def task_number_sort_key(task: dict) -> tuple[int, int]:
     """按编号升序调度；编号缺失或非法时放到末尾，并保持原相对顺序。"""
     try:
@@ -2668,9 +2681,20 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     pool_capacity = max(1, slot_limit) * 2 + PUSH_WORKERS
     pool = ThreadPoolExecutor(max_workers=pool_capacity)
     side_retry_after = {side: 0.0 for side in C.SIDES}
+    drain_honored = False
     try:
         while queue or running:
             pressure.relax()
+            # 协作式排空：收到 runs/runner.drain 后不再起新轮，在跑的侧照常跑完并
+            # 走完录屏/事实卡，这一轮结束后下一轮自然换新代码、新口径。
+            if not drain_honored and drain_requested(parent):
+                drain_honored = True
+                drain_path(parent).unlink(missing_ok=True)
+                while queue:
+                    task, side, _attempt, _mode, _ready = queue.popleft()
+                    defer(task, side, "收到排空请求，未启动；等下一轮按最新规则跑")
+                print(f"[drain] 收到 {DRAIN_FILE_NAME}：不再起新轮，"
+                      f"等 {len(running)} 个在跑的侧落地后退出", flush=True)
             while queue:
                 if len(running) >= pool_capacity:
                     # 工人都派出去了：等一个回来再继续起
