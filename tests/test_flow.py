@@ -220,7 +220,8 @@ def test_probe_window_submits_only_after_terminal_status(tmp_path: Path, monkeyp
     _clean_evidence(monkeypatch)
     args = _args(
         "run", "--parent", str(project), "--range", "1-12", "--execute",
-        "--auto-submit", "--submit-window", "5", "--probe-count", "10",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "5", "--probe-count", "10",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner()
@@ -260,7 +261,8 @@ def test_probe_recovers_submitted_rows_after_crash(tmp_path: Path, monkeypatch) 
     _write_status(project, "001-flow", "已提交 #10（已提交）", number=1)
     args = _args(
         "run", "--parent", str(project), "--range", "1-6", "--execute",
-        "--auto-submit", "--submit-window", "5", "--probe-count", "5",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "5", "--probe-count", "5",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner()
@@ -285,7 +287,8 @@ def test_probe_range_change_starts_new_window(tmp_path: Path, monkeypatch) -> No
     })
     args = _args(
         "run", "--parent", str(project), "--range", "6-10", "--execute",
-        "--auto-submit", "--submit-window", "5", "--probe-count", "5",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "5", "--probe-count", "5",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner()
@@ -306,7 +309,8 @@ def test_dry_run_preview_returns_planned_submission(tmp_path: Path, monkeypatch)
     _clean_evidence(monkeypatch)
     args = _args(
         "run", "--parent", str(project), "--range", "1-2",
-        "--auto-submit", "--submit-window", "2", "--probe-count", "2",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "2", "--probe-count", "2",
     )
     runner = _FakeRunner()
 
@@ -323,7 +327,8 @@ def test_submit_window_counts_account_active_qc(tmp_path: Path, monkeypatch) -> 
     _clean_evidence(monkeypatch)
     args = _args(
         "run", "--parent", str(project), "--range", "1-5", "--execute",
-        "--auto-submit", "--submit-window", "5", "--probe-count", "5",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "5", "--probe-count", "5",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner(account_active=3)
@@ -343,6 +348,127 @@ def test_submit_window_waits_do_not_count_as_stall() -> None:
     assert F._submit_stop_reason(
         [{"skipped": "探路批次淘汰比例达到一半，暂停滚动提交"}]
     )
+    # 即时提交的止损也要被 run_flow 当成停手信号
+    assert F._submit_stop_reason([{"skipped": "质检打回比例达到一半，暂停滚动提交"}])
+
+
+def _ready_only(monkeypatch, ready_folders: set[str]) -> None:
+    """只有集合里的任务本地闸门全过，用来模拟“一条条验收完”。"""
+    monkeypatch.setattr(F, "local_evidence", lambda parent, task: {"missing": []})
+    monkeypatch.setattr(
+        F, "local_quality",
+        lambda parent, task: ({"ok": True, "missing": [], "problems": []}
+                              if task["子文件夹名称"] in ready_folders
+                              else {"ok": False, "missing": ["round-1.reason.json"],
+                                    "problems": []}))
+
+
+def test_submit_policy_defaults_to_immediate(tmp_path: Path) -> None:
+    bare = _args("run", "--parent", str(tmp_path), "--auto-submit")
+    assert bare.submit_policy == "immediate"
+    # 老命令行里单独传窗口参数不再把整批切回慢口径
+    hinted = _args("run", "--parent", str(tmp_path), "--auto-submit",
+                   "--submit-window", "5", "--probe-count", "10")
+    assert hinted.submit_policy == "immediate" and hinted.submit_window == 5
+    old = _args("run", "--parent", str(tmp_path), "--auto-submit",
+                "--submit-policy", "windowed")
+    assert old.submit_policy == "windowed"
+    assert old.submit_window == F.DEFAULT_SUBMIT_WINDOW
+    assert old.probe_count == F.DEFAULT_PROBE_COUNT
+
+
+def test_immediate_policy_submits_each_record_as_soon_as_it_passes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    project = _make_project(tmp_path, [f"{index:03d}-flow" for index in range(1, 5)])
+    ready = {"001-flow"}
+    _ready_only(monkeypatch, ready)
+    args = _args(
+        "run", "--parent", str(project), "--range", "1-4", "--execute",
+        "--auto-submit", "--confirm", "FLOW",
+    )
+    runner = _FakeRunner(account_active=5)
+    first = F._submit_window(project, args, runner)
+    # 第一条刚验收完就建单：不等账号窗口，也不等探路批次出结论
+    assert first and first[0]["ok"]
+    ranges = [command[command.index("--range") + 1] for command in runner.calls
+              if "submit" in command and "preview" not in command]
+    assert ranges == ["1"]
+    _write_statuses(project, [(1, "001-flow", "已提交 #1（已提交）")])
+    ready.add("002-flow")
+    second = F._submit_window(project, args, runner)
+    # 第一条还在质检，第二条验收完照旧立刻建单
+    ranges = [command[command.index("--range") + 1] for command in runner.calls
+              if "submit" in command and "preview" not in command]
+    assert second and second[0]["ok"]
+    assert ranges == ["1", "2"]
+    journal = [json.loads(line) for line in
+               F.journal_path(project).read_text(encoding="utf-8").splitlines()]
+    assert [row["numbers"] for row in journal if row["event"] == "submit"] == [[1], [2]]
+
+
+def test_immediate_policy_ignores_stale_probe_window(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project(tmp_path, [f"{index:03d}-flow" for index in range(1, 7)])
+    _clean_evidence(monkeypatch)
+    C.write_json(F.flow_root(project) / "probe.json", {
+        "range": "1-6", "numbers": [1, 2, 3], "submitted": [1], "closed": False,
+    })
+    args = _args(
+        "run", "--parent", str(project), "--range", "1-6", "--execute",
+        "--auto-submit", "--confirm", "FLOW",
+    )
+    runner = _FakeRunner()
+    plan = F.plan_actions(project, [1, 2, 3, 4, 5, 6])
+    result = F._submit_window(project, args, runner)
+    assert F._probe_waiting(project, args, plan) is False
+    submit = next(command for command in runner.calls
+                  if "submit" in command and "preview" not in command)
+    assert submit[submit.index("--range") + 1] == "1-6"
+    assert result and result[0]["ok"]
+
+
+def test_immediate_policy_stops_when_platform_rejects_half(
+    tmp_path: Path, monkeypatch
+) -> None:
+    project = _make_project(tmp_path, [f"{index:03d}-flow" for index in range(1, 13)])
+    _clean_evidence(monkeypatch)
+    _write_statuses(project, [
+        (number, f"{number:03d}-flow",
+         f"已提交 #{number}（不可返修）" if number <= 5 else f"已提交 #{number}（通过）")
+        for number in range(1, 11)
+    ])
+    args = _args(
+        "run", "--parent", str(project), "--range", "1-12", "--execute",
+        "--auto-submit", "--confirm", "FLOW",
+    )
+    runner = _FakeRunner()
+    result = F._submit_window(project, args, runner)
+    assert result[0]["skipped"].startswith("质检打回比例达到一半")
+    assert F._submit_stop_reason(result)
+    assert not any("submit" in command and "preview" not in command
+                   for command in runner.calls)
+
+
+def test_immediate_policy_waits_for_enough_settled_samples(
+    tmp_path: Path, monkeypatch
+) -> None:
+    project = _make_project(tmp_path, [f"{index:03d}-flow" for index in range(1, 5)])
+    _clean_evidence(monkeypatch)
+    _write_statuses(project, [
+        (number, f"{number:03d}-flow", f"已提交 #{number}（不可返修）")
+        for number in range(1, 4)
+    ])
+    args = _args(
+        "run", "--parent", str(project), "--range", "1-4", "--execute",
+        "--auto-submit", "--confirm", "FLOW",
+    )
+    runner = _FakeRunner()
+    result = F._submit_window(project, args, runner)
+    # 只有 3 条终态，没到止损样本量，剩下的照常立刻提交
+    assert result and result[0]["ok"]
+    submit = next(command for command in runner.calls
+                  if "submit" in command and "preview" not in command)
+    assert submit[submit.index("--range") + 1] == "4"
 
 
 def test_submit_window_is_serialized_per_account(tmp_path: Path, monkeypatch) -> None:
@@ -350,7 +476,8 @@ def test_submit_window_is_serialized_per_account(tmp_path: Path, monkeypatch) ->
     _clean_evidence(monkeypatch)
     args = _args(
         "run", "--parent", str(project), "--range", "1-2", "--execute",
-        "--auto-submit", "--submit-window", "2", "--probe-count", "2",
+        "--auto-submit", "--submit-policy", "windowed",
+        "--submit-window", "2", "--probe-count", "2",
         "--confirm", "FLOW",
     )
     safe = F.re.sub(r"[^A-Za-z0-9._-]+", "_", F._active_account_label()) or "default"
@@ -526,6 +653,10 @@ def test_skill_documents_rolling_flow_contract() -> None:
 
     assert "gsb_flow.py run" in skill
     assert "--auto-submit" in skill and "--submit-window" in skill
+    # 2026-09-30：滚动模式的提交通道默认即时建单，窗口口径要显式声明
+    assert "--submit-policy immediate" in skill and "--submit-policy windowed" in skill
+    assert "即时提交" in skill
+    assert "--submit-policy windowed" in reference and "即时提交" in reference
     assert "网关模型只用于跑" in skill
     assert "默认先把整批跑完" in skill
     assert "不是默认值" in skill

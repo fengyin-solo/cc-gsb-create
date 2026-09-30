@@ -1,6 +1,6 @@
 ---
 name: cc-gsb-create
-description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前强制销毁并重建容器，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel。默认先把整批跑完、人工验收并落本地结果表，用户明确要求后再提交平台；另有一个显式开启的可选模式，可以在生产过程中滚动验收并窗口式提交。无代码变更的轮次重跑，代码理解类任务跳过，不做模型修复轮；也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
+description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录下每个任务目录，用 originA/workspaceA 与 originB/workspaceB 各起一个独立容器、用同一提示词只跑首轮，每轮起跑前强制销毁并重建容器，两侧都跑完以后再把 A/B 产物一起提交推送到固定分支并校验产物快照的父提交，录制 720p 90 秒以内的启动与功能演示，再从过程与产物两方面对比写成 GSB 结论与理由，写入父目录的本地 Excel。默认先把整批跑完、人工验收并落本地结果表，用户明确要求后再提交平台；另有一个显式开启的可选模式，在生产过程中滚动验收，每条数据验收无误就立即提交平台（平台会拒收产出很久才提交的数据）。无代码变更的轮次重跑，代码理解类任务跳过，不做模型修复轮；也支持在项目父级目录下把多个项目（例如 cc-01642 与 cc-02051）排队挨着跑完。用于 GSB 标注项目的数据生产，不用于旧的五维满意度标注或通用代码评审。"
 ---
 
 # CC GSB Pair-wise 数据生产
@@ -35,6 +35,9 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 只有用户明确要「一边开展任务，一边质检，一边提交平台」时，才使用可选的滚动模式：
 `gsb_flow.py run --auto-submit`，多项目则用
 `gsb_batch.py run --auto-submit`。`--auto-submit` 不是默认值，不加时不会写平台。
+这个模式下的提交口径是**即时提交**（2026-09-30 起）：一条数据验收无误就立刻建单，
+不再攒窗口、不等前一批质检出结论——平台会拒收产出很久还没提交的数据。旧口径的
+账号级窗口 + 探路批次仍在，用 `--submit-policy windowed` 显式开。
 
 ## 边界
 
@@ -283,7 +286,7 @@ touch "$PARENT/runs/runner.drain"      # 一次性；被调度器读到后自动
 自然退出；下一轮生产（flow 的下一次生产轮，或手动 `resume`）就用新代码、新口径。
 没被排空的侧会写成 `deferred`，`resume` 会把它们捡回来。
 
-## 可选滚动模式：一边生产，一边验收，一边窗口提交
+## 可选滚动模式：一边生产，一边验收，一边即时提交
 
 默认到本地结果表为止，继续用上面的 `gsb_supervise.py`。只有当用户明确要一边生产、
 一边验收、一边提交平台时，才用 `gsb_flow.py` 把生产、录屏/事实卡、理由与完整性复核、
@@ -296,8 +299,6 @@ python3 scripts/gsb_flow.py run \
   --range 1-36 \
   --parallel 5 \
   --auto-submit \
-  --submit-window 5 \
-  --probe-count 10 \
   --submit-mode drain \
   --execute --confirm FLOW
 ```
@@ -318,19 +319,33 @@ python3 scripts/gsb_flow.py run \
 4. `gsb_result.validate_row()` 通过，结果行已落表；
 5. `gsb_submit.py preview` 的 `will_submit` 为真。
 
-提交通道是账号级窗口队列，不是“每完成一条立即伸手去提”。默认最多 5 条待质检；
-先从前 `probe-count` 条里取一个 `submit-window` 试投，等这窗口出终态；探路打回达到
-一半就停止滚动并报警，全部通过才继续提探路剩余条目和后续数据。`drain` 不等待平台
-质检结论，适合平台积压；窗口容量按 `qc-status` 给出的全账号在途数计算，不是只看
-当前项目，多个项目并排时也不会各自占满一份。`strict` / `guarded` 仍可用底层
-[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md) 的背压。
+五条都满足就**立刻建单**：不攒窗口、不等前一批出结论。每条数据在平台上能不能被收，
+和它离产出的时间有关，验收无误的数据压在本地就是在把它放成废数据（2026-09-30 甲方
+口径）。所以 flow 默认 `--submit-policy immediate`：主循环每轮把已经 `ready_submit`
+的编号一次性交给 `gsb_submit.py submit --mode drain --no-settle --no-repair`，
+建单间隔由底层脚本的 `--interval`（默认 10 秒）兜着。
+
+即时提交只留一条止损：平台上已经出终态的样本攒到 `--qc-brake-min-settled` 条（默认
+10）后，打回超过一半就停止滚动并在日志里报出来，等人工看（`--no-qc-brake` 可关）。
+这条只看平台真结论，不会因为“还在质检”把后面的数据压住。
+
+想看老口径（探路批次 + 账号级待质检窗口）加 `--submit-policy windowed`：那套最多
+`submit-window` 条待质检，先从前 `probe-count` 条里试投，等窗口出终态再继续提，
+窗口容量按 `qc-status` 给出的全账号在途数算，多个项目并排时也不会各自占满一份。
+`strict` / `guarded` 仍然是底层
+[references/solo-qa-gsb-submit-api.md](references/solo-qa-gsb-submit-api.md) 的口径，
+两个口径下都能用。
+
+改动生效时间点：`--submit-policy` 在进程启动时读一次，正在跑的 flow 不会中途换口径。
+已经在跑窗口式提交的批次要改成立即提交，得停掉这个 flow 再用新参数起（`resume`
+会沿用新命令行的口径），已经在生产的模型轮不用重跑。
 
 运行状态落在 `<父目录>/runs/flow/`：
 
 - `state.json`：这次范围里每条数据的阶段快照；
 - `tasks/<folder>.json`：单条 generation、证据、quality、平台状态；
 - `submit-order.json`：稳定的滚动提交顺序，新完成的数据只追加；
-- `probe.json`：探路窗口、已提交编号与是否关闭；
+- `probe.json`：探路窗口、已提交编号与是否关闭（只在 `--submit-policy windowed` 下用）；
 - `producer.json`：后台生产进程，flow 重启后能认领；
 - `journal.jsonl`：阶段迁移和生产启动事件。
 
@@ -372,9 +387,9 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
 # 推荐：本地滚动验收，不提交平台；跑完由用户手动发起提交
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
   --parallel 5 --rolling-local --detach --execute --confirm BATCH
-# 可选：多项目一边生产一边滚动提交；不加 --auto-submit 时仍只跑到本地结果表
+# 可选：多项目一边生产一边提交；验收过一条立刻建单，不加 --auto-submit 时仍只跑到本地结果表
 python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
-  --parallel 5 --auto-submit --submit-window 5 --probe-count 10 \
+  --parallel 5 --auto-submit \
   --submit-mode drain --detach --execute --confirm BATCH
 ```
 
@@ -396,10 +411,12 @@ python3 scripts/gsb_batch.py run    --root "$ROOT" --projects all \
 - 已经全部交付的项目默认跳过，`--no-skip-done` 才重排；`--stop-on-error` 让某个项目失败后
   不再跑后面的项目（默认是记下退出码继续排下一个）。
 - 只有显式加 `--auto-submit` 后，每个项目内部才改用 `gsb_flow.py`，项目之间仍共享 `--parallel`
-  生产额度和账号级提交窗口。flow 的共享调度锁会把多个项目的“读 QC 状态、preview、建单”
-  串起来；已交付判定也要求结果表里的记录已经有提交状态，不再只看两侧 pushed 和录屏。
-- `--flow-poll-seconds`、`--flow-max-hours`、`--review-window`、`--probe-timeout`
-  分别控制滚动检查频率、单项目墙钟上限、每轮自动复核条数和探路等待时间；
+  生产额度。提交通道默认也是即时提交：验收无误一条就建单，账号级窗口只是不同项目
+  之间不能同时伸手（flow 的共享调度锁把“读 QC 状态、preview、建单”串起来）；要回老
+  的窗口口径加 `--submit-policy windowed`。已交付判定也要求结果表里的记录已经有提交
+  状态，不再只看两侧 pushed 和录屏。
+- `--flow-poll-seconds`、`--flow-max-hours`、`--review-window` 分别控制滚动检查频率、
+  单项目墙钟上限和每轮自动复核条数；`--probe-timeout` 只在 `windowed` 口径下有用。
   `--timeout` 等 runner 预算参数会继续透传到项目内部的 `pipeline`。
 - 每个项目的 `solo-create-prompts.xlsx`、`gsb-task-repos.json`、`solo-gsb-result.xlsx`、
   `.gsb-runtime/`、录屏方案都各归各的；父级目录只多三样：
@@ -724,6 +741,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 完整性与结论不自相矛盾 | `gsb_integrity.py check` | 结论判 A 更好但 A 的完整性分低于 B、或判 Same 而两侧分差 >= 2，给提示要求核对 |
 | 难度（G16 / G17） | 生产阶段**无人拦**（2026-09-30 起） | 题面难度只在出题阶段校验（`$gsb-prompt-create` 的 `check_prompt_g16.py`）。生产阶段跑题、写表、建单都不再因题面难度停人：`gsb_runner.py` 只把结果写进 `runs/preflight-difficulty.json` 并打印一行提示（`--allow-thin-difficulty` 已成空操作），`gsb_result.py` / `gsb_submit.py` 只保留填值建议。`任务难度` 仍须是 `困难` / `地狱` 之一，取值非法照样拦 |
 | 提交前复检 | `gsb_submit.py preview/submit` | 走同一套本地闸门，没过的记录不建单 |
+| 滚动模式即时提交 | `gsb_flow.py run --auto-submit` | 默认 `--submit-policy immediate`：一条数据本地闸门全过就立刻建单，不看账号窗口容量、不等前一批出结论（平台会拒收产出很久才提交的数据）。`--submit-window` / `--probe-count` 只在 `--submit-policy windowed` 下生效，单独传这两个参数不再把整批切回慢口径 |
+| 即时提交止损 | `gsb_flow.py _qc_brake` | 即时提交只看平台真结论止损：终态样本攒到 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动并在日志里报出来；它不会因为“还在质检”把后面的数据压住，要关加 `--no-qc-brake` |
 | 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |
 | 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，列出来等人工换题或重跑 |

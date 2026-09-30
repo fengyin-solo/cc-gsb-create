@@ -6,9 +6,11 @@ gsb_result / gsb_submit，只负责三件事：
 
 1. 从各工具已经落盘的证据推导每条数据的当前阶段；
 2. 每次只推进“已经满足前置条件”的下一步；
-3. 只有显式加 --auto-submit 时，平台提交才走账号级窗口队列；不加时只到本地结果表。
+3. 只有显式加 --auto-submit 时才写平台；写平台时默认是**即时提交**：验收过一条、
+   本地闸门全过就立刻建单，不再等窗口凑批（平台对“产出很久还没提交”的数据会拒收）。
+   旧口径的账号级窗口 + 探路批次仍在，用 --submit-policy windowed 显式开。
 
-最重要的边界：某条数据只有 A/B 两侧都推送、录屏和事实卡齐全、理由与完整性
+最重要的边界没有变：某条数据只有 A/B 两侧都推送、录屏和事实卡齐全、理由与完整性
 复核都为 0 可疑句、结果表校验通过以后，才会进入提交队列。证据不全时只会在
 本地阻塞，不会提前写平台。默认工作流仍是整批完成后由用户明确要求再提交。
 """
@@ -68,6 +70,14 @@ TERMINAL_PHASES = {"superseded", "skipped", "qc_passed", "abandoned"}
 FORCED_PHASES = {"superseded", "skipped"}
 SUBMITTED_PHASES = {"submit_queued", "qc_pending", "qc_repairable", "qc_passed", "abandoned"}
 ABANDONED_MARKERS = ("不可返修", "已废弃", "本地废弃", "平台废弃")
+
+# 提交通道口径：
+#   immediate（默认）：验收过一条就立刻建单，不看账号窗口容量、不等探路批次出结论；
+#   windowed（旧口径）：探路批次 + 账号级待质检窗口，攒够一批再滚动开窗。
+SUBMIT_POLICIES = ("immediate", "windowed")
+DEFAULT_SUBMIT_WINDOW = 5
+DEFAULT_PROBE_COUNT = 10
+QC_BRAKE_MIN_SETTLED = 10      # 即时提交的止损线：至少这么多条终态后才看打回率
 
 
 def _read_json(path: Path, default=None):
@@ -586,7 +596,7 @@ def _has_actionable(plan: dict, args) -> bool:
 
 
 def _probe_waiting(parent: Path, args, plan: dict) -> bool:
-    if args.skip_probe or not args.auto_submit:
+    if args.skip_probe or not args.auto_submit or submit_policy(args) == "immediate":
         return False
     probe = _read_json(flow_root(parent) / "probe.json", {}) or {}
     if not probe or probe.get("closed"):
@@ -618,7 +628,8 @@ def _submit_wait_reason(results: list[dict]) -> str:
 def _submit_stop_reason(results: list[dict]) -> str:
     for item in results:
         reason = str(item.get("skipped") or "")
-        if "探路批次淘汰比例达到一半" in reason:
+        if ("探路批次淘汰比例达到一半" in reason
+                or "质检打回比例达到一半" in reason):
             return reason
     return ""
 
@@ -641,6 +652,7 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
             "flow": "rolling",
             "dry_run": True,
             "producer_rounds": 0,
+            "submit_policy": submit_policy(args),
             "plan": plan,
             "results": cycle_results,
         }
@@ -729,6 +741,7 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
         "flow": "rolling",
         "dry_run": not args.execute,
         "producer_rounds": producer_rounds,
+        "submit_policy": submit_policy(args),
         "plan": final,
         "results": results,
     }
@@ -736,6 +749,46 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
 
 def _terminal_qc(status: str) -> bool:
     return _status_category(status) in ("passed", "abandoned")
+
+
+def submit_policy(args) -> str:
+    """这次 run 的提交通道口径：显式 --submit-policy 优先，默认即时提交。"""
+    policy = str(getattr(args, "submit_policy", "") or "").strip().lower()
+    return policy if policy in SUBMIT_POLICIES else "immediate"
+
+
+def resolve_submit_policy(args):
+    """把 --submit-policy 与窗口参数解析成最终口径，兼容旧命令行。
+
+    --submit-window / --probe-count 只在 --submit-policy windowed 下生效；单独传这两个
+    参数不再把整批切回旧口径（平台会拒收产出很久才提交的数据），只提示会被忽略。
+    """
+    policy = str(getattr(args, "submit_policy", "") or "").strip().lower()
+    if policy not in SUBMIT_POLICIES:
+        policy = "immediate"
+        if (getattr(args, "submit_window", None) is not None
+                or getattr(args, "probe_count", None) is not None):
+            print("[flow] --submit-window / --probe-count 只在 --submit-policy windowed 下生效，"
+                  "本次按即时提交（验收过一条立刻建单）；要回旧口径加 --submit-policy windowed",
+                  file=sys.stderr, flush=True)
+    args.submit_policy = policy
+    if getattr(args, "submit_window", None) is None:
+        args.submit_window = DEFAULT_SUBMIT_WINDOW
+    if getattr(args, "probe_count", None) is None:
+        args.probe_count = DEFAULT_PROBE_COUNT
+    if not hasattr(args, "qc_brake"):
+        args.qc_brake = True
+    if not getattr(args, "qc_brake_min_settled", 0):
+        args.qc_brake_min_settled = QC_BRAKE_MIN_SETTLED
+    return args
+
+
+class _FlowParser(argparse.ArgumentParser):
+    """解析后立刻把提交通道口径落到 namespace 上，测试直接 parse 也拿到同样的值。"""
+
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        return resolve_submit_policy(parsed)
 
 
 def _account_active_qc(parent: Path, runner) -> int | None:
@@ -750,15 +803,70 @@ def _account_active_qc(parent: Path, runner) -> int | None:
         return None
 
 
+def _qc_brake(parent: Path, args, details: dict[int, dict]) -> dict | None:
+    """即时提交的唯一止损：平台已出终态的样本打回过半时停手。
+
+    这条只看平台真结论，不会因为“还在质检”把后面的数据压住——平台对产出很久才提交的
+    数据会拒收，攒窗口等结论等于把合格数据放成废数据。真要关掉加 --no-qc-brake。
+    """
+    if not bool(getattr(args, "qc_brake", True)):
+        return None
+    settled = [item for item in details.values()
+               if _terminal_qc(str(item.get("submitted_status") or ""))]
+    minimum = max(1, int(getattr(args, "qc_brake_min_settled", QC_BRAKE_MIN_SETTLED) or 1))
+    if len(settled) < minimum:
+        return None
+    failed = sum(1 for item in settled
+                 if _status_category(str(item.get("submitted_status") or "")) != "passed")
+    if failed * 2 >= len(settled):
+        return {"skipped": "质检打回比例达到一半，暂停滚动提交",
+                "settled": len(settled), "failed": failed}
+    return None
+
+
+def _submit_immediate(parent: Path, args, runner, ready: list[int],
+                      details: dict[int, dict]) -> list[dict]:
+    """验收过一条就立刻建单：不看窗口容量，也不等前一批探路出结论。"""
+    brake = _qc_brake(parent, args, details)
+    if brake:
+        return [brake]
+    rng = _range_text(ready)
+    # preview 只读平台，dry-run 也要真跑一遍；否则 execute=False 时看不到实际会提交哪些。
+    preview = runner([sys.executable, str(SUBMIT), "preview", "--parent", str(parent),
+                      "--range", rng], parent, execute=True, capture=True)
+    if not preview.get("ok"):
+        return [{"skipped": "提交前预览失败", "preview": preview}]
+    try:
+        payload = json.loads(preview.get("stdout") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    eligible = [int(row["编号"]) for row in payload.get("rows") or []
+                if row.get("will_submit")]
+    if not eligible:
+        return [{"skipped": "本轮没有通过提交前预览的数据", "preview": preview}]
+    if not args.execute:
+        return [{"dry_run": True, "policy": "immediate", "selected": ready,
+                 "eligible": eligible, "preview": preview}]
+    append_journal(parent, {"event": "submit", "policy": "immediate",
+                            "numbers": sorted(int(number) for number in eligible)})
+    result = runner([sys.executable, str(SUBMIT), "submit", "--parent", str(parent),
+                     "--range", _range_text(eligible), "--mode", args.submit_mode,
+                     "--no-settle", "--no-repair", "--execute", "--confirm", "SUBMIT"],
+                    parent, execute=args.execute)
+    return [result]
+
+
 def _submit_window_locked(parent: Path, args, runner=_run) -> list[dict]:
     state = plan_actions(parent, C.parse_range(args.range) if args.range else None,
                          submit_window=args.submit_window, probe_count=args.probe_count,
                          execute=args.execute)
     ready = list(state["actions"]["ready_submit"])
-    active = list(state["actions"]["qc_pending"]) + list(state["actions"]["qc_repairable"])
     if not ready:
         return []
     details = {int(item["编号"]): item for item in state["state"]["tasks"]}
+    if submit_policy(args) == "immediate":
+        return _submit_immediate(parent, args, runner, ready, details)
+    active = list(state["actions"]["qc_pending"]) + list(state["actions"]["qc_repairable"])
     probe = {}
     if not args.skip_probe:
         probe = _read_json(flow_root(parent) / "probe.json", {}) or {}
@@ -850,6 +958,8 @@ def _submit_window_locked(parent: Path, args, runner=_run) -> list[dict]:
     if not args.execute:
         return [{"dry_run": True, "selected": selected, "eligible": eligible,
                  "preview": preview}]
+    append_journal(parent, {"event": "submit", "policy": "windowed",
+                            "numbers": sorted(int(number) for number in eligible)})
     result = runner([sys.executable, str(SUBMIT), "submit", "--parent", str(parent),
                      "--range", _range_text(eligible), "--mode", args.submit_mode,
                      "--no-settle", "--no-repair", "--execute", "--confirm", "SUBMIT"],
@@ -905,6 +1015,7 @@ def cmd_plan(args) -> None:
         "counts": dict(sorted(counts.items())),
         "actions": plan["actions"],
         "submit_order": plan["submit_order"],
+        "submit_policy": submit_policy(args),
         "submit_window": plan["submit_window"],
         "probe_count": plan["probe_count"],
     })
@@ -1002,7 +1113,7 @@ def cmd_report(args) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="GSB 滚动编排")
+    parser = _FlowParser(description="GSB 滚动编排")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p):
@@ -1024,8 +1135,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--side-budget-minutes", type=int, default=0)
         p.add_argument("--batch-budget-minutes", type=int, default=0)
         p.add_argument("--auto-submit", action="store_true")
-        p.add_argument("--submit-window", type=int, default=5)
-        p.add_argument("--probe-count", type=int, default=10)
+        p.add_argument("--submit-policy", choices=SUBMIT_POLICIES, default=None,
+                       help="immediate=验收过一条就立刻建单（默认，平台会拒收产出很久才"
+                            "提交的数据）；windowed=旧口径，探路批次 + 账号级待质检窗口")
+        p.add_argument("--submit-window", type=int, default=None,
+                       help=f"windowed 口径的账号级待质检窗口，默认 {DEFAULT_SUBMIT_WINDOW}")
+        p.add_argument("--probe-count", type=int, default=None,
+                       help=f"windowed 口径的探路候选数，默认 {DEFAULT_PROBE_COUNT}")
+        p.add_argument("--no-qc-brake", dest="qc_brake", action="store_false", default=True,
+                       help="关掉即时提交的止损（平台终态打回过半时暂停建单）")
+        p.add_argument("--qc-brake-min-settled", type=int, default=QC_BRAKE_MIN_SETTLED,
+                       help="即时提交止损线：平台终态样本到这个数才看打回率")
         p.add_argument("--submit-mode", choices=("guarded", "drain", "strict"),
                        default="drain")
         p.add_argument("--skip-produce", action="store_true")

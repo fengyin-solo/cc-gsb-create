@@ -1,5 +1,32 @@
 # 变更记录
 
+## 2026-09-30 滚动提交改成立即建单（`--submit-policy immediate` 成为默认）
+
+- 现场：滚动模式（`gsb_flow.py run --auto-submit`）原来按账号级待质检窗口滚动，
+  先从前 `probe-count` 条里提 `submit-window` 条探路、等这窗口出终态才继续提。
+  平台对“产出很久还没提交”的数据有拒收口径，这套攒批节奏会让已经验收合格的数据
+  在本地压很久，等于把合格数据放成废数据。
+- **新默认口径**：加 `--auto-submit` 就是**即时提交**。主循环每轮把当前所有
+  `ready_submit` 编号一次交给 `gsb_submit.py submit --mode drain --no-settle
+  --no-repair`（建单间隔仍由底层 `--interval`，默认 10 秒），验收无误一条就建单，
+  不看窗口容量、不等前一批出结论。
+- **旧口径保留但不再默认**：`--submit-policy windowed` 才走探路批次 + 账号级窗口。
+  `--submit-window` / `--probe-count` 只在 `windowed` 下生效；单独传这两个参数不再把
+  整批切回慢口径，只在 stderr 打一行提示（旧命令行照抄不会静默变慢）。
+  `gsb_batch.py` 也加了同名 `--submit-policy` 透传，默认不再往子进程塞窗口参数。
+- **止损只认平台真结论**：`_qc_brake` 在终态样本攒到 `--qc-brake-min-settled`
+  （默认 10）条后，打回达到一半就停止滚动、写进 `_submit_stop_reason` 并结束循环，
+  等人工看；`--no-qc-brake` 可关。它不会因为“还在质检”压住后面的数据。
+- 口径在进程启动时读一次：正在跑的 flow 不会中途换，已经按窗口式在跑的批次要停掉
+  再用新参数 `run` / `resume`，在跑的模型轮不用重跑。
+- 改动落在 `gsb_flow.py`（`SUBMIT_POLICIES` / `submit_policy()` / `resolve_submit_policy()` /
+  `_FlowParser` / `_qc_brake()` / `_submit_immediate()`、`_probe_waiting` 与
+  `_submit_stop_reason` 的即时分支、`submit` 事件的 `journal.jsonl` 留痕）、
+  `gsb_batch.py`（`--submit-policy` 透传、窗口参数默认不再下发），口径同步到
+  `SKILL.md`、`references/rolling-flow.md`；测试补了「默认即时」「老命令行参数不再切回
+  窗口」「验收一条提一条、前一条还在质检也照提」「忽略残留探路窗口」「终态打回过半
+  停手」「样本不够不停手」六条，并给原有窗口式用例显式加 `--submit-policy windowed`。
+
 ## 2026-09-30 不再掐掉「正在被网关重试」的侧；软下限 2→3
 
 - 现场（wx10005，60 轮尝试 / 71 个 stream）：**48.2% 的模型墙钟没有产出**——stalled

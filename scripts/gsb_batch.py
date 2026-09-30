@@ -24,7 +24,8 @@
 5. 想回到老口径（一个项目整条走完再起下一个）用 `--no-overlap`。
 
 项目内部默认是 `gsb_supervise.py` 的多轮滚动调度；加 `--auto-submit` 后改为
-`gsb_flow.py`，生产、验收和平台窗口提交在同一条状态机里推进。
+`gsb_flow.py`，生产、验收和平台提交在同一条状态机里推进（默认验收无误一条就立刻建单，
+平台会拒收产出很久才提交的数据）。
 
 用法：
 
@@ -38,6 +39,8 @@
   python3 scripts/gsb_batch.py run    --root <父级目录> --projects all \
       --parallel 5 --auto-submit --submit-mode drain \
       --execute --confirm BATCH                      # 多项目滚动提交
+      # 默认即时提交：验收无误一条就建单（平台会拒收产出很久才提交的数据）；
+      # 要回旧口径（探路批次 + 账号级窗口）加 --submit-policy windowed
 
 每个项目自己的编号范围用 `--range-map` 指定，分号分隔、内部可以带逗号：
 
@@ -261,8 +264,6 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
             sys.executable, str(FLOW), "run",
             "--parent", str(project),
             "--parallel", str(max(1, share)),
-            "--submit-window", str(args.submit_window),
-            "--probe-count", str(args.probe_count),
             "--submit-mode", args.submit_mode,
             "--review-window", str(args.review_window),
             "--poll-seconds", str(args.flow_poll_seconds),
@@ -273,6 +274,13 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
             "--machine-parallel", str(args.parallel),
             "--parallel-ceiling", str(max(1, share)),
         ]
+        # 提交通道口径透传：不写就按 gsb_flow 的默认（即时提交）。
+        if getattr(args, "submit_policy", ""):
+            cmd += ["--submit-policy", str(args.submit_policy)]
+        if getattr(args, "submit_window", None) is not None:
+            cmd += ["--submit-window", str(args.submit_window)]
+        if getattr(args, "probe_count", None) is not None:
+            cmd += ["--probe-count", str(args.probe_count)]
         if getattr(args, "auto_submit", False):
             cmd.append("--auto-submit")
         if numbers:
@@ -691,14 +699,18 @@ def cmd_run(args) -> None:
         if getattr(args, "auto_submit", False):
             argv += [
                 "--auto-submit",
-                "--submit-window", str(args.submit_window),
-                "--probe-count", str(args.probe_count),
                 "--submit-mode", args.submit_mode,
                 "--review-window", str(args.review_window),
                 "--flow-poll-seconds", str(args.flow_poll_seconds),
                 "--flow-max-hours", str(args.flow_max_hours),
                 "--probe-timeout", str(args.probe_timeout),
             ]
+            if getattr(args, "submit_policy", ""):
+                argv += ["--submit-policy", str(args.submit_policy)]
+            if getattr(args, "submit_window", None) is not None:
+                argv += ["--submit-window", str(args.submit_window)]
+            if getattr(args, "probe_count", None) is not None:
+                argv += ["--probe-count", str(args.probe_count)]
         elif getattr(args, "rolling_local", False):
             argv += [
                 "--rolling-local",
@@ -791,13 +803,16 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
                            help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
         p.add_argument("--auto-submit", action="store_true",
-                       help="项目内部改用 gsb_flow.py：边生产边验收并窗口式提交平台")
+                       help="项目内部改用 gsb_flow.py：边生产边验收，验收过一条就立刻提交平台")
         p.add_argument("--rolling-local", action="store_true",
                        help="项目内部改用 gsb_flow.py：边生产边验收，但不提交平台")
-        p.add_argument("--submit-window", type=int, default=5,
-                       help="账号级同时待质检窗口，默认 5")
-        p.add_argument("--probe-count", type=int, default=10,
-                       help="滚动提交的探路候选数，默认 10")
+        p.add_argument("--submit-policy", choices=("immediate", "windowed"), default="",
+                       help="immediate=验收过一条立刻建单（默认）；"
+                            "windowed=旧口径，探路批次 + 账号级待质检窗口")
+        p.add_argument("--submit-window", type=int, default=None,
+                       help="windowed 口径的账号级待质检窗口，默认 5")
+        p.add_argument("--probe-count", type=int, default=None,
+                       help="windowed 口径的探路候选数，默认 10")
         p.add_argument("--submit-mode", choices=("guarded", "drain", "strict"),
                        default="drain", help="gsb_submit.py 的提交模式")
         p.add_argument("--review-window", type=int, default=10,

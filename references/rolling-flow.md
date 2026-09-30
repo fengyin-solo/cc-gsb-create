@@ -10,6 +10,14 @@
 `gsb_flow.py run` 或 `gsb_batch.py run` 加 `--auto-submit`；不加这个参数时，
 flow 也只做生产、验收和本地落表，不写平台。
 
+**提交口径（2026-09-30 起）**：加了 `--auto-submit` 就是**即时提交**
+（`--submit-policy immediate`，默认）——一条数据本地闸门全过就立刻建单，不攒窗口、
+不等前一批质检出结论。平台会拒收产出很久还没提交的数据，压着不交等于把验收合格的
+数据放成废数据。旧口径（探路批次 + 账号级待质检窗口）用 `--submit-policy windowed`
+显式开；`--submit-window` / `--probe-count` 只在 `windowed` 下生效，单独传这两个参数
+不再把整批切回慢口径（只会在 stderr 打一行提示）。口径在进程启动时读一次，正在跑的
+flow 不会中途换，要换得停掉再用新参数 `run` / `resume`。
+
 ## 核心边界
 
 一条数据必须同时满足以下条件，才会进入平台提交队列：
@@ -70,13 +78,17 @@ gsb_result.py append --execute --confirm APPEND
 
 ### 提交
 
-只有 `ready_submit` 的记录可以进入窗口。`submit-order.json` 保存稳定顺序：旧记录保持
-原位置，新完成记录追加，临时掉出 `ready_submit` 的编号不占位，恢复后再回到队尾。
+只有 `ready_submit` 的记录可以进入提交队列。`submit-order.json` 保存稳定顺序：旧记录
+保持原位置，新完成记录追加，临时掉出 `ready_submit` 的编号不占位，恢复后再回到队尾。
+
+`immediate`（默认）下每轮把当前所有 `ready_submit` 编号一次交给
+`gsb_submit.py submit --mode drain --no-settle --no-repair`：验收无误一条就建单，
+建单间隔由底层 `--interval`（默认 10 秒）兜着。`windowed` 下才走下面那套窗口逻辑。
 
 平台提交由 `gsb_submit.py` 自己处理账号级锁、上传、schema、重试和记录去重。flow 只控制
-窗口。开窗前再读一次 `qc-status` 的全账号在途数，项目本地待质检与账号其他项目在途
-取最大值计算剩余容量；同一账号的窗口读取、预览和建单再用一把共享调度锁串行，避免
-两个项目同时抢最后一个槽位：
+节奏：同一账号的窗口读取、预览和建单用一把共享调度锁串行，避免两个项目同时伸手。
+`windowed` 口径下开窗前再读一次 `qc-status` 的全账号在途数，项目本地待质检与账号其他
+项目在途取最大值计算剩余容量：
 
 ```text
 gsb_submit.py sync-status --execute
@@ -87,9 +99,20 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 `preview` 即使 flow 是 dry-run 也会跑，因为它只读平台，能提前发现本地字段问题、平台
 重复 Session、文本相似度和上传文件问题。
 
+两个口径都写 `journal.jsonl` 的 `submit` 事件（`policy` + 本次建单编号），事后可以按
+事件时间核对“产出→提交”的间隔。
+
 ### 质检
 
-默认从 `probe-count` 个候选里先提 `submit-window` 条探路：
+`immediate` 只留一条止损（`_qc_brake`）：平台上已经出终态的样本攒到
+`--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动、把原因写进
+`_submit_stop_reason` 并结束循环，等人工看；`--no-qc-brake` 可以关掉。它不会因为
+“还在质检”压住后面的数据。
+
+没有 `ready_submit`、生产也停了，flow 就收工——它不等平台把在途质检跑完。结论跟进用
+`gsb_flow.py qc`（只读回写）或 `gsb_submit.py watch` / `sync-status` / `audit`。
+
+`windowed` 仍从 `probe-count` 个候选里先提 `submit-window` 条探路：
 
 1. 探路窗口还没出终态时，不再新建记录；
 2. 探路窗口全部出终态后，继续提交探路批次剩余编号；
@@ -107,8 +130,8 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 | `evidence` | 两侧已 push，缺录屏/验收/事实卡 | recorder + facts + acceptance |
 | `blocked_author` | 缺理由或完整性源文件 | 报作者处理（不代写、不调网关模型） |
 | `local_review` | 复核文件缺失或还有可疑句 | 自动复查，可疑时等作者改 |
-| `ready_submit` | 本地闸门全过，还没建单 | 结果落表后进入窗口 |
-| `submit_queued` | 已记入本地提交队列 | 等 preview 或窗口 |
+| `ready_submit` | 本地闸门全过，还没建单 | 结果落表后立刻建单（`windowed` 下才进窗口） |
+| `submit_queued` | 已记入本地提交队列 | 等 preview（`windowed` 下还等窗口） |
 | `qc_pending` | 平台还在质检 | 轮询 sync-status |
 | `qc_repairable` | 平台判可返修 | 人工改文案后 `repair` |
 | `qc_passed` | 平台通过 | 完成 |
@@ -154,10 +177,12 @@ flow 或孤儿 producer 还在运行时，`recover` 会拒绝清理容器。
 
 ```bash
 python3 scripts/gsb_batch.py run --root <ROOT> --projects all \
-  --parallel 5 --auto-submit --submit-window 5 --probe-count 10 \
+  --parallel 5 --auto-submit \
   --submit-mode drain --execute --confirm BATCH
 ```
 
 `gsb_batch.py` 把 `runs/flow/flow.lock` 也算作项目活锁，避免同一个项目同时出现
 supervise 与 flow。滚动提交模式下，`--skip-done` 不再只看本地交付，还要求范围内每条
-结果行都已经有提交状态。提交窗口由所有项目共享，不能通过多起项目绕过账号级限制。
+结果行都已经有提交状态。提交通道默认即时（验收过一条立刻建单），要回窗口口径加
+`--submit-policy windowed`；账号级限速由 `gsb_submit.py` 自己收口，不能通过多起项目
+绕过。
