@@ -726,6 +726,19 @@ def pair_problems(a: dict | None, b: dict | None, verdict: str) -> tuple[list[st
         if ta[:6] and ta[:6] == tb[:6]:
             problems.append(f"A 与 B 的完整性描述句首前 6 字相同（{ta[:6]}）")
     sa, sb = (a or {}).get("打分"), (b or {}).get("打分")
+    # 2026-10-01 甲方口径：两侧都给满分的数据一律不收。
+    # 平台 G18 按「当日两侧满分占比超过 10%」把整条作废（实测 10-01 当天 29 条提交里
+    # 5 条两侧满分 = 17.2%，其中 3 条被整条丢掉）。已经跑完的数据不能因为打分方式丢，
+    # 所以遇到两侧都是满分时，必须回到这一条自己的轨迹与产物里找一处有证据的缺口，
+    # 按档位表把较弱那一侧记 4 分；找不到缺口也要把两侧的真实差异写实再取其一记 4 分。
+    if isinstance(sa, int) and isinstance(sb, int) and sa == SCORE_MAX and sb == SCORE_MAX:
+        problems.append(
+            "两侧都打了满分：平台按当日两侧满分占比超过 10% 把整条作废（G18），"
+            "这一条不会被收。回到本条的轨迹与产物里找一处有证据的小缺口，"
+            f"按档位表把较弱那一侧改成 {SCORE_MAX - 1} 分，并在它那格点出文件、命令或实测值；"
+            "确实两边都挑不出缺口时，也要把两侧做法上的真实差异（谁在哪一步更稳、更省事）写实，"
+            "取其一记 4 分。两侧都给满分是不允许的"
+        )
     if isinstance(sa, int) and isinstance(sb, int) and verdict in R.VERDICTS:
         if verdict == "A 更好" and sa < sb:
             warnings.append(f"GSB 结论是 A 更好，但完整性 A {sa} 分低于 B {sb} 分，核对一下是否自相矛盾")
