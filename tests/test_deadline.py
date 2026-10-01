@@ -124,6 +124,14 @@ def test_evening_guard_can_be_switched_off():
     assert R.evening_guard_holds_side(Off, "B", {"A", "B"}, _today_at("19:00")) is None
 
 
+def test_evening_hold_snapshot_only_lists_still_blocked():
+    """心跳只报此刻还压着的侧：过了 20:00 放行、只是还在排队的不能再算进去。"""
+    holds = {"t1-B": 2000.0, "t2-A": 500.0, "t3-B": 999.0, "t4-B": 1001.0}
+    assert R._evening_hold_snapshot(holds, now=1000.0) == ["t1-B", "t4-B"]
+    assert R._evening_hold_snapshot(holds, now=1500.0) == ["t1-B"]
+    assert R._evening_hold_snapshot(holds, now=3000.0) == []
+
+
 def test_submit_blocks_late_rows(tmp_path):
     """已超截止的记录不再提交（提交必废），没超的一律放行。"""
     project = _project_with_traces(tmp_path, "late", "2026-10-01T02:00:00.000Z",

@@ -2820,6 +2820,12 @@ def evening_guard_holds_side(args, side: str, unstarted_sides: set[str],
     return hold_at
 
 
+def _evening_hold_snapshot(holds: dict[str, float], *, now: float | None = None) -> list[str]:
+    """心跳里只留"此刻还压着"的侧：压过但已经到点、只是排队的不算。"""
+    moment = time.time() if now is None else now
+    return sorted(key for key, until in holds.items() if until > moment)
+
+
 def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
               downstream: bool = False) -> dict:
     """滚动调度：一轮一提交，失败侧排队尾，重推不重跑模型。"""
@@ -2836,7 +2842,9 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     infra_rounds: dict[str, int] = {}
     throttle_rounds: dict[str, int] = {}
     push_retries: dict[str, int] = {}
-    evening_held: set[str] = set()
+    # 被晚间避让压住的侧 → 它的解锁时刻。心跳只报"此刻还压着的"，压过但已经放行、
+    # 只是还在排队的不算，免得看状态的以为它们还卡着。
+    evening_hold_until: dict[str, float] = {}
     metrics = {
         "model_attempts": 0,
         "model_failures": 0,
@@ -2893,7 +2901,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             "gateway": pressure.snapshot(),
             "done": sorted(results),
             "deferred": sorted(deferred),
-            "evening_hold": sorted(evening_held),
+            "evening_hold": _evening_hold_snapshot(evening_hold_until),
             "batch_deadline": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(deadline)),
         }
 
@@ -3097,17 +3105,17 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     unstarted_sides.add(side)
                     hold_at = evening_guard_holds_side(args, side, unstarted_sides, time.time())
                     if hold_at:
-                        if key not in evening_held:
-                            evening_held.add(key)
+                        if key not in evening_hold_until:
                             print(f"[evening] {key} 压到 "
                                   f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(hold_at))} "
                                   f"之后再起：现在起跑会落在 "
                                   f"{getattr(args, 'evening_cutoff', EVENING_CUTOFF)} 前的"
                                   f"危险收尾窗口，那一对会被逼成当天提交", flush=True)
+                        evening_hold_until[key] = hold_at
                         queue.append((task, side, attempt, mode, hold_at))
                         continue
-                    if key in evening_held:
-                        evening_held.discard(key)
+                    if key in evening_hold_until:
+                        evening_hold_until.pop(key, None)
                         print(f"[evening] {key} 过了 {getattr(args, 'evening_cutoff', EVENING_CUTOFF)}"
                               f"，按次日 14:00 的截止起跑", flush=True)
                 used = side_seconds.get(key, 0.0)
