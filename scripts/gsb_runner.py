@@ -1678,6 +1678,12 @@ def ordered_tasks(tasks: list[dict]) -> list[dict]:
     return sorted(tasks, key=task_number_sort_key)
 
 
+def selected_sides(args) -> tuple[str, ...]:
+    """这一轮跑哪几侧：默认两侧；`--side A|B` 只跑一侧（重跑单侧解套用）。"""
+    requested = str(getattr(args, "side", "") or "both").strip().upper()
+    return (requested,) if requested in C.SIDES else C.SIDES
+
+
 def _q(text: str) -> str:
     return "'" + str(text).replace("'", "'\\''") + "'"
 
@@ -2774,13 +2780,7 @@ class GatewayPressure:
 
 
 def _clock_parts(text, fallback: tuple[int, int]) -> tuple[int, int]:
-    match = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text or ""))
-    if not match:
-        return fallback
-    hour, minute = int(match.group(1)), int(match.group(2))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return fallback
-    return hour, minute
+    return C.parse_clock(text, fallback)
 
 
 def evening_guard_hold_at(args, now: float) -> float | None:
@@ -3377,7 +3377,7 @@ def cmd_run(args) -> None:
         if not C.is_skipped(t)
     ])
     units, already = [], []
-    for task, side in _side_units(tasks, C.SIDES):
+    for task, side in _side_units(tasks, selected_sides(args)):
         state = load_side_state(parent, task["子文件夹名称"], side)
         # ready = 本地已提交、等对侧一起推，属于"这一侧已经干完"，不能重跑
         if state.get("status") in ("pushed", "ready") and not args.rerun:
@@ -3481,7 +3481,7 @@ def cmd_resume(args) -> None:
         if not C.is_skipped(t)
     ])
     pending = []
-    for task, side in _side_units(tasks, C.SIDES):
+    for task, side in _side_units(tasks, selected_sides(args)):
         state = load_side_state(parent, task["子文件夹名称"], side)
         # ready 的侧已经跑完并落本地提交，只是在对侧，别把它当待补的再跑一遍
         if state.get("status") not in ("pushed", "ready"):
@@ -3552,6 +3552,8 @@ def _detach_self(args) -> None:
             argv += [f"--{key.replace('_', '-')}", str(value)]
     if getattr(args, "no_machine_lease", False):
         argv.append("--no-machine-lease")
+    if str(getattr(args, "side", "") or "both").strip().upper() in C.SIDES:
+        argv += ["--side", str(args.side).upper()]
     if getattr(args, "post", False) and command != "pipeline":
         argv.append("--post")
     if getattr(args, "with_downstream", False) and command != "pipeline":
@@ -3688,6 +3690,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--with-downstream", action="store_true",
                            help="推送完接着录屏 + 生成事实卡（pipeline 默认开）")
             p.add_argument("--rerun", action="store_true", help="已经推送过的也重跑")
+            p.add_argument("--side", choices=("both", "A", "B", "a", "b"), default="both",
+                           help="只跑指定的一侧，默认两侧都跑。重跑单侧用于解开"
+                                "已错过提交截止的那条（新轨迹的收尾时间会把它带进下一个窗口）")
         if name == "collect":
             p.add_argument("--skip-push", action="store_true")
         if name == "status":

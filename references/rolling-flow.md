@@ -126,6 +126,28 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 分钟的那几条，其余照旧停手，并在 `journal.jsonl` 写一条 `qc_brake_holdoff`。理由是
 截止窗口里「先别提」等于把数据直接放废：不提交是必废，提交还有机会。
 
+### 错过截止以后：重跑单侧解套
+
+`rescue` 是给"产出时间过了截止、本地被拦下没提交"的记录用的（2026-10-01 起）。因为
+产出时间取 A / B 两侧较晚的那个，**只重跑一侧**就能把它挪进下一个窗口，不用整对重跑：
+
+```bash
+python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12          # 先看计划
+python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
+  --wait-until-cutoff --execute --confirm RESCUE
+```
+
+流程：选侧（默认 `auto` = 后收尾的那一侧）→ 时间窗判断（现在跑还会落回同一个当日窗口
+就等过截止，或者明确拦下）→ 归档旧 `reason` / `integrity` 成 `.prev-<时间戳>`、删掉
+`*-review.json` / `same-adversarial.json`、把结果表那行摘掉（`gsb_result.py drop`，
+备份在 `runs/result-dropped-<时间戳>.json`）→ `gsb_runner.py pipeline --rerun --side <侧>`
+重跑这一侧（容器重建、工作区重铺、轨迹与快照整体换新）并重录屏、重验收 → 重出事实卡 →
+回报新的产出时间与截止，并提醒作者按新轨迹重写理由与这一侧的完整性描述。
+
+之后记录回到 `blocked_author`（reason 被归档了就缺文件），作者写完再由 flow 正常复核、
+落表、按新截止提交。它不占 flow 锁（用 `runs/flow/rescue.lock`），所以批次可以一边跑
+一边解套；重跑的这一侧会走整机共享并发额度，不会把网关打爆。
+
 没有 `ready_submit`、生产也停了，flow 就收工——它不等平台把在途质检跑完。结论跟进用
 `gsb_flow.py qc`（只读回写）或 `gsb_submit.py watch` / `sync-status` / `audit`。
 

@@ -15,6 +15,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -342,6 +343,67 @@ def cmd_append(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     C.print_json(append_ready(parent, C.parse_range(args.range) if args.range else None,
                               execute=args.execute, overwrite=args.overwrite))
+
+
+def drop_rows(parent: Path, numbers: list[int] | None = None, *, execute: bool = False) -> dict:
+    """把还没提交的行从结果表里摘掉，让后面按新证据重新落一次。
+
+    只给"这一条的产物已经重跑过"的场景用（例如错过提交截止后重跑单侧解套）：
+    行里记的轨迹、产物快照和两段描述都指向旧那一次，留着会让平台拿到过期证据。
+    已经写了 `提交状态` 的行是冻结的，平台那边也已经有单，摘它没有意义，直接拒绝。
+    """
+    import openpyxl
+
+    parent = Path(parent)
+    wanted = {str(int(number)) for number in (numbers or [])}
+    path = parent / C.RESULT_NAME
+    if not path.exists():
+        return {"parent": str(parent), "execute": execute, "dropped": [], "skipped": [],
+                "原因": "还没有结果表"}
+    workbook = openpyxl.load_workbook(path)
+    sheet = workbook[C.RESULT_SHEET] if C.RESULT_SHEET in workbook.sheetnames else workbook.worksheets[0]
+    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+    number_at = header.index("编号") + 1 if "编号" in header else 1
+    status_at = header.index("提交状态") + 1 if "提交状态" in header else 0
+    dropped, skipped, keep_rows = [], [], []
+    for index, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), start=2):
+        number = str(row[number_at - 1] if len(row) >= number_at else "").strip()
+        if number not in wanted:
+            keep_rows.append(list(row))
+            continue
+        raw_status = row[status_at - 1] if status_at and len(row) >= status_at else ""
+        # 空单元格读出来是 None，直接 str() 会变成 "None" 这种非空值，把没提交的行误判成冻结
+        status = "" if raw_status is None else str(raw_status).strip()
+        if status:
+            skipped.append({"编号": number, "原因": f"已经有提交状态（{status}），冻结的行不摘"})
+            keep_rows.append(list(row))
+            continue
+        dropped.append({"编号": number, "行号": index,
+                        "子文件夹名称": str(row[header.index("子文件夹名称")]
+                                            if "子文件夹名称" in header else "")})
+    missing = sorted(wanted - {str(item["编号"]) for item in dropped}
+                     - {str(item["编号"]) for item in skipped})
+    if execute and dropped:
+        # 摘掉的行先落一份备份：重跑之后要核对旧值、或者要回退，都从这里取
+        backup = parent / "runs" / f"result-dropped-{int(time.time())}.json"
+        C.write_json(backup, {"dropped_at": C.now_iso(), "rows": dropped,
+                              "header": header,
+                              "values": [row for row in sheet.iter_rows(min_row=2, values_only=True)
+                                         if str(row[number_at - 1] if len(row) >= number_at else "")
+                                         in {item["编号"] for item in dropped}]})
+        for index in range(sheet.max_row, 1, -1):
+            cell = sheet.cell(row=index, column=number_at)
+            if str(cell.value).strip() in {item["编号"] for item in dropped}:
+                sheet.delete_rows(index, 1)
+        workbook.save(path)
+    return {"parent": str(parent), "execute": execute, "dropped": dropped,
+            "skipped": skipped, "表里没有": missing}
+
+
+def cmd_drop(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    C.print_json(drop_rows(parent, C.parse_range(args.range) if args.range else None,
+                           execute=args.execute))
 
 
 def env_level_problems(parent: Path, folder: str, value: str) -> list[str]:
@@ -859,6 +921,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--parent", required=True)
     p.add_argument("--range", default="")
 
+    p = sub.add_parser("drop")
+    p.add_argument("--parent", required=True)
+    p.add_argument("--range", required=True,
+                   help="要摘掉哪几行；产物重跑过、证据已经过期的行才摘")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--confirm", default="")
+
     p = sub.add_parser("difficulty")
     p.add_argument("--parent", required=True)
     p.add_argument("--range", default="")
@@ -882,9 +951,13 @@ def main() -> None:
     if args.command == "append" and args.execute:
         if args.confirm != "APPEND":
             C.die("append --execute 需要 --confirm APPEND")
+    if args.command == "drop" and args.execute:
+        if args.confirm != "DROP":
+            C.die("drop --execute 需要 --confirm DROP")
     try:
         {"profile": cmd_profile, "append": cmd_append, "validate": cmd_validate,
-         "difficulty": cmd_difficulty, "restage": cmd_restage}[args.command](args)
+         "difficulty": cmd_difficulty, "restage": cmd_restage,
+         "drop": cmd_drop}[args.command](args)
     except C.GsbError as exc:
         C.die(str(exc))
 

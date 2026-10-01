@@ -72,6 +72,15 @@ python3 scripts/gsb_result.py restage --parent "$PARENT" --execute   # 补判定
 再用 `append_ready(overwrite=True)` 重写那一行；查重命中的、以及还有别的问题的行原样列出来
 等人判断。
 
+## 摘行：产物重跑过以后
+
+`gsb_result.py drop --parent "$PARENT" --range 12 --execute --confirm DROP` 把指定编号的行
+从结果表里摘掉（2026-10-01 起）。它只给"这一条的产物已经重跑过、行里记的轨迹与快照都过期"
+的场景用——主要是错过提交截止以后 `gsb_flow.py rescue` 重跑单侧解套。摘掉的行连同表头一起
+备份到 `runs/result-dropped-<时间戳>.json`，重跑之后由正常的 `append` 按新证据重新落一行。
+
+已经写了 `提交状态` 的行是冻结的（平台上已经有单），`drop` 直接跳过并列出来，不会动它。
+
 ## 写表前的校验
 
 `gsb_result.py validate` 逐条核对：

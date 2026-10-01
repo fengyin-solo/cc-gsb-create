@@ -1,5 +1,34 @@
 # 变更记录
 
+## 2026-10-01 错过提交截止以后：重跑单侧解套（`gsb_flow.py rescue`）
+
+- 现场：平台的提交时效按"两侧轨迹里较晚的收尾时间"判（见下一条），一旦错过就是直接废弃。
+  原来的恢复手段只有整对重跑（40~70 分钟网关时间）或者换题，代价都不小；而截止只看较晚
+  那一侧，所以**只重跑其中一侧**就能把这一条的产出时间挪到重跑那一刻，自然落进下一个窗口。
+- 新增 `gsb_flow.py rescue`（不占 flow 锁，用 `runs/flow/rescue.lock`，批次可以一边跑一边解套）：
+  - 选侧重跑：默认 `auto` = 后收尾的那一侧（这一对的产出时间本来就是它定的），也可 `--side A|B`；
+  - 时间窗判断：现在跑还会落在同一个当日窗口、且离新截止不足 `--min-runway-minutes`
+    （默认 90 分钟）时默认拦下；`--wait-until-cutoff` 会先等到过了当日截止再起跑
+    （最多等 `--max-wait-minutes`，默认 240），`--allow-tight-deadline` 才允许硬跑；
+  - 归档旧文案：`round-1.reason.json` / `round-1.integrity.json` → `*.prev-<时间戳>`，
+    删掉 `round-1.reason-review.json` / `round-1.integrity-review.json` /
+    `round-1.same-adversarial.json`，让这条回到 `blocked_author`，逼出一次真实改写；
+  - 摘结果表那行：新增 `gsb_result.py drop --range N --execute --confirm DROP`，把行连同表头
+    备份到 `runs/result-dropped-<时间戳>.json` 再摘掉（**已有 `提交状态` 的冻结行拒绝摘**，
+    空单元格读出来是 `None`，不能被当成"已提交"），重跑后按新证据重新落表；
+  - 重跑：`gsb_runner.py pipeline --range N --side <侧> --rerun --no-evening-guard`，
+    容器重建、工作区重铺、轨迹与产物快照整体换新（远端按 `--force-with-lease` 覆盖本任务
+    自己的旧快照），紧接着重录屏、重验收，并显式重出一次事实卡；
+  - 收口：写 `journal.jsonl` 的 `deadline-rescue` 事件、任务 state 留一条 note，回报新的
+    产出时间与截止，并列出下一步（按新轨迹重写理由与这一侧完整性描述）。
+- 配套：`gsb_runner.py run/pipeline/resume` 加 `--side both|A|B`（默认 both，单侧重跑用），
+  `--detach` 也透传；`gsb_common` 加 `parse_clock`（runner 的 `_clock_parts` 改为调用它）。
+- 护栏：平台上已经建过单的编号不碰、两侧没都推上去的不碰、还没过截止的默认不碰（`--force`
+  可提前解套）。默认全 dry-run，`--execute` 要 `--confirm RESCUE`。
+- 测试：新增 `tests/test_rescue.py`（11 条）——选侧（默认后收尾 / 单侧缺轨迹时回退）、
+  时间窗判断四种时刻、旧文案归档与复核清理、结果表摘行与冻结行拒绝、`--side` 过滤、
+  两条 dry-run（正常计划、已提交与未跑完的跳过）。
+
 ## 2026-10-01 提交时效（平台 G15）：截止按轨迹封口时间算，生产侧按截止倒排
 
 - 现场：甲方新增平台规则 **G15 · 提交时效**。判词原文形如

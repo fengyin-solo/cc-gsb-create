@@ -79,6 +79,37 @@ timestamp 的执行时间**取较晚的那个**（轨迹尾部 `last-prompt` / `
 送进平台查重库便宜。夜间的常态节奏是：20:00 之后起的侧轨迹一定在 20:00 后封口，整批
 落到次日 14:00 窗口，次日上午写稿提交即可。
 
+### 已经错过截止的：重跑单侧解套
+
+截止只看"较晚那一侧"的收尾时间，所以**只重跑其中一侧**就能把这一条的产出时间挪到重跑
+那一刻，自然落进下一个窗口（20:00 之后重跑 → 次日 14:00 截止）——不用整对重跑，也不用
+换题、不用重新出题：
+
+```bash
+# 先看计划（默认 dry-run，不动任何东西）
+python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12
+
+# 现在跑还会落在同一个当日窗口里时：先等过了 20:00 再起跑
+python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
+  --wait-until-cutoff --execute --confirm RESCUE
+```
+
+它按 `--side`（默认 `auto` = 后收尾的那一侧）**只重跑这一侧**：容器重建、工作区重铺、
+这一侧的轨迹与产物快照整体换成新的一次，紧接着重录屏、重验收、重出事实卡。同时它会把
+这一条的旧对比文案归档、把复核文件清掉、把结果表里那行摘掉，因为那行记的轨迹、快照和
+两段描述都指向旧那一次：
+
+- 旧 `round-1.reason.json` / `round-1.integrity.json` → `*.prev-<时间戳>`（作者照着改）；
+- `round-1.reason-review.json` / `round-1.integrity-review.json` / `round-1.same-adversarial.json` 删掉；
+- 结果表那一行用 `gsb_result.py drop --range N --execute --confirm DROP` 摘掉（含备份
+  `runs/result-dropped-<时间戳>.json`），后面按新证据重新落表。
+
+跑完它会报新的产出时间与截止，并列出下一步：按这一侧的新轨迹重写理由与这一侧的完整性
+描述，然后让 flow 正常推进（`gsb_flow.py resume`，或者等正在跑的 flow 下一轮）——复核、
+落表、按新截止提交都由 flow 接手。护栏：平台上已经建过单的编号不碰（那边已经有单）、
+两侧没都推上去的不碰、还没过截止的默认不碰（要提前解套加 `--force`）、现在跑还是落在
+同一个当日窗口且来不及的默认拦下（给 `--wait-until-cutoff` 或 `--allow-tight-deadline`）。
+
 ## 边界
 
 - **代码理解类任务跳过**：不建容器、不跑、不录屏、不占结果表行，只在提示词工作簿的状态列留痕。
@@ -786,6 +817,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 提交时效 G15 | `gsb_common.py` 的 `trace_end_time` / `production_time` / `submit_deadline`，`gsb_flow.py`、`gsb_submit.py preview/submit` | 产出时间取 A / B 两侧轨迹较晚的收尾时间（尾部无时间戳的记录不算）：20:00 前产出当天 20:00 前必须提交，20:00 及以后顺延次日 14:00，超时直接废弃、不可返修（2026-10-01 实测 69 条判词 0 反例）。提交队列按最早截止优先；**已超截止的默认拦下不提交**（`--allow-late-submit` 才放行），`--deadline-buffer-minutes`（默认 15）控制临期提示 |
 | 晚间收尾避让 | `gsb_runner.py run/pipeline` | `--evening-guard` 默认开：预计落在 `[截止-75 分钟, 截止)` 收尾的侧压到截止之后再起（**只压这一对里较晚起跑的那一侧**，对侧照跑），让整条落到次日 14:00 窗口；两侧都没起跑时放 `--evening-hold-side` 先跑，只剩一侧时压的就是它。`--evening-cutoff` / `--evening-margin-minutes` / `--evening-estimate-minutes` 可调，`--no-evening-guard` 关掉 |
 | 即时提交止损给临期让路 | `gsb_flow.py _qc_brake` | 终态打回过半本该停手，但这批里有离截止只剩 `--qc-brake-holdoff-minutes`（默认 90）分钟的记录时降级成预警、只放行临期那几条并写 `qc_brake_holdoff` 留痕：截止窗口里不提交是必废，提交还有机会 |
+| 错过截止以后重跑单侧解套 | `gsb_flow.py rescue`、`gsb_runner.py --side`、`gsb_result.py drop` | 截止只看较晚那一侧，**只重跑一侧**就能把产出时间挪进下一个窗口（20:00 后重跑 → 次日 14:00）。`rescue` 先归档旧理由与完整性描述（`.prev-<时间戳>`）、删复核文件、摘掉结果表那行，再 `--rerun --side` 重跑这一侧并重录屏/重验收/重出事实卡；平台上已有单、两侧未齐、还没过截止（`--force` 可越过）、现在跑仍在同一当日窗口且来不及（`--wait-until-cutoff` / `--allow-tight-deadline`）都会被拦下 |
 | 即时提交止损 | `gsb_flow.py _qc_brake` | 即时提交只看平台真结论止损：终态样本攒到 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动并在日志里报出来；它不会因为“还在质检”把后面的数据压住，要关加 `--no-qc-brake` |
 | 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |

@@ -716,6 +716,17 @@ def add_evening_guard_options(parser) -> None:
                         help=f"两侧都还没起跑时压住哪一侧，默认 {EVENING_HOLD_SIDE}")
 
 
+def parse_clock(text, fallback: tuple[int, int] = (20, 0)) -> tuple[int, int]:
+    """解析 `HH:MM`；写坏了就退回 fallback，别把整轮调度带崩。"""
+    match = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text or ""))
+    if not match:
+        return fallback
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return fallback
+    return hour, minute
+
+
 def evening_guard_args(args) -> list[str]:
     """把晚间避让的口径拼成 runner 命令行片段；默认是开的，关掉要显式写出来。"""
     cmd: list[str] = []

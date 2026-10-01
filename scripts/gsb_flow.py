@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -83,6 +83,10 @@ QC_BRAKE_MIN_SETTLED = 10      # 即时提交的止损线：至少这么多条�
 # 2026-10-01 甲方口径：产出在 20:00 前的数据当天 20:00 前提不上去就直接废弃，
 # 所以「打回率高先别提」在截止窗口里是错的——不提交是必废，提交还有机会。
 QC_BRAKE_HOLDOFF_MINUTES = 90
+# 重跑单侧解套的默认参数：新轨迹要离下一次截止留出这么久，才值得现在就跑。
+RESCUE_MIN_RUNWAY_MINUTES = 90
+RESCUE_ESTIMATE_MINUTES = C.EVENING_ESTIMATE_MINUTES
+RESCUE_MAX_WAIT_MINUTES = 240
 
 
 def _read_json(path: Path, default=None):
@@ -1158,6 +1162,221 @@ def cmd_repair(args) -> None:
         C.release_lock(lock)
 
 
+# ------------------------------------------------- 重跑单侧解套（错过提交截止以后）
+#
+# 平台按产出时间（两侧轨迹里较晚的收尾时间）卡提交时效，超时直接废弃。错过之后整对
+# 重跑太贵，而截止只看"较晚那一侧"：**重跑其中一侧**就能把这一对的产出时间挪到重跑
+# 那一刻，自然落进下一个窗口（20:00 之后重跑 → 次日 14:00 截止）。
+#
+# 重跑换掉了这一侧的轨迹与产物，所以这一条的对比文案必须重写：旧 reason / integrity
+# 归档成 .prev-<时间戳>（作者照着改），复核文件删掉，结果表里那行先摘掉——留着的话
+# 平台拿到的还是旧那一次的轨迹与快照。
+RESCUE_AUTHOR_FILES = ("round-1.reason.json", "round-1.integrity.json")
+RESCUE_REVIEW_FILES = ("round-1.reason-review.json", "round-1.integrity-review.json",
+                       "round-1.same-adversarial.json")
+
+
+def rescue_target_side(parent: Path, folder: str, requested: str = "auto") -> tuple[str, dict]:
+    """选重跑哪一侧：默认挑后收尾的那一侧（这一对的产出时间本来就是它定的）。"""
+    wanted = str(requested or "auto").strip().upper()
+    ends = {side: C.trace_end_time(C.side_dir(parent, folder, side, "traces") / "round-1.jsonl")
+            for side in C.SIDES}
+    if wanted in C.SIDES:
+        return wanted, ends
+    latest = C.SIDES[-1]
+    for side in C.SIDES:
+        moment = ends.get(side)
+        if moment and (ends.get(latest) is None or moment > ends[latest]):
+            latest = side
+    return latest, ends
+
+
+def rescue_timing(now: datetime, *, cutoff: str = C.EVENING_CUTOFF,
+                  estimate_minutes: int = RESCUE_ESTIMATE_MINUTES,
+                  min_runway_minutes: int = RESCUE_MIN_RUNWAY_MINUTES) -> dict:
+    """现在重跑的话，新轨迹大概什么时候封口、会落到哪个截止、离新截止还剩多久。"""
+    hour, minute = C.parse_clock(cutoff, (C.DEADLINE_CUTOFF_HOUR, 0))
+    cutoff_at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    projected_end = now + timedelta(minutes=max(1, int(estimate_minutes)))
+    deadline = C.submit_deadline(projected_end)
+    runway = (deadline - now).total_seconds()
+    tight = projected_end < cutoff_at
+    return {
+        "此刻": now.isoformat(timespec="seconds"),
+        "预计收尾": projected_end.isoformat(timespec="seconds"),
+        "预计新截止": deadline.isoformat(timespec="seconds"),
+        "剩余秒": int(runway),
+        "剩余": C.humanize_seconds(runway),
+        "够用": runway >= max(0, int(min_runway_minutes)) * 60,
+        # 现在跑还会落在同一个当日窗口里：要么等过截止再跑，要么显式接受这个紧窗口
+        "落在当日窗口": tight,
+        "过截止时刻": cutoff_at.isoformat(timespec="seconds"),
+        "等到过截止": max(0, int((cutoff_at - now).total_seconds())) if tight else 0,
+    }
+
+
+def archive_author_files(parent: Path, folder: str, *, execute: bool = True) -> dict:
+    """把这一条的对比文案归档、复核文件清掉，让它回到"等作者重写"的状态。"""
+    verify = C.task_paths(parent, folder)["verify"]
+    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    archived, removed, missing = [], [], []
+    for name in RESCUE_AUTHOR_FILES:
+        source = verify / name
+        if not source.exists():
+            missing.append(name)
+            continue
+        target = verify / f"{name}.prev-{stamp}"
+        if execute:
+            source.replace(target)
+        archived.append(target.name)
+    for name in RESCUE_REVIEW_FILES:
+        path = verify / name
+        if path.exists():
+            if execute:
+                path.unlink()
+            removed.append(name)
+    return {"archived": archived, "removed": removed, "missing": missing}
+
+
+def cmd_rescue(args) -> None:
+    parent = Path(args.parent).expanduser().resolve()
+    numbers = C.parse_range(args.range) if args.range else []
+    if not numbers:
+        C.die("rescue 需要 --range 指定要解套的编号，例如 --range 12 或 --range 12,15")
+    lock = flow_root(parent) / "rescue.lock"
+    acquired = C.acquire_lock(lock, label="gsb-rescue")
+    if not acquired.get("ok"):
+        C.die(f"已有 rescue 在跑: pid={acquired.get('pid')} label={acquired.get('label')}")
+    try:
+        _rescue_locked(parent, args, numbers)
+    finally:
+        C.release_lock(lock)
+
+
+def _rescue_locked(parent: Path, args, numbers: list[int]) -> None:
+    submitted = _submitted_status(parent)
+    tasks = {int(task["编号"]): task for task in C.select_tasks(parent, numbers)}
+    plans, blocked = [], []
+    estimate = max(1, int(getattr(args, "estimate_minutes", RESCUE_ESTIMATE_MINUTES) or 1))
+    for number in numbers:
+        task = tasks.get(number)
+        if not task:
+            blocked.append({"编号": number, "原因": "工作簿里没有这个编号"})
+            continue
+        folder = task["子文件夹名称"]
+        sides = {side: _side_state(parent, folder, side) for side in C.SIDES}
+        if any(state.get("status") != "pushed" for state in sides.values()):
+            blocked.append({"编号": number, "folder": folder,
+                            "原因": "两侧还没都推上去，先让它正常跑完"})
+            continue
+        if str(submitted.get(folder) or ""):
+            blocked.append({"编号": number, "folder": folder,
+                            "原因": f"平台上已经有单（{submitted[folder]}），不需要解套"})
+            continue
+        before = C.deadline_for_task(parent, folder)
+        if before["状态"] != "missed" and not bool(getattr(args, "force", False)):
+            blocked.append({"编号": number, "folder": folder,
+                            "原因": f"还没过提交截止（{before['提交截止']}，剩 {C.humanize_seconds(before['剩余秒'])}）；"
+                                    "确实要提前重跑加 --force"})
+            continue
+        side, ends = rescue_target_side(parent, folder, getattr(args, "side", "auto"))
+        timing = rescue_timing(datetime.now().astimezone(),
+                               cutoff=getattr(args, "evening_cutoff", C.EVENING_CUTOFF),
+                               estimate_minutes=estimate,
+                               min_runway_minutes=getattr(args, "min_runway_minutes",
+                                                          RESCUE_MIN_RUNWAY_MINUTES))
+        plans.append({"编号": number, "folder": folder, "side": side,
+                      "两侧收尾": {key: (value.isoformat(timespec="seconds") if value else "")
+                                   for key, value in ends.items()},
+                      "原产出时间": before["产出时间"], "原提交截止": before["提交截止"],
+                      "时效": timing})
+    wait_seconds = max((int(item["时效"]["等到过截止"]) for item in plans), default=0)
+    if wait_seconds and bool(getattr(args, "wait_until_cutoff", False)):
+        cap = max(1, int(getattr(args, "max_wait_minutes", RESCUE_MAX_WAIT_MINUTES) or 1)) * 60
+        if wait_seconds > cap:
+            C.die(f"现在离 {plans[0]['时效']['过截止时刻'][11:16]} 还有 "
+                  f"{C.humanize_seconds(wait_seconds)}，超过 --max-wait-minutes "
+                  f"（{cap // 60} 分钟）上限；到点再跑，或者调大这个上限")
+        print(f"[rescue] 等到 {plans[0]['时效']['过截止时刻'][11:16]} 之后再起跑"
+              f"（{C.humanize_seconds(wait_seconds)}），这样新轨迹的收尾时间会落在下一个窗口",
+              flush=True)
+        if args.execute:
+            time.sleep(wait_seconds + 30)
+            for item in plans:
+                item["时效"] = rescue_timing(
+                    datetime.now().astimezone(),
+                    cutoff=getattr(args, "evening_cutoff", C.EVENING_CUTOFF),
+                    estimate_minutes=estimate,
+                    min_runway_minutes=getattr(args, "min_runway_minutes",
+                                               RESCUE_MIN_RUNWAY_MINUTES))
+    tight = [item for item in plans if not item["时效"]["够用"]]
+    if tight and not bool(getattr(args, "allow_tight_deadline", False)):
+        detail = "；".join(f"#{item['编号']} 预计 {item['时效']['预计收尾'][11:16]} 收尾、"
+                           f"新截止 {item['时效']['预计新截止'][11:16]}"
+                           f"（剩 {item['时效']['剩余']}）" for item in tight)
+        C.die(f"现在重跑还是落在同一个当日窗口里，来不及：{detail}。"
+              "等过了当日截止再跑（加 --wait-until-cutoff），或者确认要硬跑加 --allow-tight-deadline")
+    payload: dict = {"parent": str(parent), "execute": bool(args.execute),
+                     "计划": plans, "跳过": blocked}
+    if not args.execute:
+        C.print_json({**payload, "dry_run": True,
+                      "提示": "确认无误后加 --execute --confirm RESCUE 才会重跑"})
+        return
+    if not plans:
+        C.print_json({**payload, "提示": "没有需要重跑解套的编号"})
+        return
+    steps = []
+    for item in plans:
+        folder = item["folder"]
+        steps.append({"编号": item["编号"], "动作": "归档旧文案",
+                      **archive_author_files(parent, folder, execute=True)})
+        drop = _run([sys.executable, str(RESULT), "drop", "--parent", str(parent),
+                     "--range", str(item["编号"]), "--execute", "--confirm", "DROP"],
+                    parent, execute=True, capture=True)
+        steps[-1]["结果表"] = json.loads(drop.get("stdout") or "{}") if drop.get("ok") else drop
+    for side in C.SIDES:
+        group = [item for item in plans if item["side"] == side]
+        if not group:
+            continue
+        rng = _range_text([item["编号"] for item in group])
+        # 解套只重跑这一侧：容器、工作区、轨迹、产物快照全部按新的一次走；
+        # 关掉晚间避让——什么时候起跑由上面算好（要等的已经等过了）。
+        cmd = [sys.executable, str(RUNNER), "pipeline", "--parent", str(parent),
+               "--range", rng, "--side", side, "--rerun",
+               "--parallel", str(max(1, int(getattr(args, "parallel", 3) or 1))),
+               "--no-evening-guard", "--execute", "--confirm", "PIPELINE"]
+        steps.append({"侧": side, "编号": [item["编号"] for item in group],
+                      "重跑": _run(cmd, parent, execute=True)})
+    facts = _run([sys.executable, str(FACTS), "--parent", str(parent),
+                  "--range", _range_text([item["编号"] for item in plans]), "--execute"],
+                 parent, execute=True, capture=True)
+    steps.append({"动作": "重出事实卡", "结果": {"ok": facts.get("ok")}})
+    after = []
+    for item in plans:
+        snapshot = C.deadline_for_task(parent, item["folder"])
+        after.append({"编号": item["编号"], "folder": item["folder"], "侧": item["side"],
+                      "原截止": item["原提交截止"], "新产出时间": snapshot["产出时间"],
+                      "新截止": snapshot["提交截止"], "剩余": C.humanize_seconds(snapshot["剩余秒"]),
+                      "生效": bool(snapshot["产出时间"] and
+                                   snapshot["产出时间"] > item["原产出时间"])})
+        _write_json(task_state_path(parent, item["folder"]),
+                    {**(_read_json(task_state_path(parent, item["folder"]), {}) or {}),
+                     "notes": [*((_read_json(task_state_path(parent, item["folder"]),
+                                            {}) or {}).get("notes") or []),
+                               {"event": "deadline-rescue", "side": item["side"],
+                                "at": C.now_iso(), "原截止": item["原提交截止"],
+                                "新截止": snapshot["提交截止"]}]})
+        append_journal(parent, {"event": "deadline-rescue", "folder": item["folder"],
+                                "side": item["side"], "原产出": item["原产出时间"],
+                                "新产出": snapshot["产出时间"], "新截止": snapshot["提交截止"]})
+    C.print_json({**payload, "步骤": steps, "重跑后": after,
+                  "下一步": ["按这一侧的新轨迹与产物重写 round-1.reason.json（旧稿已归档成 "
+                             ".prev-<时间戳>，可以照着改）",
+                             "重写 round-1.integrity.json 里这一侧的描述（另一侧那一段可以沿用）",
+                             "让 flow 继续推进：写完之后正常跑 gsb_flow.py resume / 等正在跑的"
+                             " flow 下一轮，它会复核、重新落表并按新截止提交"]})
+
+
 def cmd_recover(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     lock = _read_json(lock_path(parent), {}) or {}
@@ -1306,6 +1525,32 @@ def build_parser() -> argparse.ArgumentParser:
     common(repair)
     recover = sub.add_parser("recover")
     common(recover)
+
+    rescue = sub.add_parser("rescue", help="错过提交截止以后重跑单侧解套")
+    common(rescue)
+    rescue.add_argument("--side", choices=("auto", "A", "B", "a", "b"), default="auto",
+                        help="重跑哪一侧；默认 auto = 挑后收尾的那一侧（它的收尾时间决定了"
+                             "这一对的产出时间）")
+    rescue.add_argument("--parallel", type=int, default=3,
+                        help="解套重跑的并发，默认 3（同一批要解套的侧一起跑）")
+    rescue.add_argument("--estimate-minutes", type=int, default=RESCUE_ESTIMATE_MINUTES,
+                        help=f"估重跑这一侧要多久，默认 {RESCUE_ESTIMATE_MINUTES} 分钟")
+    rescue.add_argument("--min-runway-minutes", type=int, default=RESCUE_MIN_RUNWAY_MINUTES,
+                        help="新轨迹离下一次截止至少要留这么久才允许现在跑，"
+                             f"默认 {RESCUE_MIN_RUNWAY_MINUTES} 分钟")
+    rescue.add_argument("--evening-cutoff", default=C.EVENING_CUTOFF, metavar="HH:MM",
+                        help=f"平台口径的当日提交截止，默认 {C.EVENING_CUTOFF}")
+    rescue.add_argument("--wait-until-cutoff", action="store_true",
+                        help="现在跑还会落在同一个当日窗口时，先等到过了截止再起跑"
+                             "（新轨迹落在下一个窗口，次日 14:00 前提交）")
+    rescue.add_argument("--max-wait-minutes", type=int, default=RESCUE_MAX_WAIT_MINUTES,
+                        help=f"--wait-until-cutoff 最多等这么久，默认 {RESCUE_MAX_WAIT_MINUTES} 分钟")
+    rescue.add_argument("--allow-tight-deadline", action="store_true",
+                        help="明知重跑后离新截止很近也照跑（默认拦下）")
+    rescue.add_argument("--force", action="store_true",
+                        help="这条还没过截止也强制解套（默认只处理已经错过的）")
+    rescue.add_argument("--confirm", default="")
+
     report = sub.add_parser("report")
     common(report)
     return parser
@@ -1317,6 +1562,8 @@ def main() -> None:
         C.die("resume 需要 --confirm FLOW（它会立即推进并可能提交平台）")
     if args.execute and args.command == "run" and args.confirm != "FLOW":
         C.die("run --execute 需要 --confirm FLOW")
+    if args.execute and args.command == "rescue" and args.confirm != "RESCUE":
+        C.die("rescue --execute 需要 --confirm RESCUE（它会重跑模型并推远端）")
     try:
         {
             "status": cmd_status,
@@ -1325,6 +1572,7 @@ def main() -> None:
             "resume": cmd_resume,
             "qc": cmd_qc,
             "repair": cmd_repair,
+            "rescue": cmd_rescue,
             "recover": cmd_recover,
             "report": cmd_report,
         }[args.command](args)
