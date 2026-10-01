@@ -87,6 +87,21 @@ def test_flow_orders_ready_by_deadline(tmp_path):
     assert F._ordered_ready(tmp_path, state) == [1, 3, 2]
 
 
+def test_report_does_not_call_delivered_records_overdue():
+    """已经建过单的记录不再算「超时未提交」：赶上了就是赶上了，剩下的交给质检。"""
+    past = {"产出时间": "2026-10-01T14:19:16+08:00", "提交截止": "2026-10-01T20:00:00+08:00",
+            "剩余秒": -3600, "状态": "missed"}
+    state = {"tasks": [
+        {"编号": 1, "folder": "a", "phase": "qc_passed", "deadline": past,
+         "submitted_status": "已提交 #100（质检通过）"},
+        {"编号": 2, "folder": "b", "phase": "blocked_author", "deadline": past,
+         "submitted_status": ""},
+    ]}
+    report = F._deadline_report(state)
+    assert [row["编号"] for row in report["超时未提交"]] == [2]
+    assert report["已交付"] == [1]
+
+
 class _GuardArgs:
     evening_guard = True
     evening_cutoff = "20:00"

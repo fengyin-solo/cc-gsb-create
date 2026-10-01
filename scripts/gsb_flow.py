@@ -1064,6 +1064,7 @@ def cmd_status(args) -> None:
         tasks.append({
             "编号": item["编号"], "folder": item["folder"],
             "phase": item["phase"], "submitted_status": item["submitted_status"],
+            "已提交": bool(str(item["submitted_status"] or "").strip()),
             "产出时间": snap.get("产出时间", ""), "提交截止": snap.get("提交截止", ""),
             "剩余秒": remaining if isinstance(remaining, int) else None,
             "剩余": C.humanize_seconds(remaining), "时效": snap.get("状态", "unknown"),
@@ -1080,7 +1081,8 @@ def _deadline_summary(tasks: list[dict], live: list[dict]) -> dict:
     today = datetime.now().astimezone().date().isoformat()
     due_today = [row for row in live if str(row.get("提交截止", "")).startswith(today)]
     urgent = [row for row in live if row["时效"] == "urgent"]
-    missed = [row for row in tasks if row["时效"] == "missed"]
+    # 已经建过单的记录不再算"超时未提交"：它赶上了就是赶上了，剩下的交给质检
+    missed = [row for row in tasks if row["时效"] == "missed" and not row.get("已提交")]
     pending = [row for row in due_today
                if row["phase"] not in ("qc_passed", "abandoned", "submit_queued")]
     nearest = min((row for row in live if isinstance(row.get("剩余秒"), int)),
@@ -1089,7 +1091,7 @@ def _deadline_summary(tasks: list[dict], live: list[dict]) -> dict:
         "当天截止": len(due_today),
         "当天待提交": len(pending),
         "临期": [{"编号": row["编号"], "folder": row["folder"], "剩余": row["剩余"]}
-                 for row in urgent],
+                 for row in urgent if not row.get("已提交")],
         "超时未提交": [{"编号": row["编号"], "folder": row["folder"], "剩余": row["剩余"]}
                        for row in missed],
         "最近一条": {"编号": nearest["编号"], "folder": nearest["folder"],
@@ -1430,13 +1432,16 @@ def _deadline_report(state: dict) -> dict:
         rows.append({"编号": item["编号"], "folder": item["folder"], "phase": item["phase"],
                      "产出时间": snap.get("产出时间"), "提交截止": snap.get("提交截止"),
                      "待提交": item["phase"] not in ("qc_passed", "abandoned"),
+                     "已提交": bool(str(item.get("submitted_status") or "").strip()),
                      "剩余": C.humanize_seconds(snap.get("剩余秒")), "时效": snap["状态"]})
     rows.sort(key=lambda row: (row["时效"] != "missed", row["时效"] != "urgent",
                                row["提交截止"]))
     return {
-        "临期": [row for row in rows if row["时效"] == "urgent"],
-        "超时未提交": [row for row in rows if row["时效"] == "missed"],
-        "待提交": [row for row in rows if row["待提交"] and row["时效"] == "ok"],
+        # 「超时未提交」只列真没提交的：已经建过单的即使离截止很久也不算欠账
+        "临期": [row for row in rows if row["时效"] == "urgent" and not row["已提交"]],
+        "超时未提交": [row for row in rows if row["时效"] == "missed" and not row["已提交"]],
+        "待提交": [row for row in rows if row["待提交"] and not row["已提交"]
+                   and row["时效"] == "ok"],
         "已交付": [row["编号"] for row in rows if not row["待提交"]],
     }
 
