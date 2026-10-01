@@ -66,6 +66,12 @@ timestamp 的执行时间**取较晚的那个**（轨迹尾部 `last-prompt` / `
   没起跑时压的就是它。可调 `--evening-cutoff`（20:00）、`--evening-margin-minutes`（75）、
   `--evening-estimate-minutes`（30，单侧实测中位 29 分钟）；`--no-evening-guard` 关掉，
   就是"宁可跑完当场赶提交"。被压住的侧会打 `[evening]` 日志并进心跳的 `evening_hold`。
+- **过截止后补平**（`--evening-catchup` 默认开）：避让把一侧压到截止之后再起，这一侧就
+  落在后面——A 一个个落地、B 还没起跑，一条完整数据都攒不出来。所以过了截止就反过来补：
+  谁的侧数（**已落地 + 在跑**）少就优先起谁，**A 收一个就补一个落下的 B**，已经跑上的 A
+  照常跑完；两侧持平就交回正常调度（日志打 `[catchup] … 恢复 A/B 同步推进`）。补平期间
+  只挑落后那一侧，挑不到（它的侧都在跑或都还没到重排时间）就照旧按原顺序起，不空转槽位。
+  `--no-evening-catchup` 关掉；心跳的 `catch_up` 字段能看到此刻优先补哪一侧。
 - **提交侧按截止倒排**：`gsb_flow.py status` / `report` 直接给「当天截止 / 当天待提交 /
   临期 / 超时未提交 / 最近一条还剩多久」；提交队列**最早截止优先**（`submit-order.json`
   里也记了截止）；`gsb_submit.py preview` 每行带产出时间、提交截止、剩余与时效，
@@ -816,6 +822,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 滚动模式即时提交 | `gsb_flow.py run --auto-submit` | 默认 `--submit-policy immediate`：一条数据本地闸门全过就立刻建单，不看账号窗口容量、不等前一批出结论（平台会拒收产出很久才提交的数据）。`--submit-window` / `--probe-count` 只在 `--submit-policy windowed` 下生效，单独传这两个参数不再把整批切回慢口径 |
 | 提交时效 G15 | `gsb_common.py` 的 `trace_end_time` / `production_time` / `submit_deadline`，`gsb_flow.py`、`gsb_submit.py preview/submit` | 产出时间取 A / B 两侧轨迹较晚的收尾时间（尾部无时间戳的记录不算）：20:00 前产出当天 20:00 前必须提交，20:00 及以后顺延次日 14:00，超时直接废弃、不可返修（2026-10-01 实测 69 条判词 0 反例）。提交队列按最早截止优先；**已超截止的默认拦下不提交**（`--allow-late-submit` 才放行），`--deadline-buffer-minutes`（默认 15）控制临期提示 |
 | 晚间收尾避让 | `gsb_runner.py run/pipeline` | `--evening-guard` 默认开：预计落在 `[截止-75 分钟, 截止)` 收尾的侧压到截止之后再起（**只压这一对里较晚起跑的那一侧**，对侧照跑），让整条落到次日 14:00 窗口；两侧都没起跑时放 `--evening-hold-side` 先跑，只剩一侧时压的就是它。`--evening-cutoff` / `--evening-margin-minutes` / `--evening-estimate-minutes` 可调，`--no-evening-guard` 关掉 |
+| 过截止后补平 | `gsb_runner.py run/pipeline` | `--evening-catchup` 默认开：过了当日截止以后，谁的侧数（已落地 + 在跑）少就优先起谁——**A 收一个就补一个落下的 B**，已经跑上的 A 照常跑完，两侧持平再恢复 A/B 同步推进；挑不到落后那一侧就按原顺序起，不空转槽位。`--no-evening-catchup` 关掉，心跳 `catch_up` 可见 |
 | 即时提交止损给临期让路 | `gsb_flow.py _qc_brake` | 终态打回过半本该停手，但这批里有离截止只剩 `--qc-brake-holdoff-minutes`（默认 90）分钟的记录时降级成预警、只放行临期那几条并写 `qc_brake_holdoff` 留痕：截止窗口里不提交是必废，提交还有机会 |
 | 错过截止以后重跑单侧解套 | `gsb_flow.py rescue`、`gsb_runner.py --side`、`gsb_result.py drop` | 截止只看较晚那一侧，**只重跑一侧**就能把产出时间挪进下一个窗口（20:00 后重跑 → 次日 14:00）。`rescue` 先归档旧理由与完整性描述（`.prev-<时间戳>`）、删复核文件、摘掉结果表那行，再 `--rerun --side` 重跑这一侧并重录屏/重验收/重出事实卡；平台上已有单、两侧未齐、还没过截止（`--force` 可越过）、现在跑仍在同一当日窗口且来不及（`--wait-until-cutoff` / `--allow-tight-deadline`）都会被拦下 |
 | 即时提交止损 | `gsb_flow.py _qc_brake` | 即时提交只看平台真结论止损：终态样本攒到 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动并在日志里报出来；它不会因为“还在质检”把后面的数据压住，要关加 `--no-qc-brake` |

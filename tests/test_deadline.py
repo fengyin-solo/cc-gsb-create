@@ -139,6 +139,44 @@ def test_evening_guard_can_be_switched_off():
     assert R.evening_guard_holds_side(Off, "B", {"A", "B"}, _today_at("19:00")) is None
 
 
+def test_evening_catchup_prefers_the_lagging_side_after_cutoff():
+    """过截止以后先把落后那一侧补平；持平就交回正常调度，A 反超时反过来补 A。"""
+    class Args(_GuardArgs):
+        evening_catchup = True
+
+    assert R.evening_catchup_side(Args, {"A": 12, "B": 4}, _today_at("19:30")) == ""
+    assert R.evening_catchup_side(Args, {"A": 12, "B": 4}, _today_at("20:05")) == "B"
+    assert R.evening_catchup_side(Args, {"A": 6, "B": 6}, _today_at("20:05")) == ""
+    assert R.evening_catchup_side(Args, {"A": 4, "B": 9}, _today_at("20:05")) == "A"
+    assert R.evening_catchup_side(Args, {"A": 20, "B": 19}, _today_at("23:30")) == "B"
+
+
+def test_evening_catchup_can_be_switched_off():
+    class Off(_GuardArgs):
+        evening_catchup = False
+    assert R.evening_catchup_side(Off, {"A": 12, "B": 4}, _today_at("21:00")) == ""
+
+
+def test_evening_args_pass_through_both_switches():
+    class Args:
+        evening_guard = False
+        evening_catchup = False
+        evening_cutoff = "20:00"
+        evening_margin_minutes = 75
+        evening_estimate_minutes = 30
+        evening_hold_side = "B"
+
+    flags = C.evening_guard_args(Args)
+    assert "--no-evening-guard" in flags and "--no-evening-catchup" in flags
+
+
+def test_runner_accepts_the_catchup_switch():
+    parser = R.build_parser()
+    args = parser.parse_args(["pipeline", "--parent", "/tmp/x", "--no-evening-catchup"])
+    assert args.evening_catchup is False
+    assert parser.parse_args(["pipeline", "--parent", "/tmp/x"]).evening_catchup is True
+
+
 def test_evening_hold_snapshot_only_lists_still_blocked():
     """心跳只报此刻还压着的侧：过了 20:00 放行、只是还在排队的不能再算进去。"""
     holds = {"t1-B": 2000.0, "t2-A": 500.0, "t3-B": 999.0, "t4-B": 1001.0}

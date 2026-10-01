@@ -2826,6 +2826,29 @@ def _evening_hold_snapshot(holds: dict[str, float], *, now: float | None = None)
     return sorted(key for key, until in holds.items() if until > moment)
 
 
+def evening_catchup_side(args, committed: dict, now: float) -> str:
+    """过了当日截止以后该优先起哪一侧；返回空串表示两侧持平、照常同步推进。
+
+    晚间避让会把一侧压到截止之后再起，于是这一侧就落在后面：A 一个个落地、B 还没起跑，
+    一条完整数据都攒不出来。过了截止就反过来补：谁的侧数（已落地 + 在跑）少就优先起谁，
+    「A 收一个，就补一个落下的 B」，直到两边持平再恢复同步推进。
+    """
+    if not bool(getattr(args, "evening_catchup", True)):
+        return ""
+    hour, minute = _clock_parts(getattr(args, "evening_cutoff", EVENING_CUTOFF), (20, 0))
+    cutoff = datetime.fromtimestamp(now).replace(
+        hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+    if now < cutoff:
+        return ""      # 避让窗口里本来就该压着那一侧，不补
+    ahead, behind = C.SIDES[0], C.SIDES[-1]
+    lead = int(committed.get(ahead, 0)) - int(committed.get(behind, 0))
+    if lead > 0:
+        return behind
+    if lead < 0:
+        return ahead
+    return ""
+
+
 def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
               downstream: bool = False) -> dict:
     """滚动调度：一轮一提交，失败侧排队尾，重推不重跑模型。"""
@@ -2845,6 +2868,17 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     # 被晚间避让压住的侧 → 它的解锁时刻。心跳只报"此刻还压着的"，压过但已经放行、
     # 只是还在排队的不算，免得看状态的以为它们还卡着。
     evening_hold_until: dict[str, float] = {}
+    # 过截止后的补平：本批每一侧的"已落地"计数（批次开始时已有 + 本轮落地的），
+    # 再叠上正在跑的侧，谁少就优先起谁。
+    batch_sides = selected_sides(args)
+    landed: dict[str, int] = {side: 0 for side in C.SIDES}
+    if len(batch_sides) > 1:
+        for batch_task in tasks_by_folder.values():
+            for batch_side in C.SIDES:
+                state = load_side_state(parent, batch_task["子文件夹名称"], batch_side)
+                if state.get("status") in ("pushed", "ready"):
+                    landed[batch_side] = landed.get(batch_side, 0) + 1
+    catchup_side = ""
     metrics = {
         "model_attempts": 0,
         "model_failures": 0,
@@ -2902,6 +2936,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             "done": sorted(results),
             "deferred": sorted(deferred),
             "evening_hold": _evening_hold_snapshot(evening_hold_until),
+            "catch_up": catchup_side,
             "batch_deadline": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(deadline)),
         }
 
@@ -3073,24 +3108,50 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     break
                 if pause["active"]:
                     break
-                picked = None
-                blocked_sides: set[str] = set()
-                for _ in range(len(queue)):
-                    head = queue[0]
-                    if head[4] > time.time():
-                        queue.rotate(-1)
-                        continue
-                    head_side = head[1]
-                    if head[3] == "run" and (
-                            head_side in blocked_sides
-                            or time.time() < side_retry_after[head_side]
-                            or claude_slots.side_in_use(head_side)
-                            >= pressure_side_limit(head_side)):
-                        blocked_sides.add(head_side)
-                        queue.rotate(-1)
-                        continue
-                    picked = queue.popleft()
-                    break
+                # 过截止后的补平：落后那一侧（默认就是被晚间避让压下来的 B）先挑，
+                # 挑不到再按原来的顺序走——不空转槽位，也不会一直让 A 跑在前面。
+                running_by_side = {side: 0 for side in C.SIDES}
+                for info in running.values():
+                    running_by_side[info["side"]] = running_by_side.get(info["side"], 0) + 1
+                committed = {side: landed.get(side, 0) + running_by_side.get(side, 0)
+                             for side in C.SIDES}
+                want_side = evening_catchup_side(args, committed, time.time())
+                if want_side != catchup_side:
+                    catchup_side = want_side
+                    if want_side:
+                        print(f"[catchup] 过 {getattr(args, 'evening_cutoff', EVENING_CUTOFF)} 后"
+                              f"先补 {want_side} 侧（已落地+在跑 A={committed['A']} "
+                              f"B={committed['B']}），持平前不再新起对侧", flush=True)
+                    elif len(batch_sides) > 1:
+                        print(f"[catchup] 两侧已经持平（A={committed['A']} B={committed['B']}），"
+                              f"恢复 A/B 同步推进", flush=True)
+
+                def take_side(prefer: str = "") -> tuple | None:
+                    """在队列里找第一个能起跑的项；`prefer` 只找指定侧，找不到就返回 None。"""
+                    blocked: set[str] = set()
+                    for _ in range(len(queue)):
+                        head = queue[0]
+                        if head[4] > time.time():
+                            queue.rotate(-1)
+                            continue
+                        if prefer and head[1] != prefer:
+                            queue.rotate(-1)
+                            continue
+                        head_side = head[1]
+                        if head[3] == "run" and (
+                                head_side in blocked
+                                or time.time() < side_retry_after[head_side]
+                                or claude_slots.side_in_use(head_side)
+                                >= pressure_side_limit(head_side)):
+                            blocked.add(head_side)
+                            queue.rotate(-1)
+                            continue
+                        return queue.popleft()
+                    return None
+
+                picked = take_side(catchup_side) if catchup_side else None
+                if picked is None:
+                    picked = take_side()
                 if picked is None:
                     # 队列里全是还没到退避时间、或者 A/B 分侧额度都占满的侧。
                     # 不要在这里硬转圈，等已有任务释放槽位。
@@ -3199,6 +3260,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
 
                 if record.get("ok"):
                     results[key] = record
+                    # 补平用的"已落地"计数：这一侧成了，就把它从落后名单里划掉
+                    landed[side] = landed.get(side, 0) + 1
                     throttle_rounds.pop(key, None)
                     infra_rounds.pop(key, None)
                     note_success = getattr(pressure, "note_success", None)

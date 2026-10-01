@@ -714,6 +714,11 @@ def add_evening_guard_options(parser) -> None:
                         help=f"估这一侧还要跑多久，默认 {EVENING_ESTIMATE_MINUTES} 分钟")
     parser.add_argument("--evening-hold-side", default=EVENING_HOLD_SIDE, metavar="SIDE",
                         help=f"两侧都还没起跑时压住哪一侧，默认 {EVENING_HOLD_SIDE}")
+    parser.add_argument("--no-evening-catchup", dest="evening_catchup", action="store_false",
+                        default=True,
+                        help="关掉过截止后的补平：默认过了当日截止以后，谁的侧数落后就优先起谁"
+                             "（先把被压下来的一侧补上来，A 收一个就推一个落下的 B），"
+                             "两边持平再恢复两侧同步推进")
 
 
 def parse_clock(text, fallback: tuple[int, int] = (20, 0)) -> tuple[int, int]:
@@ -732,6 +737,8 @@ def evening_guard_args(args) -> list[str]:
     cmd: list[str] = []
     if not bool(getattr(args, "evening_guard", True)):
         cmd.append("--no-evening-guard")
+    if not bool(getattr(args, "evening_catchup", True)):
+        cmd.append("--no-evening-catchup")
     for key, flag in EVENING_OPTION_FLAGS:
         value = getattr(args, key, None)
         if value not in (None, "", 0):
