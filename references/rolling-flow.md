@@ -80,6 +80,15 @@ gsb_result.py append --execute --confirm APPEND
 
 只有 `ready_submit` 的记录可以进入提交队列。`submit-order.json` 保存稳定顺序：旧记录
 保持原位置，新完成记录追加，临时掉出 `ready_submit` 的编号不占位，恢复后再回到队尾。
+**2026-10-01 起按最早截止优先排序**：平台 G15 按轨迹封口时间卡提交（20:00 前产出当天
+20:00 前必须提交，20:00 及以后顺延次日 14:00，超时直接废弃不可返修），所以谁的截止近
+谁排前面；同档之间保持先来后到，还没有产出时间（两侧未齐）的排最后，
+`submit-order.json` 里同时留一份 `deadlines` 快照。
+
+每条任务的快照带 `deadline`（产出时间 / 提交截止 / 剩余秒 / 状态），但**只在两侧都
+推送以后才给**——只落地一侧时产出时间只会更晚，那时标 `pending`，不能拿来当截止。
+`gsb_flow.py status` / `report` 直接给「当天截止 / 当天待提交 / 临期 / 超时未提交 /
+最近一条还剩多久」，预览页每条卡片也带一个「提交截止 3 小时 27 分」的徽标。
 
 `immediate`（默认）下每轮把当前所有 `ready_submit` 编号一次交给
 `gsb_submit.py submit --mode drain --no-settle --no-repair`：验收无误一条就建单，
@@ -87,6 +96,9 @@ gsb_result.py append --execute --confirm APPEND
 
 平台提交由 `gsb_submit.py` 自己处理账号级锁、上传、schema、重试和记录去重。flow 只控制
 节奏：同一账号的窗口读取、预览和建单用一把共享调度锁串行，避免两个项目同时伸手。
+`preview` 每行带产出时间、提交截止、剩余与时效；`submit` 的队列按截止排序（探路那条
+也会是队列里最急的），**已超截止的记录默认拦下不提交**（提上去必废，还会进平台查重库
+连坐后面的重跑），要硬提加 `--allow-late-submit`。
 `windowed` 口径下开窗前再读一次 `qc-status` 的全账号在途数，项目本地待质检与账号其他
 项目在途取最大值计算剩余容量：
 
@@ -108,6 +120,11 @@ gsb_submit.py submit --mode <mode> --no-settle --no-repair --execute --confirm S
 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动、把原因写进
 `_submit_stop_reason` 并结束循环，等人工看；`--no-qc-brake` 可以关掉。它不会因为
 “还在质检”压住后面的数据。
+
+**止损给临期让路**（2026-10-01 起）：打回率高确实该缓一缓，但截止就在眼前的记录缓不起。
+这时 `_qc_brake` 降级成预警，只放行离截止不足 `--qc-brake-holdoff-minutes`（默认 90）
+分钟的那几条，其余照旧停手，并在 `journal.jsonl` 写一条 `qc_brake_holdoff`。理由是
+截止窗口里「先别提」等于把数据直接放废：不提交是必废，提交还有机会。
 
 没有 `ready_submit`、生产也停了，flow 就收工——它不等平台把在途质检跑完。结论跟进用
 `gsb_flow.py qc`（只读回写）或 `gsb_submit.py watch` / `sync-status` / `audit`。

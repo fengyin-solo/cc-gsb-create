@@ -360,6 +360,8 @@ def supervise(args) -> dict:
             value = getattr(args, key, None)
             if value:
                 cmd += [f"--{key.replace('_', '-')}", str(value)]
+        # 晚间收尾避让（平台提交时效 G15）默认开：参数在守护侧解析、在这里透传给 runner
+        cmd += C.evening_guard_args(args)
         cmd += ["--execute", "--confirm", "PIPELINE"]
         run_step(cmd, parent)
 
@@ -444,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key, default in BUDGET_DEFAULTS.items():
         parser.add_argument(f"--{key.replace('_', '-')}", type=int, default=None,
                             help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
+    C.add_evening_guard_options(parser)
     parser.add_argument("--allow-concurrent", action="store_true",
                         help="允许第二个守护进程同时跑（默认拒绝）")
     parser.add_argument("--detach", action="store_true")
@@ -470,6 +473,7 @@ def main() -> None:
         value = getattr(args, key, None)
         if value:
             argv += [f"--{key.replace('_', '-')}", str(value)]
+    argv += C.evening_guard_args(args)
     if not args.execute:
         argv.append("--dry-run")
     C.print_json({"parent": str(parent), "dry_run": not args.execute,

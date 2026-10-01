@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -78,6 +79,10 @@ SUBMIT_POLICIES = ("immediate", "windowed")
 DEFAULT_SUBMIT_WINDOW = 5
 DEFAULT_PROBE_COUNT = 10
 QC_BRAKE_MIN_SETTLED = 10      # 即时提交的止损线：至少这么多条终态后才看打回率
+# 止损给临期数据让路的时间窗（分钟）：离提交截止只剩这么久的记录照提不误。
+# 2026-10-01 甲方口径：产出在 20:00 前的数据当天 20:00 前提不上去就直接废弃，
+# 所以「打回率高先别提」在截止窗口里是错的——不提交是必废，提交还有机会。
+QC_BRAKE_HOLDOFF_MINUTES = 90
 
 
 def _read_json(path: Path, default=None):
@@ -285,6 +290,9 @@ def task_snapshot(parent: Path, task: dict, previous: dict | None = None,
     previous_phase = (previous.get("previous_phase", "")
                       if previous.get("phase") == phase else previous.get("phase", ""))
     now = C.now_iso()
+    sides = {side: _side_state(parent, folder, side) for side in C.SIDES}
+    # 产出时间要等两侧轨迹都封口才算数（还差一侧时，它只会比现在更晚）。
+    landed = all(sides[side].get("status") == "pushed" for side in C.SIDES)
     return {
         "编号": int(task.get("编号") or 0),
         "folder": folder,
@@ -292,9 +300,13 @@ def task_snapshot(parent: Path, task: dict, previous: dict | None = None,
         "phase": phase,
         "previous_phase": previous_phase,
         "updated_at": now,
-        "sides": {side: _side_state(parent, folder, side) for side in C.SIDES},
+        "sides": sides,
         "evidence": local_evidence(parent, task),
         "quality": local_quality(parent, task),
+        # 产出时间与提交截止（平台 G15）：两侧轨迹封口那一刻就定死，之后的每个环节
+        # 都要按它排优先级。只存稳定的两个时间点，剩余时间在展示时现算。
+        "deadline": (C.deadline_for_task(parent, folder) if landed
+                     else {"产出时间": "", "提交截止": "", "剩余秒": None, "状态": "pending"}),
         "submitted_status": str((submitted or {}).get(folder) or ""),
         "probe": previous.get("probe") or {},
         "submit": previous.get("submit") or {},
@@ -357,7 +369,12 @@ def _range_text(numbers: list[int]) -> str:
 
 
 def _ordered_ready(parent: Path, state: dict, *, execute: bool = False) -> list[int]:
-    """给提交队列一个稳定顺序，后续新完成的任务只追加，不插队。"""
+    """给提交队列一个稳定顺序：最早截止优先，其余按先来后到。
+
+    平台按「产出时间」卡提交时效（G15），超时直接废弃。所以队列顺序不能再只看谁先
+    做完，得看谁的截止更近：临期的先排前面，没有截止信息（两侧还没跑完）的排最后。
+    同档里保持原有顺序，不会因为排序把先完成的记录反复插队。
+    """
     entries = [item for item in state["tasks"] if item["phase"] == "ready_submit"]
     ready = {int(item["编号"]) for item in entries}
     previous = _read_json(submit_order_path(parent), {}) or {}
@@ -368,11 +385,20 @@ def _ordered_ready(parent: Path, state: dict, *, execute: bool = False) -> list[
         if number not in seen:
             ordered.append(number)
             seen.add(number)
+    deadlines = {int(item["编号"]): item.get("deadline") or {} for item in entries}
+
+    def sort_key(number: int) -> tuple[int, int]:
+        remaining = deadlines.get(number, {}).get("剩余秒")
+        return (0, int(remaining)) if isinstance(remaining, int) else (1, 0)
+
+    ordered = sorted(ordered, key=sort_key)
     if execute:
         _write_json(submit_order_path(parent), {
             "updated_at": C.now_iso(),
             "numbers": ordered,
             "generations": {str(item["编号"]): item["generation"] for item in entries},
+            "deadlines": {str(item["编号"]): deadlines.get(int(item["编号"]), {})
+                          for item in entries},
         })
     return ordered
 
@@ -453,6 +479,8 @@ def _runner_common(parent: Path, args) -> list[str]:
         value = getattr(args, key, 0)
         if value:
             cmd += [f"--{key.replace('_', '-')}", str(value)]
+    # 晚间收尾避让：截止口径在跑题侧，参数从 flow 透传给 runner
+    cmd += C.evening_guard_args(args)
     return cmd
 
 
@@ -808,6 +836,10 @@ def _qc_brake(parent: Path, args, details: dict[int, dict]) -> dict | None:
 
     这条只看平台真结论，不会因为“还在质检”把后面的数据压住——平台对产出很久才提交的
     数据会拒收，攒窗口等结论等于把合格数据放成废数据。真要关掉加 --no-qc-brake。
+
+    止损碰到临期数据时让路（--qc-brake-holdoff-minutes，默认 90 分钟）：打回率高时
+    后面的记录确实该缓一缓，但**截止就在眼前的记录缓不起**——不提交是必废，提交还有
+    机会。这时只放行临期那几条，其余照旧停手，并在日志里把止损记成预警。
     """
     if not bool(getattr(args, "qc_brake", True)):
         return None
@@ -819,17 +851,40 @@ def _qc_brake(parent: Path, args, details: dict[int, dict]) -> dict | None:
     failed = sum(1 for item in settled
                  if _status_category(str(item.get("submitted_status") or "")) != "passed")
     if failed * 2 >= len(settled):
+        urgent = _deadline_urgent_numbers(details, args)
+        if urgent:
+            return {"warning": "质检打回比例达到一半，但这一批里有临期数据，只放行临期的那几条",
+                    "settled": len(settled), "failed": failed, "urgent": urgent}
         return {"skipped": "质检打回比例达到一半，暂停滚动提交",
                 "settled": len(settled), "failed": failed}
     return None
+
+
+def _deadline_urgent_numbers(details: dict[int, dict], args) -> list[int]:
+    """还没超时、但离截止只剩 holdoff 分钟以内的编号（超时的救不回来，不再放行）。"""
+    holdoff = max(0, int(getattr(args, "qc_brake_holdoff_minutes",
+                                 QC_BRAKE_HOLDOFF_MINUTES) or 0))
+    if holdoff <= 0:
+        return []
+    urgent: list[int] = []
+    for number, item in details.items():
+        remaining = (item.get("deadline") or {}).get("剩余秒")
+        if isinstance(remaining, int) and 0 <= remaining <= holdoff * 60:
+            urgent.append(int(number))
+    return sorted(urgent)
 
 
 def _submit_immediate(parent: Path, args, runner, ready: list[int],
                       details: dict[int, dict]) -> list[dict]:
     """验收过一条就立刻建单：不看窗口容量，也不等前一批探路出结论。"""
     brake = _qc_brake(parent, args, details)
-    if brake:
+    if brake and brake.get("skipped"):
         return [brake]
+    if brake and brake.get("urgent"):
+        allowed = {int(number) for number in brake["urgent"]}
+        ready = [int(number) for number in ready if int(number) in allowed]
+        print(f"[flow] {brake['warning']}：{[int(n) for n in brake['urgent']]}", flush=True)
+        append_journal(parent, {"event": "qc_brake_holdoff", **brake})
     rng = _range_text(ready)
     # preview 只读平台，dry-run 也要真跑一遍；否则 execute=False 时看不到实际会提交哪些。
     preview = runner([sys.executable, str(SUBMIT), "preview", "--parent", str(parent),
@@ -998,11 +1053,44 @@ def cmd_status(args) -> None:
     state = reconcile(parent, C.parse_range(args.range) if args.range else None,
                       execute=bool(args.execute))
     counts = Counter(item["phase"] for item in state["tasks"])
+    tasks = []
+    for item in state["tasks"]:
+        snap = item.get("deadline") or {}
+        remaining = snap.get("剩余秒")
+        tasks.append({
+            "编号": item["编号"], "folder": item["folder"],
+            "phase": item["phase"], "submitted_status": item["submitted_status"],
+            "产出时间": snap.get("产出时间", ""), "提交截止": snap.get("提交截止", ""),
+            "剩余秒": remaining if isinstance(remaining, int) else None,
+            "剩余": C.humanize_seconds(remaining), "时效": snap.get("状态", "unknown"),
+        })
+    live = [row for row in tasks if row["时效"] in ("ok", "urgent")]
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "counts": dict(sorted(counts.items())),
-                  "tasks": [{"编号": item["编号"], "folder": item["folder"],
-                             "phase": item["phase"], "submitted_status": item["submitted_status"]}
-                            for item in state["tasks"]]})
+                  "时效": _deadline_summary(tasks, live),
+                  "tasks": tasks})
+
+
+def _deadline_summary(tasks: list[dict], live: list[dict]) -> dict:
+    """整批的时效概览：今天还要交几条、最近一条还剩多久、有没有已经超时的。"""
+    today = datetime.now().astimezone().date().isoformat()
+    due_today = [row for row in live if str(row.get("提交截止", "")).startswith(today)]
+    urgent = [row for row in live if row["时效"] == "urgent"]
+    missed = [row for row in tasks if row["时效"] == "missed"]
+    pending = [row for row in due_today
+               if row["phase"] not in ("qc_passed", "abandoned", "submit_queued")]
+    nearest = min((row for row in live if isinstance(row.get("剩余秒"), int)),
+                  key=lambda row: row["剩余秒"], default=None)
+    return {
+        "当天截止": len(due_today),
+        "当天待提交": len(pending),
+        "临期": [{"编号": row["编号"], "folder": row["folder"], "剩余": row["剩余"]}
+                 for row in urgent],
+        "超时未提交": [{"编号": row["编号"], "folder": row["folder"], "剩余": row["剩余"]}
+                       for row in missed],
+        "最近一条": {"编号": nearest["编号"], "folder": nearest["folder"],
+                     "剩余": nearest["剩余"]} if nearest else None,
+    }
 
 
 def cmd_plan(args) -> None:
@@ -1109,7 +1197,29 @@ def cmd_report(args) -> None:
                if item["phase"] in ("blocked_author", "local_review", "blocked_platform",
                                     "blocked_infra")]
     C.print_json({"parent": str(parent), "counts": dict(sorted(counts.items())),
+                  "提交时效": _deadline_report(state),
                   "blocked": blocked})
+
+
+def _deadline_report(state: dict) -> dict:
+    """按截止时间排的待提交清单：临期在前，超时单列出来让人决定重跑。"""
+    rows = []
+    for item in state["tasks"]:
+        snap = item.get("deadline") or {}
+        if snap.get("状态") in ("", "unknown", "pending"):
+            continue
+        rows.append({"编号": item["编号"], "folder": item["folder"], "phase": item["phase"],
+                     "产出时间": snap.get("产出时间"), "提交截止": snap.get("提交截止"),
+                     "待提交": item["phase"] not in ("qc_passed", "abandoned"),
+                     "剩余": C.humanize_seconds(snap.get("剩余秒")), "时效": snap["状态"]})
+    rows.sort(key=lambda row: (row["时效"] != "missed", row["时效"] != "urgent",
+                               row["提交截止"]))
+    return {
+        "临期": [row for row in rows if row["时效"] == "urgent"],
+        "超时未提交": [row for row in rows if row["时效"] == "missed"],
+        "待提交": [row for row in rows if row["待提交"] and row["时效"] == "ok"],
+        "已交付": [row["编号"] for row in rows if not row["待提交"]],
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1134,6 +1244,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stall-minutes", type=int, default=0)
         p.add_argument("--side-budget-minutes", type=int, default=0)
         p.add_argument("--batch-budget-minutes", type=int, default=0)
+        C.add_evening_guard_options(p)
         p.add_argument("--auto-submit", action="store_true")
         p.add_argument("--submit-policy", choices=SUBMIT_POLICIES, default=None,
                        help="immediate=验收过一条就立刻建单（默认，平台会拒收产出很久才"
@@ -1146,6 +1257,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="关掉即时提交的止损（平台终态打回过半时暂停建单）")
         p.add_argument("--qc-brake-min-settled", type=int, default=QC_BRAKE_MIN_SETTLED,
                        help="即时提交止损线：平台终态样本到这个数才看打回率")
+        p.add_argument("--qc-brake-holdoff-minutes", type=int, default=QC_BRAKE_HOLDOFF_MINUTES,
+                       help="止损给临期数据让路的分钟数：离提交截止只剩这么久的记录照提"
+                            f"（默认 {QC_BRAKE_HOLDOFF_MINUTES}）；0=不让路")
         p.add_argument("--submit-mode", choices=("guarded", "drain", "strict"),
                        default="drain")
         p.add_argument("--skip-produce", action="store_true")

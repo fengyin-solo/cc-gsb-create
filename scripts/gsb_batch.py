@@ -291,6 +291,8 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
             value = getattr(args, key, None)
             if value:
                 cmd += [f"--{key.replace('_', '-')}", str(value)]
+        # 晚间收尾避让（平台提交时效 G15）：批次只透传口径，调度在 runner 侧
+        cmd += C.evening_guard_args(args)
         cmd += ["--execute", "--confirm", "FLOW"]
         return cmd
 
@@ -804,6 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help=f"覆盖 runner 的默认预算（默认 {default}，放大就会告警）")
         p.add_argument("--auto-submit", action="store_true",
                        help="项目内部改用 gsb_flow.py：边生产边验收，验收过一条就立刻提交平台")
+        C.add_evening_guard_options(p)
         p.add_argument("--rolling-local", action="store_true",
                        help="项目内部改用 gsb_flow.py：边生产边验收，但不提交平台")
         p.add_argument("--submit-policy", choices=("immediate", "windowed"), default="",

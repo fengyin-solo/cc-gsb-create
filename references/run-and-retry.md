@@ -420,6 +420,33 @@ touch "$PARENT/runs/runner.drain"
 判断排空是否已经生效：日志里出现 `[drain] 收到 runner.drain：不再起新轮，等 N 个
 在跑的侧落地后退出`，之后不再有新容器起跑。
 
+### 晚间收尾避让：别让一对落在提交截止前收尾
+
+平台按**轨迹封口时间**卡提交时效（规则 G15）：产出时间 = A / B 两侧轨迹里最后一个带
+timestamp 的执行时间取较晚的那个；产出在 20:00 之前当天 20:00 前必须提交，20:00 及
+以后顺延次日 14:00，超时直接废弃、不可返修。两侧都赶在 20:00 前收尾的记录只剩十几分钟
+到一小时去跑完录屏、事实卡、写稿、落表、建单，手写稿根本来不及。
+
+但只要**一侧**跨过 20:00，整条就落到次日 14:00。所以调度器默认开着避让闸门
+（`--evening-guard`）：预计会落在危险收尾窗口 `[截止 - --evening-margin-minutes(75),
+截止)` 里的侧，压到截止之后再起——**只压这一对里较晚起跑的那一侧**，对侧照跑，产能不掉。
+两侧都还没起跑时放 `--evening-hold-side`（默认 B）走另一条先跑；只剩一侧没起跑时压的
+就是它。单侧时长按 `--evening-estimate-minutes`（默认 30，实测中位 29 分钟）估。
+
+```bash
+# 默认就是开的，什么都不用加；下面两条只是示例
+python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-35 \
+  --parallel 5 --evening-cutoff 20:00 --evening-margin-minutes 75 \
+  --detach --execute --confirm PIPELINE
+python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --no-evening-guard \
+  --detach --execute --confirm PIPELINE     # 宁可跑完当场赶提交
+```
+
+被压住的侧会打 `[evening] <侧> 压到 <时刻> 之后再起…`，过线起跑时打
+`[evening] <侧> 过了 20:00，按次日 14:00 的截止起跑`，同时写进
+`runs/heartbeat.json` 的 `evening_hold`，`gsb_runner.py status` 也能看到队列里谁被压着。
+整队都被压住时（可能压一两个小时）调度器按队里最早的可起跑时间睡，不再 0.2 秒空转。
+
 ## 下游滚动执行
 
 `pipeline` 不只跑题：两侧都推送成功后，这一条会立刻进下游队列（单独线程、串行），

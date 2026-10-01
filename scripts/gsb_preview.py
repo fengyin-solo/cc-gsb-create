@@ -98,6 +98,18 @@ def render_card(record: dict, base: Path) -> str:
     remark = html.escape(str(record.get("备注", "")))
     updated = html.escape(str(record.get("更新时间", "")))
     submit = html.escape(str(record.get("提交状态", "")))
+    deadline = {}
+    try:
+        deadline = C.deadline_for_task(base, str(record.get("子文件夹名称", "")))
+    except Exception:  # noqa: BLE001 - 预览页不该因为时效算不出来整页崩掉
+        deadline = {}
+    deadline_chip = ""
+    if deadline.get("剩余秒") is not None:
+        css = {"missed": "chip-late", "urgent": "chip-due"}.get(deadline["状态"], "chip-submit")
+        label = html.escape(C.humanize_seconds(deadline["剩余秒"]))
+        deadline_chip = (f'<span class="chip {css}" title="产出 '
+                         f'{html.escape(str(deadline.get("产出时间", "")))} / 截止 '
+                         f'{html.escape(str(deadline.get("提交截止", "")))}">提交截止 {label}</span>')
     integrity = {}
     for side in ("A", "B"):
         integrity[side] = {
@@ -175,6 +187,7 @@ def render_card(record: dict, base: Path) -> str:
       <span class="verdict {verdict_class}">{html.escape(verdict or '未判定')}</span>
       <span class="state {state_class}">{html.escape(state or '-')}</span>
       {f'<span class="chip chip-submit">{submit}</span>' if submit else ''}
+      {deadline_chip}
       <span class="muted small">{updated}</span>
     </div>
   </header>
@@ -234,6 +247,8 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     background:#f1f3f5; color:#4b5563; border:1px solid transparent; }
   .chip-soft { background:#fff; border-color:var(--line); }
   .chip-submit { background:#eff6ff; color:#1d4ed8; }
+  .chip-due { background:#fff7ed; color:#c2410c; font-weight:600; }
+  .chip-late { background:#fef2f2; color:var(--bad); font-weight:600; }
   button.chip { cursor:pointer; }
   button.chip.active { background:#1f2329; color:#fff; }
   main { padding:18px 20px 60px; max-width:1500px; margin:0 auto; }

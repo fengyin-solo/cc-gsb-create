@@ -25,6 +25,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,27 @@ RECLASSIFY_VERDICTS = ("stalled", "timeout", "gateway_degraded")
 TIMEOUT_GRACE_SECONDS = 900
 TIMEOUT_GRACE_IDLE = 180
 REQUEUE_JITTER_SECONDS = (5, 20)         # 重排同一侧前的抖动，避免整批同一秒再撞网关
+
+# 晚间收尾避让（平台提交时效 G15）。
+#
+# 一条数据什么时候"产出"，由两侧轨迹里最后一次带时间戳的执行记录决定（取较晚的那个），
+# 产出在 20:00 之前当天 20:00 前必须提交，20:00 及以后顺延到次日 14:00；超时直接废弃。
+# 也就是说：两侧都在 18:45~20:00 之间收尾的记录，只剩十几分钟到一小时要跑完录屏、
+# 事实卡、理由、完整性、落表、建单——手写稿根本来不及，等于白跑一整对。
+#
+# 但只要**一侧**跨过 20:00，整条就落到次日 14:00（截止取较晚的那个）。所以避让不是
+# 停跑：把这一对里较晚起跑的那一侧压到 20:00 之后再起，另一侧照跑，产能不掉，
+# 危险窗口自然消失。
+#
+#   预计收尾早于 CUTOFF - MARGIN  → 照常起跑（当天 20:00 截止，但留得下处理时间）
+#   预计收尾落在危险窗口里        → 压住这一侧，等到 CUTOFF 之后再起
+#
+# 2026-10-01 实测：单侧中位 29 分钟（15~67 分钟），所以默认按 30 分钟估；
+# 留 75 分钟处理余量（录屏+事实卡+写稿+建单，实测链路 5~13 分钟，写稿是瓶颈）。
+EVENING_CUTOFF = C.EVENING_CUTOFF        # 口径与默认值统一放在 gsb_common
+EVENING_MARGIN_MINUTES = C.EVENING_MARGIN_MINUTES
+EVENING_ESTIMATE_MINUTES = C.EVENING_ESTIMATE_MINUTES
+EVENING_HOLD_SIDE = C.EVENING_HOLD_SIDE
 THROTTLE_COOLDOWN_SECONDS = 180          # 限流后多久才允许把并发放回去
 PRESSURE_STEPS = (1.0, 0.67, 0.5, 0.34)  # 并发档位：满速 → 降一档 → 再降 → 最低
 PUSH_WORKERS = 4                         # 线程池里留给收轨迹/推送的额外工人数
@@ -2751,6 +2773,53 @@ class GatewayPressure:
         return True
 
 
+def _clock_parts(text, fallback: tuple[int, int]) -> tuple[int, int]:
+    match = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text or ""))
+    if not match:
+        return fallback
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return fallback
+    return hour, minute
+
+
+def evening_guard_hold_at(args, now: float) -> float | None:
+    """这一会儿起的侧会不会落进危险收尾窗口；会就返回要等到的时间戳。
+
+    危险窗口 = [CUTOFF - MARGIN, CUTOFF)：侧预计在这里收尾，就意味着这一对两侧都
+    赶在 20:00 前封口，只有十几分钟到一小时去跑完录屏、事实卡、写稿、落表、建单。
+    """
+    if not bool(getattr(args, "evening_guard", True)):
+        return None
+    hour, minute = _clock_parts(getattr(args, "evening_cutoff", EVENING_CUTOFF), (20, 0))
+    cutoff = datetime.fromtimestamp(now).replace(
+        hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+    if now >= cutoff:
+        return None
+    margin = max(0, int(getattr(args, "evening_margin_minutes", EVENING_MARGIN_MINUTES) or 0))
+    estimate = max(1, int(getattr(args, "evening_estimate_minutes",
+                                  EVENING_ESTIMATE_MINUTES) or 1))
+    if now + estimate * 60 < cutoff - margin * 60:
+        return None
+    return cutoff
+
+
+def evening_guard_holds_side(args, side: str, unstarted_sides: set[str],
+                             now: float) -> float | None:
+    """这一侧该不该压到 CUTOFF 之后再起；返回要等到的时间戳，None 表示照常起跑。
+
+    只压一对里较晚起跑的那一侧就够（截止取两侧较晚的收尾时间）：两侧都还没起跑时放
+    EVENING_HOLD_SIDE 走另一条先跑；只剩这一侧没起跑时，压的就是它。
+    """
+    hold_at = evening_guard_hold_at(args, now)
+    if not hold_at:
+        return None
+    hold_side = str(getattr(args, "evening_hold_side", EVENING_HOLD_SIDE) or "B").upper()
+    if len(unstarted_sides) > 1 and side != hold_side:
+        return None
+    return hold_at
+
+
 def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
               downstream: bool = False) -> dict:
     """滚动调度：一轮一提交，失败侧排队尾，重推不重跑模型。"""
@@ -2767,6 +2836,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     infra_rounds: dict[str, int] = {}
     throttle_rounds: dict[str, int] = {}
     push_retries: dict[str, int] = {}
+    evening_held: set[str] = set()
     metrics = {
         "model_attempts": 0,
         "model_failures": 0,
@@ -2823,6 +2893,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
             "gateway": pressure.snapshot(),
             "done": sorted(results),
             "deferred": sorted(deferred),
+            "evening_hold": sorted(evening_held),
             "batch_deadline": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(deadline)),
         }
 
@@ -3018,6 +3089,27 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     break
                 task, side, attempt, mode, _ready_at = picked
                 key = unit_key(task, side)
+                if mode == "run":
+                    # 晚间避让：让这一对里较晚起跑的那一侧跨过 20:00，整条落到次日 14:00
+                    # （平台按两侧较晚的收尾时间判时效，只压一侧就够）。
+                    unstarted_sides = {item_side for item_task, item_side, *_rest in queue
+                                       if item_task["子文件夹名称"] == task["子文件夹名称"]}
+                    unstarted_sides.add(side)
+                    hold_at = evening_guard_holds_side(args, side, unstarted_sides, time.time())
+                    if hold_at:
+                        if key not in evening_held:
+                            evening_held.add(key)
+                            print(f"[evening] {key} 压到 "
+                                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(hold_at))} "
+                                  f"之后再起：现在起跑会落在 "
+                                  f"{getattr(args, 'evening_cutoff', EVENING_CUTOFF)} 前的"
+                                  f"危险收尾窗口，那一对会被逼成当天提交", flush=True)
+                        queue.append((task, side, attempt, mode, hold_at))
+                        continue
+                    if key in evening_held:
+                        evening_held.discard(key)
+                        print(f"[evening] {key} 过了 {getattr(args, 'evening_cutoff', EVENING_CUTOFF)}"
+                              f"，按次日 14:00 的截止起跑", flush=True)
                 used = side_seconds.get(key, 0.0)
                 if used >= max(0, args.side_budget_minutes) * 60:
                     defer(task, side, f"单侧预算 {args.side_budget_minutes} 分钟用尽")
@@ -3067,8 +3159,11 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     try_resume()
                     time.sleep(PAUSE_POLL_SECONDS)
                     continue
-                # 兜底：不该出现"没在跑又没暂停"还排着队的情况，真出现就歇一下重试
-                time.sleep(0.2)
+                # 兜底：不该出现"没在跑又没暂停"还排着队的情况，真出现就歇一下重试。
+                # 晚间避让会把整队压到 20:00（可能压住一两个小时），所以按队里最早的
+                # 可起跑时间睡，别拿 0.2 秒空转一整晚。
+                next_ready = min((item[4] for item in queue), default=0.0)
+                time.sleep(max(0.2, min(next_ready - time.time(), float(PAUSE_POLL_SECONDS))))
                 continue
             done, _ = wait(list(running), timeout=30, return_when=FIRST_COMPLETED)
             if not done:
@@ -3555,6 +3650,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="单侧累计墙钟预算，超了转 deferred")
         p.add_argument("--batch-budget-minutes", type=int, default=DEFAULT_BATCH_BUDGET_MINUTES,
                        help="整批墙钟预算，到点不再开新轮")
+        C.add_evening_guard_options(p)
         p.add_argument("--skip-preflight", action="store_true", help="跳过开跑前的网关探活")
         p.add_argument("--allow-thin-difficulty", action="store_true",
                        help="（已废弃，保留兼容）跑前难度闸门 2026-09-30 起下移到出题阶段，"

@@ -53,6 +53,7 @@ import os
 import re
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 import uuid
@@ -1355,6 +1356,36 @@ def select_rows(parent: Path, args) -> list[dict]:
     return rows
 
 
+DEADLINE_BUFFER_MINUTES = 15   # 离截止只剩这么久的记录：赶得上，但要报出来催
+
+
+def deadline_info(parent: Path, row: dict, *, urgent_seconds: int | None = None) -> dict:
+    """这条记录的产出时间与提交截止（平台 G15）。"""
+    folder = str(row.get("子文件夹名称") or "")
+    if not folder:
+        return {"产出时间": "", "提交截止": "", "剩余秒": None, "状态": "unknown"}
+    kwargs = {} if urgent_seconds is None else {"urgent_seconds": urgent_seconds}
+    return C.deadline_for_task(parent, folder, **kwargs)
+
+
+def deadline_problems(parent: Path, row: dict, args) -> tuple[list[str], dict]:
+    """提交时效闸门：超时的拦住不提交（提交必废），临期的报出来但不拦。
+
+    平台口径（2026-10-01 实测）：产出时间取 A / B 两侧轨迹较晚的收尾时间，产出在
+    20:00 前当天 20:00 前必须提交、20:00 起顺延次日 14:00，超时直接废弃（G15）。
+    超时的那条提交上去只会进平台查重库、连坐后面的重跑，所以默认直接拦下。
+    """
+    buffer_seconds = max(0, int(getattr(args, "deadline_buffer_minutes",
+                                        DEADLINE_BUFFER_MINUTES) or 0)) * 60
+    info = deadline_info(parent, row, urgent_seconds=buffer_seconds or 900)
+    problems: list[str] = []
+    if info["状态"] == "missed" and not bool(getattr(args, "allow_late_submit", False)):
+        problems.append(
+            f"已超提交截止（平台 G15）：产出 {info['产出时间']}，截止 {info['提交截止']}，"
+            f"现在提交会被判废弃；标废弃重跑，别浪费这一单")
+    return problems, info
+
+
 def same_batch_gate(parent: Path, rows: list[dict]) -> tuple[list[str], list[str]]:
     """提交前的批级 Same 闸门：和 gsb_reason.py check / gsb_result.py validate 同一套口径。
 
@@ -1391,6 +1422,8 @@ def cmd_preview(args) -> None:
             continue
         data, problems, uploads = build_payload(row, fields)
         record_problems = R.validate_row(parent, row, require_review=not getattr(args, "skip_review", False))
+        deadline_issues, deadline = deadline_problems(parent, row, args)
+        record_problems.extend(deadline_issues)
         if batch_same and str(row.get("GSB 结论", "")) == "Same":
             record_problems.extend(batch_same)
         if local_status(row):
@@ -1404,6 +1437,10 @@ def cmd_preview(args) -> None:
             "will_submit": not (problems or record_problems),
             "组装问题": problems,
             "本地问题": record_problems,
+            "产出时间": deadline["产出时间"],
+            "提交截止": deadline["提交截止"],
+            "剩余": C.humanize_seconds(deadline["剩余秒"]),
+            "时效": deadline["状态"],
             "上传清单": [{"field_key": u["field_key"], "kind": u["kind"], "file": str(u["path"]),
                           "size_mb": round(u["path"].stat().st_size / 1048576, 2)} for u in uploads],
             "payload_preview": {k: (f"<{len(v)} 字节>" if isinstance(v, str) and len(v) > 120 else v) for k, v in data.items()},
@@ -1432,12 +1469,21 @@ def create_record(api: Api, body: dict, *, tries: int = 3) -> tuple[int, dict]:
 
 def submit_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str,
                *, execute: bool, poll: bool = False, poll_timeout: float = SETTLE_TIMEOUT,
-               require_review: bool = True) -> dict:
+               require_review: bool = True,
+               deadline_buffer_minutes: int = DEADLINE_BUFFER_MINUTES,
+               allow_late_submit: bool = False) -> dict:
     number = row.get("编号")
     data, problems, uploads = build_payload(row, fields)
     problems.extend(R.validate_row(parent, row, require_review=require_review))
+    # 建单前再核一次时效：队列排队期间截止可能已经过了，超时的那条提上去就是废数据
+    deadline_issues, deadline = deadline_problems(
+        parent, row, types.SimpleNamespace(
+            deadline_buffer_minutes=deadline_buffer_minutes,
+            allow_late_submit=allow_late_submit))
+    problems.extend(deadline_issues)
     if problems:
-        return {"编号": number, "ok": False, "stage": "local-check", "problems": problems}
+        return {"编号": number, "ok": False, "stage": "local-check", "problems": problems,
+                "产出时间": deadline["产出时间"], "提交截止": deadline["提交截止"]}
     if local_status(row):
         return {"编号": number, "ok": True, "skipped": f"本地已记提交状态 {local_status(row)}"}
 
@@ -1622,10 +1668,15 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
     if not queue:
         return [], "", None
     require_review = not getattr(args, "skip_review", False)
+    deadline_kwargs = {
+        "deadline_buffer_minutes": max(0, int(getattr(
+            args, "deadline_buffer_minutes", DEADLINE_BUFFER_MINUTES) or 0)),
+        "allow_late_submit": bool(getattr(args, "allow_late_submit", False)),
+    }
     if not args.execute:
         for row in queue:
             result = submit_one(api, parent, row, fields, fingerprint, execute=False,
-                                require_review=require_review)
+                                require_review=require_review, **deadline_kwargs)
             results.append(result)
             print(json.dumps(result, ensure_ascii=False), flush=True)
         return [], "", None
@@ -1646,7 +1697,8 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
             return [], capacity.get("message") or "QC 调度发现平台阻塞，停止提交", {
                 "停止": True, "QC调度": capacity}
     probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
-                       poll=per_row_poll, poll_timeout=poll_timeout, require_review=require_review)
+                       poll=per_row_poll, poll_timeout=poll_timeout,
+                       require_review=require_review, **deadline_kwargs)
     # 599 是传输层抖动，不是平台拒绝：重试几次再决定要不要停批
     transport_retries = 0
     while (not probe.get("ok") and probe.get("status") == 599
@@ -1658,7 +1710,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
         time.sleep(wait)
         probe = submit_one(api, parent, queue[0], fields, fingerprint, execute=True,
                            poll=per_row_poll, poll_timeout=poll_timeout,
-                           require_review=require_review)
+                           require_review=require_review, **deadline_kwargs)
     if transport_retries:
         probe["transport_retries"] = transport_retries
     probe["probe"] = True
@@ -1689,7 +1741,7 @@ def run_submit_queue(api: Api, parent: Path, fields: list[dict], fingerprint: st
             time.sleep(wait)
         result = submit_one(api, parent, row, fields, fingerprint, execute=True,
                             poll=per_row_poll, poll_timeout=poll_timeout,
-                            require_review=require_review)
+                            require_review=require_review, **deadline_kwargs)
         last_create = time.monotonic()
         results.append(result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -1884,9 +1936,17 @@ def _cmd_submit(args, account: str) -> None:
             + payload_problems
             + platform_similarity_problems(row, platform_index)
         )
+        deadline_issues, deadline = deadline_problems(parent, row, args)
+        if deadline["状态"] == "urgent":
+            print(json.dumps({"编号": row.get("编号"),
+                              "提示": f"临期：{C.humanize_seconds(deadline['剩余秒'])}后到 "
+                                      f"{deadline['提交截止']}，优先建单"},
+                             ensure_ascii=False), flush=True)
+        gate_problems.extend(deadline_issues)
         if gate_problems:
             results.append({"编号": row.get("编号"), "ok": False,
                             "skipped": "本地闸门没过，先修再提交",
+                            "产出时间": deadline["产出时间"], "提交截止": deadline["提交截止"],
                             "问题": gate_problems[:10]})
             print(json.dumps(results[-1], ensure_ascii=False), flush=True)
             continue
@@ -1898,7 +1958,10 @@ def _cmd_submit(args, account: str) -> None:
             results.append({"编号": row.get("编号"), "ok": True,
                             "skipped": f"本地已记提交状态 {local_status(row)}"})
             continue
-        queue.append(row)
+        queue.append({**row, "_remaining": deadline["剩余秒"]})
+    # 最早截止优先：探路那一条也会是队列里最急的，别让临期的记录排在后面等到过期
+    queue.sort(key=lambda item: (0, item["_remaining"])
+               if isinstance(item.get("_remaining"), int) else (1, 0))
     submitted, stopped, qc_warning = run_submit_queue(
         api, parent, fields, fingerprint, queue, args, results,
         account=account, queue_state=queue_state)
@@ -2419,6 +2482,12 @@ def build_parser() -> argparse.ArgumentParser:
         if name in ("preview", "submit"):
             p.add_argument("--skip-platform-dedup", action="store_true",
                            help="跳过平台既有数据的 G10/G12 预检；只在离线排查时用")
+            p.add_argument("--deadline-buffer-minutes", type=int,
+                           default=DEADLINE_BUFFER_MINUTES,
+                           help="离提交截止只剩这么多分钟的记录按临期报出来（只提示、不拦），"
+                                f"默认 {DEADLINE_BUFFER_MINUTES}")
+            p.add_argument("--allow-late-submit", action="store_true",
+                           help="已超提交截止（平台 G15）的记录也照提；默认拦下不提交")
         if name in ("submit", "audit"):
             p.add_argument("--settle-timeout", type=float, default=SETTLE_TIMEOUT,
                            help="整批提完后等质检结论的上限秒数，默认 900")

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -548,6 +548,184 @@ class GsbError(RuntimeError):
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+# ------------------------------------------------------- 提交时效（平台 G15）
+#
+# 2026-10-01 甲方口径：一条数据什么时候"产出"，由它两侧轨迹里最后一次带时间戳的
+# 执行记录决定（A / B 取较晚的那个），产出时间决定一条硬截止——
+#
+#   产出在 20:00 之前 → 当天 20:00 前必须提交
+#   产出在 20:00 及以后 → 次日 14:00 前提交
+#
+# 超时不是返修，是直接废弃（平台规则码 G15，实测判词「超出提交时间，拒收数据」）。
+# 判定用的是**首次提交**时间。这条公式拿平台 69 条 G15 判词逐条回测过，0 反例；
+# 边界（正好 20:00:00）没有实测样本，按"20:00 及以后算次日"处理。
+#
+# 推论：截止由轨迹封口时间定死，我们后面跑得再快也改不了；能动的只有"什么时候让
+# 轨迹封口"。两侧只要有一侧跨过 20:00，整条就落到次日 14:00（取较晚的那个）。
+DEADLINE_CUTOFF_HOUR = 20
+DEADLINE_SLEEP_HOUR = 14
+DEADLINE_URGENT_SECONDS = 3600
+
+_TRACE_END_CACHE: dict[tuple[str, int, int], datetime | None] = {}
+
+
+def parse_trace_time(value) -> datetime | None:
+    """轨迹里的时间戳（多带 Z 的 UTC）换成带本地时区的 datetime。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return None
+
+
+def trace_end_time(path) -> datetime | None:
+    """轨迹里最后一次带 timestamp 的执行记录时间（平台 G15 判的就是这个）。
+
+    轨迹尾部的 last-prompt / ai-title 这类记录没有 timestamp，跳过；
+    按「文件大小 + mtime」缓存，同一进程里反复问不会反复读整份轨迹。
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), int(stat.st_size), int(stat.st_mtime))
+    if key in _TRACE_END_CACHE:
+        return _TRACE_END_CACHE[key]
+    latest: datetime | None = None
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if '"timestamp"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                moment = parse_trace_time(record.get("timestamp"))
+                if moment and (latest is None or moment > latest):
+                    latest = moment
+    except OSError:
+        latest = None
+    _TRACE_END_CACHE[key] = latest
+    return latest
+
+
+def production_time(parent, folder: str) -> datetime | None:
+    """一条数据的产出时间：A / B 两侧轨迹结束时间取较晚的那个。"""
+    moments = [trace_end_time(side_dir(parent, folder, side, "traces") / "round-1.jsonl")
+               for side in SIDES]
+    live = [moment for moment in moments if moment]
+    return max(live) if live else None
+
+
+def submit_deadline(produced: datetime) -> datetime:
+    """产出时间换算成提交截止：20:00 前产出当天 20:00 收口，20:00 起顺延次日 14:00。"""
+    if produced.hour < DEADLINE_CUTOFF_HOUR:
+        return produced.replace(hour=DEADLINE_CUTOFF_HOUR, minute=0, second=0, microsecond=0)
+    return (produced + timedelta(days=1)).replace(
+        hour=DEADLINE_SLEEP_HOUR, minute=0, second=0, microsecond=0)
+
+
+def deadline_snapshot(produced: datetime | None, *, now: datetime | None = None,
+                      urgent_seconds: int = DEADLINE_URGENT_SECONDS) -> dict:
+    """产出时间 → 产出 / 截止 / 剩余秒 / 状态（ok|urgent|missed|unknown）。"""
+    if not produced:
+        return {"产出时间": "", "提交截止": "", "剩余秒": None, "状态": "unknown"}
+    deadline = submit_deadline(produced)
+    moment = now or datetime.now().astimezone()
+    remaining = int((deadline - moment).total_seconds())
+    if remaining < 0:
+        state = "missed"
+    elif remaining <= max(0, int(urgent_seconds)):
+        state = "urgent"
+    else:
+        state = "ok"
+    return {
+        "产出时间": produced.isoformat(timespec="seconds"),
+        "提交截止": deadline.isoformat(timespec="seconds"),
+        "剩余秒": remaining,
+        "状态": state,
+    }
+
+
+def deadline_for_task(parent, folder: str, *, now: datetime | None = None,
+                      urgent_seconds: int = DEADLINE_URGENT_SECONDS) -> dict:
+    """某条任务目录当前的时效快照；两侧还没轨迹时状态是 unknown。"""
+    return deadline_snapshot(production_time(parent, folder), now=now,
+                             urgent_seconds=urgent_seconds)
+
+
+def humanize_seconds(seconds) -> str:
+    """剩余时间说人话：3 小时 12 分 / 12 分 5 秒 / 已超 40 分钟。"""
+    if seconds is None:
+        return "-"
+    value = int(seconds)
+    late = value < 0
+    value = abs(value)
+    hours, rest = divmod(value, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        text = f"{hours} 小时 {minutes} 分"
+    elif minutes:
+        text = f"{minutes} 分 {secs} 秒"
+    else:
+        text = f"{secs} 秒"
+    return f"已超 {text}" if late else text
+
+
+# ------------------------------------------------ 晚间收尾避让（跑题侧调度）
+#
+# 上一条的推论：截止由轨迹封口时间定死。两侧都赶在 20:00 前收尾的记录，只剩十几分钟
+# 到一小时要跑完录屏、事实卡、理由、完整性、落表、建单——手写稿根本来不及，等于白跑
+# 一整对。但只要**一侧**跨过 20:00，整条就落到次日 14:00。所以避让不是停跑：把这一对
+# 里较晚起跑的那一侧压到 20:00 之后再起，另一侧照跑，产能不掉，危险窗口自然消失。
+EVENING_CUTOFF = "20:00"                 # 平台口径的当日提交截止时刻
+EVENING_MARGIN_MINUTES = 75              # 收尾要离截止留这么久才允许起跑
+EVENING_ESTIMATE_MINUTES = 30            # 单侧预计时长（实测中位 29 分钟）
+EVENING_HOLD_SIDE = "B"                  # 两侧都还没起跑时压住哪一侧
+
+EVENING_OPTION_FLAGS = (
+    ("evening_cutoff", "--evening-cutoff"),
+    ("evening_margin_minutes", "--evening-margin-minutes"),
+    ("evening_estimate_minutes", "--evening-estimate-minutes"),
+    ("evening_hold_side", "--evening-hold-side"),
+)
+
+
+def add_evening_guard_options(parser) -> None:
+    """给命令行挂上晚间避让的参数（runner / flow / supervise / batch 共用一套默认值）。"""
+    parser.add_argument("--no-evening-guard", dest="evening_guard", action="store_false",
+                        default=True,
+                        help="关掉晚间收尾避让：默认会把预计落在平台当日提交截止前的侧"
+                             "压到截止之后再起（截止取两侧较晚的收尾时间，只压一侧就够）；"
+                             "关了就是宁可当场赶提交")
+    parser.add_argument("--evening-cutoff", default=EVENING_CUTOFF, metavar="HH:MM",
+                        help=f"平台口径的当日提交截止时刻，默认 {EVENING_CUTOFF}")
+    parser.add_argument("--evening-margin-minutes", type=int, default=EVENING_MARGIN_MINUTES,
+                        metavar="MIN",
+                        help=f"收尾要离截止留这么久才允许起跑，默认 {EVENING_MARGIN_MINUTES} 分钟")
+    parser.add_argument("--evening-estimate-minutes", type=int, default=EVENING_ESTIMATE_MINUTES,
+                        metavar="MIN",
+                        help=f"估这一侧还要跑多久，默认 {EVENING_ESTIMATE_MINUTES} 分钟")
+    parser.add_argument("--evening-hold-side", default=EVENING_HOLD_SIDE, metavar="SIDE",
+                        help=f"两侧都还没起跑时压住哪一侧，默认 {EVENING_HOLD_SIDE}")
+
+
+def evening_guard_args(args) -> list[str]:
+    """把晚间避让的口径拼成 runner 命令行片段；默认是开的，关掉要显式写出来。"""
+    cmd: list[str] = []
+    if not bool(getattr(args, "evening_guard", True)):
+        cmd.append("--no-evening-guard")
+    for key, flag in EVENING_OPTION_FLAGS:
+        value = getattr(args, key, None)
+        if value not in (None, "", 0):
+            cmd += [flag, str(value)]
+    return cmd
 
 
 def print_json(payload) -> None:
