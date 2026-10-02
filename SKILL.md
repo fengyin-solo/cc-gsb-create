@@ -40,11 +40,12 @@ description: "CC 用户反馈 Pair-wise GSB 数据生产流水线：对父目录
 账号级窗口 + 探路批次仍在，用 `--submit-policy windowed` 显式开。
 
 **长跑一律按「交付完才收工」来跑**（2026-10-02 起）：flow 不再因为"连续几轮没进展"退出，
-只剩作者手写的活时它保持在线等（`runs/flow/waiting.json` 里写清等谁写哪几条），起跑后必须
-挂上 `gsb_watchdog.py` 兜底，不要用一个十几个小时的对话轮次当唯一监督者——那种 turn 一旦
-被流式超时（`idle timeout waiting for SSE`）掐断，整批就没人管了（凌晨那次空转 4.5 小时）。
-用法见下面「不断线：整批交付完之前不许收工」。`gsb_supervise.py` 的
-`--max-stall-rounds` 仍然保留，那是本地守护自己的口径；flow 这一路已经不看它了。
+只剩作者手写的活时它保持在线等（`runs/flow/waiting.json` 里写清等谁写哪几条）；**flow 起跑时
+会自动挂一个常驻看门狗**（`--no-auto-watchdog` 可关），所以不需要你记着去挂，也不要用一个
+十几个小时的对话轮次当唯一监督者——那种 turn 一旦被流式超时（`idle timeout waiting for SSE`）
+掐断，整批就没人管了（凌晨那次空转 4.5 小时）。用法见下面「不断线：整批交付完之前不许收工」。
+`gsb_supervise.py` 的 `--max-stall-rounds` 仍然保留，那是本地守护自己的口径；flow 这一路
+已经不看它了。
 
 ## 提交时效（平台 G15，2026-10-01 起）
 
@@ -464,14 +465,19 @@ python3 scripts/gsb_flow.py recover --parent "$PARENT" --execute
    `waiting.json`；只有整批都建过单/落到终态、`--max-hours` 到顶、或平台侧触发止损才停，
    并把原因写进 `stop.json`。producer 死了会补起（`--production-rounds` 用满后还能按
    `--producer-revives`，默认 3 次，继续补）。要恢复老口径加 `--idle-exit-cycles N`。
-2. **起跑后立刻挂看门狗。** `gsb_watchdog.py` 只做一件事：还有没交付的数据、而 flow 不在跑，
-   就照 `flow-args.json` 记的原命令行把它拉起来。生产、复核、落表、提交仍然是 flow 的活，
-   看门狗不碰数据和平台。
-3. **用 automation 驱动看门狗，不要用超长 turn 盯着。** 起跑后注册一条 heartbeat automation
-   （15~20 分钟一次），prompt 里只放这件事：跑 `gsb_watchdog.py run --parent "$PARENT"
-   --once --execute --confirm WATCHDOG`；输出里 `等作者` 非空就把那几条的理由与完整性描述
-   写掉，`action=done` 说明整批交付完成、把这条 automation 停掉，其余情况保持安静不要刷屏。
-   这样即使某一轮对话被掐断，下一轮 automation 也会把整批接回来。
+2. **看门狗由 flow 自动挂，不靠人记。** `gsb_flow.py run/resume --execute` 拿到锁之后会自己
+   detach 一个 `gsb_watchdog.py run --loop`（默认每 600 秒检查一次，`--watchdog-interval` /
+   `--watchdog-max-hours` 可调，`--no-auto-watchdog` 关掉）：还有没交付的数据、而 flow 不在跑，
+   它照 `flow-args.json` 记的原命令行把 flow 拉起来；**整批交付完它自己退出**。已经在跑看门狗
+   时不会重复挂。生产、复核、落表、提交仍然是 flow 的活，看门狗不碰数据和平台。
+   想彻底停一批：`gsb_watchdog.py pause --parent "$PARENT"`（写 `runs/flow/watchdog.pause`，
+   看门狗只报不动手、flow 也不会再自动挂新的），恢复用 `gsb_watchdog.py resume`。
+3. **automation 只负责"写稿"这一件事。** 起跑后注册一条 heartbeat automation（15~20 分钟
+   一次），prompt 里只放这件事：跑 `gsb_watchdog.py run --parent "$PARENT" --once
+   --execute --confirm WATCHDOG`；输出里 `等作者` 非空就把那几条的理由与完整性描述写掉，
+   `action=done` 说明整批交付完成、把这条 automation 停掉（automation 不会自己消失），
+   其余情况保持安静不要刷屏。机器那一侧的兜底已经由常驻看门狗负责，automation 断一整晚
+   也不会让整批停摆。
 
 ```bash
 # 单发（automation/cron 用这个）
@@ -479,13 +485,17 @@ python3 scripts/gsb_watchdog.py run --parent "$PARENT" --once \
   --execute --confirm WATCHDOG
 # 只看不动（默认就是 dry-run）
 python3 scripts/gsb_watchdog.py status --parent "$PARENT"
-# 常驻（自己循环到整批交付）
+# 常驻（flow 起跑时会自动挂这一条，也可以手动起）
 python3 scripts/gsb_watchdog.py run --parent "$PARENT" --loop --interval 600 \
   --execute --confirm WATCHDOG
+# 彻底停一批 / 恢复
+python3 scripts/gsb_watchdog.py pause  --parent "$PARENT"
+python3 scripts/gsb_watchdog.py resume --parent "$PARENT"
 ```
 
 看门狗的动作与它看到的东西都在 `runs/flow/watchdog.json`（复活次数、上次复活时间与命令）
-和 `runs/flow/watchdog.log`。它只在「flow 不在跑 + 还有未交付」时动手，默认
+和 `runs/flow/watchdog.log`（常驻进程自己的输出在 `runs/flow/watchdog-stdout.log`）。
+它只在「flow 不在跑 + 还有未交付」时动手，默认
 `--max-revives 50` / `--cooldown-seconds 60`；flow 进程活着但超过 `--stale-minutes`
 （默认 45 分钟）没有任何活动时，默认只报 `flow-stalled` 不动手，确认要它自己收掉旧进程、
 再拉一个新的时加 `--restart-stalled`。
@@ -877,7 +887,7 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 即时提交止损给临期让路 | `gsb_flow.py _qc_brake` | 终态打回过半本该停手，但这批里有离截止只剩 `--qc-brake-holdoff-minutes`（默认 90）分钟的记录时降级成预警、只放行临期那几条并写 `qc_brake_holdoff` 留痕：截止窗口里不提交是必废，提交还有机会 |
 | 错过截止以后重跑单侧解套 | `gsb_flow.py rescue`、`gsb_runner.py --side`、`gsb_result.py drop` | 截止只看较晚那一侧，**只重跑一侧**就能把产出时间挪进下一个窗口（20:00 后重跑 → 次日 14:00）。`rescue` 先归档旧理由与完整性描述（`.prev-<时间戳>`）、删复核文件、摘掉结果表那行，再 `--rerun --side` 重跑这一侧并重录屏/重验收/重出事实卡；平台上已有单、两侧未齐、还没过截止（`--force` 可越过）、现在跑仍在同一当日窗口且来不及（`--wait-until-cutoff` / `--allow-tight-deadline`）都会被拦下 |
 | 交付完才收工 | `gsb_flow.py run_flow` | 收工条件只有三个：整批都建过单/落到终态（写 `stop.json: 全部交付完成`）、`--max-hours` 到顶、平台侧触发止损。**"连续几轮没进展"不再是退出理由**：只剩 `blocked_author` 时 flow 保持在线，按 `--idle-poll-seconds`（默认 300 秒）放慢轮询，并把 `未交付` / `等作者` / 下一步写进 `runs/flow/waiting.json`；producer 死了会补起（`--producer-revives`，默认 3）。老口径要显式加 `--idle-exit-cycles N` |
-| 看门狗兜底 | `gsb_watchdog.py run/status` | 还有没交付的数据、flow 不在跑（锁里的 pid 已死或没有锁）时，按 `runs/flow/flow-args.json` 记的原命令行把 flow 拉起来，复活次数与命令写 `runs/flow/watchdog.json`、流水写 `runs/flow/watchdog.log`；只在「flow 不在跑 + 还有未交付」时动手，默认 `--max-revives 50` / `--cooldown-seconds 60`；flow 活着但 `--stale-minutes`（默认 45）没有活动只报 `flow-stalled`，加 `--restart-stalled` 才收掉旧进程。默认 dry-run，写操作要 `--execute --confirm WATCHDOG` |
+| 看门狗兜底（自动挂） | `gsb_flow.py cmd_run`、`gsb_watchdog.py` | `gsb_flow.py run/resume --execute` 拿到锁后自动 detach 一个常驻看门狗（`--watchdog-interval` 默认 600 秒，`--watchdog-max-hours` 默认 max(72, flow 的 --max-hours × 2)，`--no-auto-watchdog` 关掉）；已有活着的看门狗或存在 `runs/flow/watchdog.pause` 时跳过，不重复挂。看门狗本身：还有没交付的数据、flow 不在跑（锁里的 pid 已死或没有锁）时，按 `runs/flow/flow-args.json` 记的原命令行把 flow 拉起来，复活次数与命令写 `runs/flow/watchdog.json`、流水写 `runs/flow/watchdog.log`；只在「flow 不在跑 + 还有未交付」时动手，默认 `--max-revives 50` / `--cooldown-seconds 60`；flow 活着但 `--stale-minutes`（默认 45）没有活动只报 `flow-stalled`，加 `--restart-stalled` 才收掉旧进程；**整批交付完（或到自己的 --max-hours）它自己退出**。默认 dry-run，写操作要 `--execute --confirm WATCHDOG`；彻底停一批用 `gsb_watchdog.py pause/resume` |
 | 即时提交止损 | `gsb_flow.py _qc_brake` | 即时提交只看平台真结论止损：终态样本攒到 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动并在日志里报出来；它不会因为“还在质检”把后面的数据压住，要关加 `--no-qc-brake` |
 | 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |

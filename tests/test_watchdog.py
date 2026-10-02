@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gsb_common as C  # noqa: E402
 import gsb_flow as F  # noqa: E402
 import gsb_watchdog as W  # noqa: E402
-from test_flow import _make_project, _write_status  # noqa: E402
+from test_flow import _args, _make_project, _write_status  # noqa: E402
 
 
 def _watchdog_args(*extra: str):
@@ -160,4 +160,93 @@ def test_watchdog_reports_stalled_flow_without_killing_by_default(tmp_path: Path
     result = W.check_once(project, args, spawner=spawner, alive=_alive)
 
     assert result["action"] == "flow-stalled"
+    assert not spawner.calls
+
+
+class _WatchdogSpawner:
+    """假的"挂常驻看门狗"：只记账。"""
+
+    def __init__(self, ok: bool = True) -> None:
+        self.calls: list[dict] = []
+        self.ok = ok
+
+    def __call__(self, parent: Path, *, interval=600, max_hours=72.0,
+                 range_text="", extra=None):
+        self.calls.append({"parent": parent, "interval": interval,
+                           "max_hours": max_hours, "range_text": range_text})
+        if not self.ok:
+            return {"ok": False}
+        return {"ok": True, "pid": 7777, "command": "gsb_watchdog.py run --loop ...",
+                "log": str(parent / "runs" / "flow" / "watchdog-stdout.log")}
+
+
+def test_flow_auto_arms_watchdog_on_start(tmp_path: Path) -> None:
+    """2026-10-02：跑 flow 就自动带看门狗，不再靠作者记得手动挂。"""
+    project = _make_project(tmp_path, ["001-flow", "002-flow"])
+    args = _args("run", "--parent", str(project), "--range", "1-2", "--execute",
+                 "--confirm", "FLOW")
+    spawner = _WatchdogSpawner()
+
+    result = F.ensure_auto_watchdog(project, args, spawner=spawner, alive=_alive)
+
+    assert result["started"] is True and result["pid"] == 7777
+    assert spawner.calls[0]["range_text"] == "1-2"
+    assert spawner.calls[0]["interval"] == 600
+    # 默认守得比 flow 的 --max-hours 更久，免得整批还没交付看门狗先收工
+    assert spawner.calls[0]["max_hours"] >= 72
+    journal = (project / "runs" / "flow" / "journal.jsonl").read_text("utf-8")
+    assert '"action": "auto-start"' in journal
+
+
+def test_flow_auto_watchdog_can_be_disabled(tmp_path: Path) -> None:
+    project = _make_project(tmp_path, ["001-flow"])
+    args = _args("run", "--parent", str(project), "--execute", "--no-auto-watchdog",
+                 "--confirm", "FLOW")
+    spawner = _WatchdogSpawner()
+
+    result = F.ensure_auto_watchdog(project, args, spawner=spawner, alive=_alive)
+
+    assert result["started"] is False
+    assert "no-auto-watchdog" in result["reason"]
+    assert not spawner.calls
+
+
+def test_auto_watchdog_not_duplicated(tmp_path: Path) -> None:
+    """已经有一个活着的看门狗时不再挂第二个（看门狗复活 flow 后就是这条路）。"""
+    project = _make_project(tmp_path, ["001-flow"])
+    C.write_json(W.watchdog_lock_path(project), {"pid": 1111, "label": "gsb-watchdog",
+                                                "started_at": C.now_iso()})
+    args = _args("run", "--parent", str(project), "--execute", "--confirm", "FLOW")
+    spawner = _WatchdogSpawner()
+
+    result = F.ensure_auto_watchdog(project, args, spawner=spawner, alive=_alive)
+
+    assert result["started"] is False and "已有看门狗" in result["reason"]
+    assert not spawner.calls
+
+
+def test_auto_watchdog_respects_pause_sentinel(tmp_path: Path) -> None:
+    project = _make_project(tmp_path, ["001-flow"])
+    W.pause_path(project).parent.mkdir(parents=True, exist_ok=True)
+    W.pause_path(project).write_text("paused\n", encoding="utf-8")
+    args = _args("run", "--parent", str(project), "--execute", "--confirm", "FLOW")
+    spawner = _WatchdogSpawner()
+
+    result = F.ensure_auto_watchdog(project, args, spawner=spawner, alive=_alive)
+
+    assert result["started"] is False and "watchdog.pause" in result["reason"]
+    assert not spawner.calls
+
+
+def test_watchdog_paused_does_not_revive(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project(tmp_path, ["001-flow"])
+    _author_blocked(project, monkeypatch)
+    W.pause_path(project).parent.mkdir(parents=True, exist_ok=True)
+    W.pause_path(project).write_text("paused\n", encoding="utf-8")
+    args = _watchdog_args("--parent", str(project), "--execute", "--confirm", "WATCHDOG")
+    spawner = _Spawner()
+
+    result = W.check_once(project, args, spawner=spawner, alive=_alive)
+
+    assert result["action"] == "paused"
     assert not spawner.calls

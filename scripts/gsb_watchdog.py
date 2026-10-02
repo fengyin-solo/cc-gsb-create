@@ -43,6 +43,7 @@ import gsb_flow as F  # noqa: E402
 WATCHDOG_NAME = "watchdog.json"
 WATCHDOG_LOG = "watchdog.log"
 LOCK_NAME = "watchdog.lock"
+PAUSE_NAME = "watchdog.pause"
 
 
 def watchdog_path(parent: Path) -> Path:
@@ -55,6 +56,11 @@ def watchdog_log_path(parent: Path) -> Path:
 
 def watchdog_lock_path(parent: Path) -> Path:
     return F.flow_root(parent) / LOCK_NAME
+
+
+def pause_path(parent: Path) -> Path:
+    """暂停哨兵：存在时看门狗只报不动手（想彻底停一批就用它）。"""
+    return F.flow_root(parent) / PAUSE_NAME
 
 
 def log(parent: Path, text: str) -> None:
@@ -111,6 +117,38 @@ def _spawn_flow(parent: Path, options: list[str], extra: list[str] | None = None
     printable = " ".join(cmd)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"[watchdog] {C.now_iso()} 复活 flow：{printable}\n")
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(parent),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return {"ok": True, "pid": process.pid, "command": printable, "log": str(log_path)}
+
+
+def spawn_watchdog(parent: Path, *, interval: int = 600, max_hours: float = 72.0,
+                   range_text: str = "", extra: list[str] | None = None) -> dict:
+    """把一个**常驻**看门狗挂到后台：flow 起跑时自动调用，整批交付完它自己退出。
+
+    2026-10-02：以前「挂看门狗」是 SKILL.md 里给作者的一条要求，靠跑 skill 的模型记得；
+    改成 flow 自己带，跑任何项目都不再依赖谁记得。
+    """
+    log_path = parent / "runs" / "flow" / "watchdog-stdout.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "run",
+           "--parent", str(parent),
+           "--loop",
+           "--interval", str(max(60, int(interval))),
+           "--max-hours", str(max(1.0, float(max_hours)))]
+    if range_text:
+        cmd += ["--range", str(range_text)]
+    cmd += [str(item) for item in (extra or [])]
+    cmd += ["--execute", "--confirm", "WATCHDOG"]
+    printable = " ".join(cmd)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"[flow] {C.now_iso()} 自动挂看门狗：{printable}\n")
         process = subprocess.Popen(
             cmd,
             cwd=str(parent),
@@ -182,6 +220,12 @@ def check_once(parent: Path, args, *, spawner=_spawn_flow, alive=C.pid_alive) ->
     if snapshot["done"]:
         base.update(action="done",
                     reason="整批交付完成（全部建过单或落到终态）")
+        return base
+
+    if pause_path(parent).exists():
+        base.update(action="paused",
+                    reason="存在 runs/flow/watchdog.pause，看门狗只报不动手；"
+                           "要它继续守着就删掉这个文件（gsb_watchdog.py resume）")
         return base
 
     stale_limit = max(60.0, float(args.stale_minutes) * 60)
@@ -311,12 +355,34 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run")
     common(run)
     options(run)
+
+    pause = sub.add_parser("pause", help="暂停看门狗：只报不动手（想彻底停一批用这个）")
+    common(pause)
+
+    resume = sub.add_parser("resume", help="恢复看门狗")
+    common(resume)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
     parent = Path(args.parent).expanduser().resolve()
+    if args.command in ("pause", "resume"):
+        path = pause_path(parent)
+        if args.command == "pause":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"paused at {C.now_iso()}\n", encoding="utf-8")
+            C.print_json({"parent": str(parent), "action": "paused", "path": str(path),
+                          "hint": "看门狗还在跑，但不再自动拉起 flow；要恢复执行 "
+                                  "gsb_watchdog.py resume --parent <父目录>"})
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            C.print_json({"parent": str(parent), "action": "resumed",
+                          "path": str(path), "exists": path.exists()})
+        return
     if args.command == "status":
         args.execute = False
         result = check_once(parent, args)

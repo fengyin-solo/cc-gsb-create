@@ -1,5 +1,26 @@
 # 变更记录
 
+## 2026-10-02 看门狗改成 flow 自动挂：跑任何项目都不再靠"作者记得"
+
+- 上一条把看门狗做出来了，但「挂」这一步仍然只是 SKILL.md 给作者的一条要求——跑新项目时
+  记不记得全看模型，等于没兜住。这一条把它变成 skill 自己的行为。
+- `gsb_flow.py run/resume --execute` 拿到 flow 锁后自动 detach 一个
+  `gsb_watchdog.py run --loop`（新增 `--auto-watchdog` 默认开、`--no-auto-watchdog` 关，
+  `--watchdog-interval` 默认 600 秒，`--watchdog-max-hours` 默认 `max(72, --max-hours × 2)`），
+  并在 `journal.jsonl` 记一条 `watchdog/auto-start`、在 `runs/flow/` 起 `watchdog-stdout.log`。
+  已经在跑看门狗（`runs/flow/watchdog.lock` 里的 pid 还活着）时跳过，不挂第二个——看门狗复活
+  flow 走的就是这条路，不会来回套娃。
+- 新增暂停哨兵：`gsb_watchdog.py pause/resume --parent <P>`（写/删 `runs/flow/watchdog.pause`）。
+  哨兵存在时看门狗报 `action=paused` 只报不动手，flow 起跑也不再自动挂新的；彻底停一批、
+  或者要停下来改参数时用它，不会被看门狗自动拉回来。
+- 自动退出这条链路现在是完整的：整批都建过单/落到终态 → flow 写 `stop.json: 全部交付完成`
+  退出 → 常驻看门狗下一轮看到 `action=done` 自己退出（到 `--watchdog-max-hours` 也会退）。
+  只有 heartbeat automation 不会自己消失，要模型读到 done 后去 PAUSE。
+- 测试：`tests/test_watchdog.py` 新增 5 条（自动挂载并把 range/间隔带过去、`--no-auto-watchdog`
+  关得掉、已有看门狗不重复挂、暂停哨兵挡住自动挂载与复活）；`tests/test_watchdog.py` 共 12 条。
+- 文档：SKILL.md 的「不断线」改成「看门狗由 flow 自动挂，不靠人记」，硬规则表同步；
+  `references/rolling-flow.md` 同步。
+
 ## 2026-10-02 整批没交付完不许收工：flow 保持在线 + `gsb_watchdog.py` 兜底
 
 - 现场（cc10019）：02:46 producer 推完最后一侧退出；02:56 flow 按当时口径

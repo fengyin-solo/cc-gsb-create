@@ -157,9 +157,12 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 
 没有 `ready_submit`、生产也停了，flow 收工后不等平台把在途质检跑完。结论跟进用
 `gsb_flow.py qc`（只读回写）或 `gsb_submit.py watch` / `sync-status` / `audit`。
-兜底的那一层是 `gsb_watchdog.py`：还有没交付的数据、flow 不在跑，就按
-`runs/flow/flow-args.json` 记的原命令行把 flow 拉起来（默认 dry-run，写操作要
-`--execute --confirm WATCHDOG`）。
+兜底的那一层是 `gsb_watchdog.py`，而且**由 flow 自己挂**：`gsb_flow.py run/resume --execute`
+拿到锁后会 detach 一个常驻看门狗（每 600 秒检查一次，`--watchdog-interval` /
+`--watchdog-max-hours` 可调，`--no-auto-watchdog` 关掉），还有没交付的数据、flow 不在跑，
+就按 `runs/flow/flow-args.json` 记的原命令行把 flow 拉起来；整批交付完它自己退出。手动跑
+时默认 dry-run，写操作要 `--execute --confirm WATCHDOG`；想彻底停一批用
+`gsb_watchdog.py pause --parent <P>`（恢复用 `resume`）。
 
 `windowed` 仍从 `probe-count` 个候选里先提 `submit-window` 条探路：
 

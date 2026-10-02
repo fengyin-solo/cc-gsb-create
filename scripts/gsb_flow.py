@@ -1326,6 +1326,38 @@ def cmd_plan(args) -> None:
     })
 
 
+def ensure_auto_watchdog(parent: Path, args, *, spawner=None,
+                         alive=C.pid_alive) -> dict:
+    """起跑时自动挂一个常驻看门狗：flow 被掐掉也能被拉回来，整批交付后它自己退出。
+
+    2026-10-02：原来「挂看门狗」只是 SKILL.md 给作者的一条要求，靠跑 skill 的模型记得；
+    现在由 flow 自己带，跑任何项目都不再依赖谁记得。已经在跑看门狗、或者放了暂停哨兵
+    `runs/flow/watchdog.pause` 时跳过，不重复挂。
+    """
+    if not bool(getattr(args, "auto_watchdog", True)):
+        return {"started": False, "reason": "--no-auto-watchdog"}
+    import gsb_watchdog as W  # 延迟导入：看门狗反向依赖本模块
+
+    if W.pause_path(parent).exists():
+        return {"started": False,
+                "reason": "存在 runs/flow/watchdog.pause（跑 "
+                          "gsb_watchdog.py resume 恢复后再挂）"}
+    holder = _read_json(W.watchdog_lock_path(parent), {}) or {}
+    pid = int(holder.get("pid") or 0)
+    if pid and pid != os.getpid() and alive(pid):
+        return {"started": False, "reason": f"已有看门狗在跑 pid={pid}"}
+    spawn = spawner or W.spawn_watchdog
+    interval = int(getattr(args, "watchdog_interval", 0) or 600)
+    configured = float(getattr(args, "watchdog_max_hours", 0) or 0)
+    max_hours = configured or max(72.0, float(args.max_hours) * 2)
+    spawned = spawn(parent, interval=interval, max_hours=max_hours, range_text=args.range)
+    if not spawned.get("ok"):
+        return {"started": False, "reason": "看门狗拉起失败", **spawned}
+    append_journal(parent, {"event": "watchdog", "action": "auto-start",
+                            "pid": spawned.get("pid"), "range": args.range})
+    return {"started": True, **spawned}
+
+
 def cmd_run(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     lock = lock_path(parent)
@@ -1336,6 +1368,13 @@ def cmd_run(args) -> None:
         # 启动参数落盘：flow 停掉以后，看门狗/人工按这条命令行原样复活它
         if args.execute:
             persist_args(parent, sys.argv[1:], command=str(args.command or "run"))
+            watchdog = ensure_auto_watchdog(parent, args)
+            if watchdog.get("started"):
+                print(f"[flow] 已自动挂上看门狗 pid={watchdog.get('pid')} "
+                      f"（每 {args.watchdog_interval or 600} 秒检查一次，整批交付后它自己退出；"
+                      f"日志 {watchdog.get('log')}）", flush=True)
+            else:
+                print(f"[flow] 未自动挂看门狗：{watchdog.get('reason')}", flush=True)
         result = run_flow(parent, args)
         C.print_json(result)
     finally:
@@ -1732,6 +1771,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--producer-revives", type=int, default=3,
                        help="用满 --production-rounds 之后，还可以因为「还有可生产的活」"
                             "额外补起后台 pipeline 的次数，默认 3")
+        p.add_argument("--auto-watchdog", dest="auto_watchdog", action="store_true",
+                       default=True,
+                       help="起跑时自动挂一个常驻看门狗（默认开）：flow 被掐掉会被拉回来，"
+                            "整批交付后它自己退出")
+        p.add_argument("--no-auto-watchdog", dest="auto_watchdog", action="store_false",
+                       help="不自动挂看门狗（自己起，或者用 automation 单发模式）")
+        p.add_argument("--watchdog-interval", type=int, default=600,
+                       help="自动挂起的看门狗多久检查一次，默认 600 秒")
+        p.add_argument("--watchdog-max-hours", type=float, default=0,
+                       help="自动挂起的看门狗最多守多久，默认取 max(72, --max-hours × 2)")
         p.add_argument("--review-window", type=int, default=10,
                        help="每轮最多复核多少条，避免一次复核挡住第一批评审")
         p.add_argument("--production-rounds", type=int, default=2)
