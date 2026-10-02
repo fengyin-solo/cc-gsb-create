@@ -23,6 +23,11 @@
 
 它只报不做的事：`等作者` 非空时说明理由与完整性描述还没人写——那是作者的活（需要 agent
 或人动手），看门狗不会代写，只会一直把机器保持在位，等作者写完由 flow 接手。
+
+**被判废弃的记录不算「没交付」**（2026-10-02 甲方口径）：平台上判废弃（不可返修 /
+`DISCARDED` / 已废弃）的是终态，结果表里 `数据状态=废弃` 那一行留着就行，不换题、不重新
+出提示词、不重跑模型。看门狗按 `delivery_snapshot()` 判活，这类记录已经算交付，所以不会
+因为它们把 flow 拉起来再跑一遍；输出里的 `废弃` 字段能直接看到是哪几条。
 """
 
 from __future__ import annotations
@@ -207,6 +212,7 @@ def check_once(parent: Path, args, *, spawner=_spawn_flow, alive=C.pid_alive) ->
         "range": str(args.range or ""),
         "total": snapshot["total"],
         "未交付": snapshot["outstanding"],
+        "废弃": snapshot.get("discarded") or [],
         "等作者": snapshot["waiting_author"],
         "flow_pid": flow_pid or None,
         "flow_alive": flow_alive,
@@ -219,7 +225,7 @@ def check_once(parent: Path, args, *, spawner=_spawn_flow, alive=C.pid_alive) ->
 
     if snapshot["done"]:
         base.update(action="done",
-                    reason="整批交付完成（全部建过单或落到终态）")
+                    reason="整批交付完成（全部建过单或落到终态；被判废弃的算终态，不重跑）")
         return base
 
     if pause_path(parent).exists():

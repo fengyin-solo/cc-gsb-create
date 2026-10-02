@@ -223,10 +223,15 @@ def delivery_snapshot(parent: Path, numbers: list[int] | None = None, *,
     actions = plan["actions"]
     delivered: list[int] = []
     outstanding: list[int] = []
+    discarded: list[int] = []
     for item in tasks:
         number = int(item["编号"])
         submitted = str(item.get("submitted_status") or "").strip()
-        if submitted or str(item.get("phase")) in DELIVERED_PHASES:
+        phase = str(item.get("phase"))
+        if phase == "abandoned":
+            # 被判废弃的是终态：算已交付，看门狗不因它拉起 flow、也不重出题重跑。
+            discarded.append(number)
+        if submitted or phase in DELIVERED_PHASES:
             delivered.append(number)
         else:
             outstanding.append(number)
@@ -234,6 +239,7 @@ def delivery_snapshot(parent: Path, numbers: list[int] | None = None, *,
         "parent": str(parent),
         "total": len(tasks),
         "delivered": sorted(delivered),
+        "discarded": sorted(discarded),
         "outstanding": sorted(outstanding),
         "waiting_author": sorted(int(number) for number in actions["blocked_author"]),
         "actions": actions,
@@ -312,6 +318,11 @@ def _submitted_status(parent: Path) -> dict[str, str]:
     return C.submitted_status(parent)
 
 
+def _discarded_folders(parent: Path) -> set[str]:
+    """结果表里本地标了废弃的文件夹：平台判废弃的记录也走这条路。"""
+    return C.discarded_folders(parent)
+
+
 def local_evidence(parent: Path, task: dict) -> dict:
     folder = task["子文件夹名称"]
     paths = C.task_paths(parent, folder)
@@ -362,7 +373,8 @@ def local_quality(parent: Path, task: dict) -> dict:
 
 
 def derive_phase(parent: Path, task: dict, overrides: dict | None = None,
-                 submitted: dict[str, str] | None = None) -> str:
+                 submitted: dict[str, str] | None = None,
+                 discarded: set[str] | None = None) -> str:
     folder = task["子文件夹名称"]
     overrides = overrides or {}
     forced = str(overrides.get("phase") or "")
@@ -370,6 +382,14 @@ def derive_phase(parent: Path, task: dict, overrides: dict | None = None,
         return forced
     if C.is_skipped(task):
         return "skipped"
+    # 平台上被判废弃（或作者本地标废弃）的记录是终态：不换题、不重新出提示词、不重跑。
+    # 放在提交状态判断之前——有些废弃记录的表里只标了 `数据状态`，`提交状态` 还没回写，
+    # 那时如果按本地状态推导就会一直停在 ready_submit，看门狗每轮都以为它还没交付，
+    # 反复拉起 flow 去"补"，正是要避免的行为。
+    if discarded is None:
+        discarded = _discarded_folders(parent)
+    if folder in discarded:
+        return "abandoned"
     submitted = submitted if submitted is not None else _submitted_status(parent)
     status = str(submitted.get(folder) or "")
     if status:
@@ -398,16 +418,19 @@ def derive_phase(parent: Path, task: dict, overrides: dict | None = None,
 
 
 def task_snapshot(parent: Path, task: dict, previous: dict | None = None,
-                  submitted: dict[str, str] | None = None) -> dict:
+                  submitted: dict[str, str] | None = None,
+                  discarded: set[str] | None = None) -> dict:
     folder = task["子文件夹名称"]
     previous = previous or _read_json(task_state_path(parent, folder), {}) or {}
     if submitted is None:
         submitted = _submitted_status(parent)
+    if discarded is None:
+        discarded = _discarded_folders(parent)
     generation = generation_for(parent, task)
     if previous.get("generation") and previous["generation"] != generation:
         phase = "superseded" if previous.get("phase") not in TERMINAL_PHASES else previous["phase"]
     else:
-        phase = derive_phase(parent, task, previous, submitted=submitted)
+        phase = derive_phase(parent, task, previous, submitted=submitted, discarded=discarded)
     previous_phase = (previous.get("previous_phase", "")
                       if previous.get("phase") == phase else previous.get("phase", ""))
     now = C.now_iso()
@@ -442,12 +465,13 @@ def _task_material(snapshot: dict) -> dict:
 def reconcile(parent: Path, numbers: list[int] | None = None, *, execute: bool = True) -> dict:
     tasks = C.select_tasks(parent, numbers)
     submitted = _submitted_status(parent)
+    discarded = _discarded_folders(parent)
     previous_state = _read_json(state_path(parent), {}) or {}
     entries = []
     changed = []
     for task in tasks:
         before = _read_json(task_state_path(parent, task["子文件夹名称"]), {}) or {}
-        after = task_snapshot(parent, task, before, submitted=submitted)
+        after = task_snapshot(parent, task, before, submitted=submitted, discarded=discarded)
         task_changed = _task_material(before) != _task_material(after)
         if not task_changed and before.get("updated_at"):
             after["updated_at"] = before["updated_at"]
@@ -1510,6 +1534,7 @@ def cmd_rescue(args) -> None:
 
 def _rescue_locked(parent: Path, args, numbers: list[int]) -> None:
     submitted = _submitted_status(parent)
+    discarded = _discarded_folders(parent)
     tasks = {int(task["编号"]): task for task in C.select_tasks(parent, numbers)}
     plans, blocked = [], []
     estimate = max(1, int(getattr(args, "estimate_minutes", RESCUE_ESTIMATE_MINUTES) or 1))
@@ -1527,6 +1552,14 @@ def _rescue_locked(parent: Path, args, numbers: list[int]) -> None:
         if str(submitted.get(folder) or ""):
             blocked.append({"编号": number, "folder": folder,
                             "原因": f"平台上已经有单（{submitted[folder]}），不需要解套"})
+            continue
+        if folder in discarded:
+            # 2026-10-02 甲方口径：判废弃的记录是终态，不换题、不重新出提示词、不重跑。
+            # 真要补这一条，由用户明确决定：先把这行的 `提交状态` 清空（drop 只摘没建过
+            # 单的行），再 `gsb_result.py drop` 摘掉它，然后按新题或重跑走。
+            blocked.append({"编号": number, "folder": folder,
+                            "原因": "结果表里已标废弃（平台判废弃的记录不重跑、不重新出题）；"
+                                    "真要重跑先清掉这行的提交状态再 drop 摘掉它"})
             continue
         before = C.deadline_for_task(parent, folder)
         if before["状态"] != "missed" and not bool(getattr(args, "force", False)):
@@ -1682,7 +1715,10 @@ def cmd_report(args) -> None:
 
 
 def _deadline_report(state: dict) -> dict:
-    """按截止时间排的待提交清单：临期在前，超时单列出来让人决定重跑。"""
+    """按截止时间排的待提交清单：临期在前，超时单列出来让人决定重跑。
+
+    判废弃的记录（`abandoned`）不计入任何待提交栏——平台上已经有结论，不重跑也不重出题。
+    """
     rows = []
     for item in state["tasks"]:
         snap = item.get("deadline") or {}

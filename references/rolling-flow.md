@@ -148,6 +148,15 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 落表、按新截止提交。它不占 flow 锁（用 `runs/flow/rescue.lock`），所以批次可以一边跑
 一边解套；重跑的这一侧会走整机共享并发额度，不会把网关打爆。
 
+**`rescue` 不碰平台上判废弃的记录**（2026-10-02）：已经有提交状态的编号、以及结果表里
+`数据状态=废弃` 的编号都会被拦下报「不需要解套」。判废弃是终态，要补这一条得由用户明确
+决定：先清空那行的 `提交状态`（`drop` 只摘没建过单的行），再 `gsb_result.py drop` 摘掉
+它，然后按新题或重跑走。
+
+反过来也要注意：**想重跑的记录别先标 `数据状态=废弃`**。`abandoned` 在 flow / 看门狗那
+一侧算已交付，标上去就不再有欠账提示了；错过截止但想重跑的直接跑 `rescue`，它会先把
+结果表那行摘掉，再重跑单侧。
+
 **收工条件只有三个**（2026-10-02 起）：整批都建过单或落到终态、`--max-hours` 到顶、
 平台侧触发止损。**"连续几轮没进展"不再是退出理由**——凌晨那次就是 flow 02:56 因为没进展
 退出，而唯一会重启它的 agent 轮次 04:01 被 `idle timeout waiting for SSE` 掐断，整批空转
@@ -187,7 +196,7 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 | `qc_pending` | 平台还在质检 | 轮询 sync-status |
 | `qc_repairable` | 平台判可返修 | 人工改文案后 `repair` |
 | `qc_passed` | 平台通过 | 完成 |
-| `abandoned` | 不可返修或已废弃 | 停止重提，人工换题/重跑 |
+| `abandoned` | 不可返修或已废弃 | 终态：停止重提，不换题、不重新出题、不重跑；算已交付（看门狗不会因它拉 flow） |
 | `superseded` | 提示词、repo 或基准提交代际变化 | 不再使用旧证据 |
 | `skipped` | 代码理解等不占结果表的任务 | 跳过 |
 
@@ -201,7 +210,10 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 - Same 的独立复核：不再调网关模型，一律记「模型复核不可用」，由作者跑
   `confirm-same` 留痕才算过。
 - 平台可返修：`flow repair` 调用底层 `fix`，仍受平台账号锁和预览闸门约束。
-- 平台不可返修：`abandoned`，不发 PUT；需要换题或重新生产。
+- 平台不可返修：`abandoned`，不发 PUT。**平台上判废弃的是终态**（2026-10-02 甲方口径）：
+  不换题、不重新出提示词、不重跑模型、不重录屏，结果表留一行即可；看门狗与 flow 把它
+  算作已交付（`delivery_snapshot` 的 `discarded`），不会因此把整批重新跑一遍。真要补
+  这一条由用户明确决定：先清空那行的 `提交状态`，再 `gsb_result.py drop` 摘掉它。
 - flow 锁残留：`flow recover --execute` 只在 pid 确实死后删除锁，并清理残留容器。
 
 ## 恢复命令

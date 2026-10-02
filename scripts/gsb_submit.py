@@ -34,7 +34,8 @@ strict 的批量节拍（平台对建单有并发限流）：
 5. 整批提完再统一收口：等结论（--settle-timeout，默认 900 秒）→ 统一核查这一批
    （通过 / 可返修 / 不可返修 / 未出结论，写回 提交状态）→ 统一处理返修：
    可返修的自动走 fix，返修完再核查一遍；规则 A / C / P1 / P3 / T2 / T3 与已废弃的
-   不可返修，只报出来等人工。不想自动返修加 --no-repair，多轮返修用 --repair-rounds。
+   不可返修，只报出来（判废弃的是终态：不换题、不重新出提示词、不重跑模型）。
+   不想自动返修加 --no-repair，多轮返修用 --repair-rounds。
    只有这一批还没提完就退出来时，事后用 `audit` 再补一次核查与返修。
 
 待质检恢复只跟进已有记录，不再建单：
@@ -112,7 +113,8 @@ FIXABLE_STATUSES = {"PENDING_FIX", "REJECTED", "REJECT"}
 PASSED_STATUSES = {"QC_PASSED"}
 DISCARDED_STATUSES = {"DISCARDED", "CANCELLED", "QC_FAILED", "FAILED"}
 # 质检规则码与可返修性（平台前端文案，见 references/solo-qa-gsb-submit-api.md）。
-# 不可返修的规则自动 fix 没有意义：改哪几列都过不了，只能换题或重跑。
+# 不可返修的规则自动 fix 没有意义：改哪几列都过不了。平台上被判废弃（含规则 A 这种
+# 「题目与已有数据雷同」）的是终态——不换题、不重新出提示词、不重跑模型，只记下来。
 # 边界要挤掉下划线：qc_risk_flag 里的 MEMORY_CHEAT 不能被当成规则 C
 RULE_RE = re.compile(r"(?<![A-Za-z0-9_])(A|C|P[1-3]|G(?:1[0-2]|[1-9])|T[1-5])(?![0-9A-Za-z_])")
 UNFIXABLE_RULES = {"A", "C", "P1", "P2", "P3", "T2", "T3"}
@@ -1768,7 +1770,8 @@ def repair_rounds(api: Api, parent: Path, fields: list[dict], fingerprint: str,
                   queue_state: dict | None = None) -> tuple[list[dict], list[dict]]:
     """统一处理返修：可返修的走一遍 fix，返修完再核查一遍，还打回就再来一轮。
 
-    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）不试 fix，原样留给人处理。
+    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）不试 fix，原样留给人处理；
+    判废弃的是终态，不换题、不重新出提示词、不重跑模型。
     """
     rounds = max(0, int(getattr(args, "repair_rounds", 1) or 0))
     per_row_poll = bool(getattr(args, "poll", False)) and not getattr(args, "no_poll", False)
@@ -2100,7 +2103,8 @@ def _cmd_audit(args, account: str) -> None:
 
     整批提交完之后跑一次（`submit` 也会在末尾自动走同一套）：把平台结论收下来分成
     通过 / 可返修 / 不可返修 / 未出结论，可返修的统一走 fix，返修完再核查一遍；
-    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）只报出来等人工决定换题还是重跑。
+    不可返修的（规则 A / C / P1 / P3 / T2 / T3、已废弃）只报出来：判废弃的是终态，
+    不换题、不重新出提示词、不重跑模型（确实要补这一条时由用户明确决定）。
     默认 dry-run，加 --execute --confirm AUDIT 才写平台与本地 提交状态。
     """
     parent = Path(args.parent).expanduser().resolve()
@@ -2123,7 +2127,8 @@ def _cmd_audit(args, account: str) -> None:
         schema = form_schema(api)
         fields = schema.get("fields", [])
         fingerprint = schema.get("fingerprint")
-        # 返修只在未废弃的记录里走：废弃的是人已经判过要换的，不再动平台上的那份
+        # 返修只在未废弃的记录里走：判废弃的是终态（平台判废弃的记录不换题、不重新出
+        # 提示词、不重跑），不再动平台上的那份
         outcomes, history = repair_rounds(api, parent, fields, fingerprint, fixable_rows,
                                           report, args, account=account,
                                           queue_state=queue_state)
@@ -2143,7 +2148,10 @@ def _cmd_audit(args, account: str) -> None:
                   "还没提交": [item["编号"] for item in report["分类"]["还没提交"]],
                   "fix_command": (f"python3 scripts/gsb_submit.py fix --parent {parent} "
                                   f"--range {','.join(str(n) for n in repair_numbers)} "
-                                  "--execute --confirm FIX") if repair_numbers else ""})
+                                  "--execute --confirm FIX") if repair_numbers else "",
+                  "说明": "判废弃（不可返修 / DISCARDED / 已废弃）的是终态：不换题、"
+                          "不重新出提示词、不重跑模型，只在结果表里留一行；看门狗与 flow "
+                          "把它算作已交付，不会再因为它拉起生产"})
 
 
 def fix_one(api: Api, parent: Path, row: dict, fields: list[dict], fingerprint: str, *,

@@ -89,9 +89,32 @@ timestamp 的执行时间**取较晚的那个**（轨迹尾部 `last-prompt` / `
   `--qc-brake-holdoff-minutes`（默认 90）分钟的记录，就降级成预警、只放行临期那几条，
   其余照旧停手。截止窗口里「打回率高先别提」是错的：不提交是必废，提交还有机会。
 
-超时了的记录**不要提交**，标废弃重跑；重跑一对的代价是 40~70 分钟网关时间，比把废数据
-送进平台查重库便宜。夜间的常态节奏是：20:00 之后起的侧轨迹一定在 20:00 后封口，整批
-落到次日 14:00 窗口，次日上午写稿提交即可。
+还没建过单就超时的记录**不要提交**，直接按下面「重跑单侧解套」跑 `rescue`（它会自己
+把结果表那行摘掉，再重跑单侧）；重跑一对的代价是 40~70 分钟网关时间，比把废数据送进
+平台查重库便宜。**别只在表里把这类记录标成「废弃」**——那是终态标记，一标 flow 就把它
+算成交付，不再有欠账；要重跑就走 `rescue`。夜间的常态节奏是：20:00 之后起的侧轨迹一定
+在 20:00 后封口，整批落到次日 14:00 窗口，次日上午写稿提交即可。
+
+### 平台上被判废弃的：终态，不换题、不重新出题、不重跑（2026-10-02 甲方口径）
+
+**已经提交到平台、被平台判废弃的记录（`不可返修` / `DISCARDED` / `已废弃`，含规则 A
+「题目与已有数据雷同」）到此为止**：结果表那行留着（`数据状态` 写「废弃」，`提交状态`
+由 `sync-status` / `audit` 回写成「已提交 #id（已废弃）」），
+**不换题、不重新出提示词、不重跑模型、不重录屏、不重写理由**。跑一遍既改不了平台那份
+结论，还会把这条从「一条作废」拖成「反复生产」，白烧 40~70 分钟网关时间。
+
+- **flow / 看门狗都把它算成已交付**：`derive_phase` 见 `数据状态=废弃` 或提交状态里带
+  「已废弃 / 不可返修 / DISCARDED」就归 `abandoned`，`delivery_snapshot` 计入
+  `delivered`（输出里另有一份 `discarded` 名单）。看门狗只在「还有未交付 + flow 不在跑」
+  时动手，**不会因为一条被判废弃就重新出提示词再跑一遍**。
+- **`rescue` 不碰它**：`gsb_flow.py rescue` 对平台上已经有单的编号、以及结果表里已标
+  废弃的编号一律拦下，报「不需要解套」。
+- **真要补这一条**：由用户明确决定——先把该行的 `提交状态` 清空（`drop` 只摘没建过单的
+  行），再 `gsb_result.py drop` 摘掉它或在 Excel 里直接删掉那一行，然后按新题或重跑走；
+  平台上那条已废弃的记录本身不会消失。skill 默认不做这件事。
+
+`数据状态=废弃` 是终态标记，一标就不再算欠账。**想重跑的记录不要先标废弃**——直接跑
+`rescue`（它自己会摘行），标完再想重跑就得先手工把行摘回来。
 
 ### 已经错过截止的：重跑单侧解套
 
@@ -121,7 +144,8 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 跑完它会报新的产出时间与截止，并列出下一步：按这一侧的新轨迹重写理由与这一侧的完整性
 描述，然后让 flow 正常推进（`gsb_flow.py resume`，或者等正在跑的 flow 下一轮）——复核、
 落表、按新截止提交都由 flow 接手。护栏：平台上已经建过单的编号不碰（那边已经有单）、
-两侧没都推上去的不碰、还没过截止的默认不碰（要提前解套加 `--force`）、现在跑还是落在
+结果表里已标废弃的编号不碰（判废弃是终态，不重跑不重出题）、两侧没都推上去的不碰、
+还没过截止的默认不碰（要提前解套加 `--force`）、现在跑还是落在
 同一个当日窗口且来不及的默认拦下（给 `--wait-until-cutoff` 或 `--allow-tight-deadline`）。
 
 ## 边界
@@ -129,6 +153,10 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 - **代码理解类任务跳过**：不建容器、不跑、不录屏、不占结果表行，只在提示词工作簿的状态列留痕。
 - **只跑首轮**：没有模型修复轮，不生成修复提示词，不存在第二轮。平台质检判为
   `可返修` 时改的是结果表里的证据与说明，不是重新跑模型。
+- **平台上被判废弃的记录是终态**（2026-10-02）：不换题、不重新出提示词、不重跑模型、
+  不重录屏、不重写理由；结果表留一行（`数据状态=废弃` + `提交状态=…（已废弃）`），
+  flow / 看门狗把它算作已交付，不会因为它再拉起生产。要补这一条由用户明确决定，
+  先清空那行的 `提交状态`（`drop` 只摘没建过单的行）再 `gsb_result.py drop` 摘掉它。
 - **没有任何代码变更的轮次不算有效数据**：重置工作区后重跑，同一侧最多 3 次，超过按异常报给用户。
 - **产物快照必须推得上去**：push 之前预检、push 之后回读比对远端 SHA，失败就重试并报错。
 - 结果表先落本地 Excel，轨迹与录屏先填本地绝对路径；提交时才把这两个文件传到平台换成平台链接。
@@ -332,7 +360,10 @@ python3 scripts/gsb_runner.py pipeline --parent "$PARENT" --range 1-21 \
 `runs/B/state.json` 的 `model` 字段。结果表和平台提交读取这一侧的实际模型，不按新默认值
 追溯覆盖历史数据；旧任务当时两侧都用 `auto_model/urm`，就继续按两侧同模型提交。
 
-调度器按编号升序开展任务，不再按任务类型把长任务提前；A、B 两个录屏 worker
+调度器**配对推进**（2026-10-02 起）：同一条数据的 A/B 一起起跑、一起落地，先把这条
+数据送进录屏/事实卡/提交流水线，再往下开新题；同一档里按编号升序，重试的侧不插队
+（保持"失败侧排队尾"）。取谁起跑不再依赖队列数组次序，20:00 后的补平也不再抢某一侧，
+所以不会再出现"5 个在跑的侧分属 5 道题、一条都攒不齐"。A、B 两个录屏 worker
 并行处理各自侧，同一侧仍然串行，不会抢端口。网关连续重试时保持当前 Claude 进程
 等待恢复，不再销毁容器后从头跑。
 
@@ -475,6 +506,7 @@ python3 scripts/gsb_flow.py recover --parent "$PARENT" --execute
 3. **automation 只负责"写稿"这一件事。** 起跑后注册一条 heartbeat automation（15~20 分钟
    一次），prompt 里只放这件事：跑 `gsb_watchdog.py run --parent "$PARENT" --once
    --execute --confirm WATCHDOG`；输出里 `等作者` 非空就把那几条的理由与完整性描述写掉，
+   **输出里 `废弃` 非空只说明那几条已经判废、算交付完成，不要去重新出题或重跑**，
    `action=done` 说明整批交付完成、把这条 automation 停掉（automation 不会自己消失），
    其余情况保持安静不要刷屏。机器那一侧的兜底已经由常驻看门狗负责，automation 断一整晚
    也不会让整批停摆。
@@ -749,7 +781,9 @@ python3 scripts/gsb_submit.py watch --parent "$PARENT" --interval 300 --execute
    3. **统一处理返修**：`可返修` 的当场统一走一遍 `fix`（返修完再核查一遍，还打回就按
       `--repair-rounds` 再来一轮，默认 1 轮）；不能用 `--no-repair` 关掉。
       `不可返修` 的（规则 A / C / P1 / P3 / T2 / T3、平台已废弃、本地标了废弃）**不试 fix**，
-      在报告里列出来等人工决定换题还是重跑——改哪几列都过不了。
+      在报告里列出来即可——改哪几列都过不了；其中**平台已判废弃的是终态**，不换题、
+      不重新出提示词、不重跑（见上面「平台上被判废弃的」一节）。要补这一条得先清空
+      该行 `提交状态` 再 `drop` 摘掉它。
    4. 报告里还会给出可直接执行的 `fix --range <编号,...>` 命令，用于人工改完本地内容后重提。
 
 账号级提交锁保证同一个平台账号同一时间只有一个调度器。几个常用调整项：
@@ -829,7 +863,8 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 两侧都落地才推 | `gsb_runner.py` flush | 单侧跑完只落本地提交（状态 `ready`），等对侧也落地才一次推两侧；远端是同仓库公开分支、容器能匿名访问，先推会让还在跑的那侧读到对面答案。对侧已废掉时用 `push --execute --confirm PUSH` 显式放行 |
 | 产物体积 | `gsb_runner.py` push | 排除依赖/工具目录与压缩包后，暂存变更超过 200 个文件或 50 MB 判 `too_large`，不提交不推送，报出来重跑 |
 | 父提交校验 | `gsb_runner.py` push、`gsb_result.py validate` | 产物快照的父提交必须等于初始环境快照，本地仓库能核就核 |
-| 并发与预算 | `gsb_runner.py run` | claude 容器整机默认 5，两侧同模型后不再按侧拆额度；账号级实测硬上限 6，整机保留 1 路余量。任务按编号升序起跑。两侧同一个模型时，模型组 TPM/504 与账号级 `max_parallel_requests` 都按整机降档（`SIDES_SHARE_MODEL`，不再只压撞上的那一侧），稳定后整机恢复；只有两侧真用不同模型时才保留「只降对应侧」。限流连续重试进入 `gateway_wait`，释放本地模型槽位但保留当前 Claude 进程、容器和现场；探活连续通过后重新申请槽位继续观察，不从头重跑；单次等待最多 30 分钟、单次尝试累计最多 45 分钟，等待不计入模型执行预算；有效模型尝试最多 3 次。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；单侧 75 分钟、整批 7 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判真实卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra` |
+| 配对推进（同一条数据的 A/B 一起跑） | `gsb_runner.py run_batch` 的 `unit_priority` | 起谁不按队列数组次序，按「配对优先 + 少重试优先 + 编号升序 + A 在 B 前」现算：某道题已有一侧在跑/落地时，它的另一侧排在新题前面。第一条数据在 `max(A,B)` 的时间就凑齐两侧进下游，不用等整批；晚间避让后的补平由这条规则天然完成，不再抢某一侧。2026-10-02 前是 `queue.rotate()` 扫队列 + 20:00 后优先挑某侧，实测把同一道题的 A/B 拆散（ft10054 五个在跑的侧分属五道题、0 对完整数据） |
+| 并发与预算 | `gsb_runner.py run` | claude 容器整机默认 5，两侧同模型后不再按侧拆额度；账号级实测硬上限 6，整机保留 1 路余量。任务按上面的配对优先级起跑（同档按编号升序）。两侧同一个模型时，模型组 TPM/504 与账号级 `max_parallel_requests` 都按整机降档（`SIDES_SHARE_MODEL`，不再只压撞上的那一侧），稳定后整机恢复；只有两侧真用不同模型时才保留「只降对应侧」。限流连续重试进入 `gateway_wait`，释放本地模型槽位但保留当前 Claude 进程、容器和现场；探活连续通过后重新申请槽位继续观察，不从头重跑；单次等待最多 30 分钟、单次尝试累计最多 45 分钟，等待不计入模型执行预算；有效模型尝试最多 3 次。实测容量见 [references/run-and-retry.md](references/run-and-retry.md)；单侧 75 分钟、整批 7 小时、一轮 60 分钟（重试同额）、空闲 8 分钟判真实卡住；超时转 `deferred` 用 `resume` 补；放大默认预算会打警告。撞满一轮上限时若这一侧还在出进展（空闲 ≤180 秒）给一次 15 分钟宽限再等；掐掉残留后等 8 秒重读一次流，出现网关现场就把 `model` 归类修正成 `throttle`/`infra` |
 | 限流 / 网关压力降并发 | `gsb_runner.py run` | 网关 429 / `max_parallel_requests` / TPM 打满，**以及网关自己吐的 5xx**（`"error_status":5xx`、502/503/504）都判 `throttle`：整机并发降一档后按档位放大退避重排，不冻整批、不算模型失败；**同一波抖动 `DOWNGRADE_DEDUP_SECONDS`（120 秒）内只扣一档**，5xx / unknown / infra 这类证据最多降到 `AUTO_SOFT_FLOOR`（**3**，2026-09-30 从 2 抬高：实测并发 3/4/5 的成功率是 57%/53%/55%、每小时重试 17.6/17.0/21.5，降并发既没提高成功率也没减轻网关压力，只是少跑一路），只有 `max_parallel_requests` / rate limit / TPM / 探针直接报限流才允许降到 1。档位落在整机共享的 `~/.codex/cc-gsb-create/runtime/gateway-pressure-*.json`，项目目录下镜像一份供 `status` 看。**爬回来有三条通道**（2026-09-30 二次调整）：① 稳定窗口（`AUTO_RAMP_STABLE_SECONDS` 300 秒）里成功 1 个侧；② 降档期每 5 分钟一次真实生成健康探针，连续 3 次通过 +1（探针失败只清计数、不降档）；③ 降档满 20 分钟**冲顶试探**——直接送回满档跑 5 分钟观察窗，窗内撞限流退回试探前档位且不叠加进生产降档，失败后退避 40 分钟再试。三条都受 `AUTO_RAMP_COOLDOWN_SECONDS`（300 秒）约束；网关自己的 5xx 只降档、不清稳定窗口与成功计数，只有并发类限流才清零；网关从断连恢复后不再顺手降一档 |
 | 卡住判定只看进展 | `gsb_runner.py wait_side` | `api_retry` 预算按「距上次落地动作之后的连续重试」算；只要还在出 assistant/tool_use/result 就不熔断。**越过 8 分钟卡住阈值时，只要网关还在重试就不掐**（2026-09-30 定）：保护窗从 180 秒抬到 `GATEWAY_SIGNAL_GRACE_SECONDS`（900 秒），并按「最近一次重试间隔 × 3」跟着退避节奏放宽，封顶 1 小时；只有「既没有重试/限流信号、也没有任何输出」才判真卡住。依据：wx10005 有 15 轮被判卡住掐掉，全部处于重试中，被杀那一刻 `last_retry_age` 恰好 180.1/180.2 秒；13 个被掐的侧里 7 个下次重跑就成功，等于每次白扔 17~39 分钟。被保护时日志每 5 分钟打一条「已超卡住阈值…继续等它自己恢复」，可用来核对救回了多少次 |
 | 网关不可用 | `gsb_runner.py run` | 真·断网（TLS / DNS / 连接被拒 / 401）才暂停开新轮：先降一档并发，探活 45 秒一次、**发一次真实生成**、连续 2 次通过才算恢复且恢复时再降一档，最多冻 10 分钟；到点继续排队，不把剩下的侧一次性 `deferred` |
@@ -883,15 +918,15 @@ python3 scripts/gsb_result.py profile --parent "$PARENT" --detect --execute
 | 滚动模式即时提交 | `gsb_flow.py run --auto-submit` | 默认 `--submit-policy immediate`：一条数据本地闸门全过就立刻建单，不看账号窗口容量、不等前一批出结论（平台会拒收产出很久才提交的数据）。`--submit-window` / `--probe-count` 只在 `--submit-policy windowed` 下生效，单独传这两个参数不再把整批切回慢口径 |
 | 提交时效 G15 | `gsb_common.py` 的 `trace_end_time` / `production_time` / `submit_deadline`，`gsb_flow.py`、`gsb_submit.py preview/submit` | 产出时间取 A / B 两侧轨迹较晚的收尾时间（尾部无时间戳的记录不算）：20:00 前产出当天 20:00 前必须提交，20:00 及以后顺延次日 14:00，超时直接废弃、不可返修（2026-10-01 实测 69 条判词 0 反例）。提交队列按最早截止优先；**已超截止的默认拦下不提交**（`--allow-late-submit` 才放行），`--deadline-buffer-minutes`（默认 15）控制临期提示 |
 | 晚间收尾避让 | `gsb_runner.py run/pipeline` | `--evening-guard` 默认开：预计落在 `[截止-75 分钟, 截止)` 收尾的侧压到截止之后再起（**只压这一对里较晚起跑的那一侧**，对侧照跑），让整条落到次日 14:00 窗口；两侧都没起跑时放 `--evening-hold-side` 先跑，只剩一侧时压的就是它。`--evening-cutoff` / `--evening-margin-minutes` / `--evening-estimate-minutes` 可调，`--no-evening-guard` 关掉 |
-| 过截止后补平 | `gsb_runner.py run/pipeline` | `--evening-catchup` 默认开：过了当日截止以后，谁的侧数（已落地 + 在跑）少就优先起谁——**A 收一个就补一个落下的 B**，已经跑上的 A 照常跑完，两侧持平再恢复 A/B 同步推进；挑不到落后那一侧就按原顺序起，不空转槽位。`--no-evening-catchup` 关掉，心跳 `catch_up` 可见 |
+| 过截止后补平 | `gsb_runner.py run/pipeline` | `--evening-catchup` 默认开：过了当日截止以后，原来被压住的那一侧按**配对优先级**先补——**A 收一个就补一个落下的 B**（同一道题的另一侧），已经跑上的 A 照常跑完，不再抢某一侧插队；`--no-evening-catchup` 只关播报，配对行为不变。心跳 `catch_up` 可见此刻哪一侧落后 |
 | 即时提交止损给临期让路 | `gsb_flow.py _qc_brake` | 终态打回过半本该停手，但这批里有离截止只剩 `--qc-brake-holdoff-minutes`（默认 90）分钟的记录时降级成预警、只放行临期那几条并写 `qc_brake_holdoff` 留痕：截止窗口里不提交是必废，提交还有机会 |
-| 错过截止以后重跑单侧解套 | `gsb_flow.py rescue`、`gsb_runner.py --side`、`gsb_result.py drop` | 截止只看较晚那一侧，**只重跑一侧**就能把产出时间挪进下一个窗口（20:00 后重跑 → 次日 14:00）。`rescue` 先归档旧理由与完整性描述（`.prev-<时间戳>`）、删复核文件、摘掉结果表那行，再 `--rerun --side` 重跑这一侧并重录屏/重验收/重出事实卡；平台上已有单、两侧未齐、还没过截止（`--force` 可越过）、现在跑仍在同一当日窗口且来不及（`--wait-until-cutoff` / `--allow-tight-deadline`）都会被拦下 |
-| 交付完才收工 | `gsb_flow.py run_flow` | 收工条件只有三个：整批都建过单/落到终态（写 `stop.json: 全部交付完成`）、`--max-hours` 到顶、平台侧触发止损。**"连续几轮没进展"不再是退出理由**：只剩 `blocked_author` 时 flow 保持在线，按 `--idle-poll-seconds`（默认 300 秒）放慢轮询，并把 `未交付` / `等作者` / 下一步写进 `runs/flow/waiting.json`；producer 死了会补起（`--producer-revives`，默认 3）。老口径要显式加 `--idle-exit-cycles N` |
-| 看门狗兜底（自动挂） | `gsb_flow.py cmd_run`、`gsb_watchdog.py` | `gsb_flow.py run/resume --execute` 拿到锁后自动 detach 一个常驻看门狗（`--watchdog-interval` 默认 600 秒，`--watchdog-max-hours` 默认 max(72, flow 的 --max-hours × 2)，`--no-auto-watchdog` 关掉）；已有活着的看门狗或存在 `runs/flow/watchdog.pause` 时跳过，不重复挂。看门狗本身：还有没交付的数据、flow 不在跑（锁里的 pid 已死或没有锁）时，按 `runs/flow/flow-args.json` 记的原命令行把 flow 拉起来，复活次数与命令写 `runs/flow/watchdog.json`、流水写 `runs/flow/watchdog.log`；只在「flow 不在跑 + 还有未交付」时动手，默认 `--max-revives 50` / `--cooldown-seconds 60`；flow 活着但 `--stale-minutes`（默认 45）没有活动只报 `flow-stalled`，加 `--restart-stalled` 才收掉旧进程；**整批交付完（或到自己的 --max-hours）它自己退出**。默认 dry-run，写操作要 `--execute --confirm WATCHDOG`；彻底停一批用 `gsb_watchdog.py pause/resume` |
+| 错过截止以后重跑单侧解套 | `gsb_flow.py rescue`、`gsb_runner.py --side`、`gsb_result.py drop` | 截止只看较晚那一侧，**只重跑一侧**就能把产出时间挪进下一个窗口（20:00 后重跑 → 次日 14:00）。`rescue` 先归档旧理由与完整性描述（`.prev-<时间戳>`）、删复核文件、摘掉结果表那行，再 `--rerun --side` 重跑这一侧并重录屏/重验收/重出事实卡；平台上已有单、结果表已标废弃（判废弃是终态，不重跑不重出题）、两侧未齐、还没过截止（`--force` 可越过）、现在跑仍在同一当日窗口且来不及（`--wait-until-cutoff` / `--allow-tight-deadline`）都会被拦下 |
+| 交付完才收工 | `gsb_flow.py run_flow` | 收工条件只有三个：整批都建过单/落到终态（写 `stop.json: 全部交付完成`）、`--max-hours` 到顶、平台侧触发止损。**"连续几轮没进展"不再是退出理由**：只剩 `blocked_author` 时 flow 保持在线，按 `--idle-poll-seconds`（默认 300 秒）放慢轮询，并把 `未交付` / `等作者` / 下一步写进 `runs/flow/waiting.json`；producer 死了会补起（`--producer-revives`，默认 3）。老口径要显式加 `--idle-exit-cycles N`。**被判废弃的记录是终态，算「已交付」**（`derive_phase` → `abandoned`），不换题、不重新出提示词、不重跑 |
+| 看门狗兜底（自动挂） | `gsb_flow.py cmd_run`、`gsb_watchdog.py` | `gsb_flow.py run/resume --execute` 拿到锁后自动 detach 一个常驻看门狗（`--watchdog-interval` 默认 600 秒，`--watchdog-max-hours` 默认 max(72, flow 的 --max-hours × 2)，`--no-auto-watchdog` 关掉）；已有活着的看门狗或存在 `runs/flow/watchdog.pause` 时跳过，不重复挂。看门狗本身：还有没交付的数据、flow 不在跑（锁里的 pid 已死或没有锁）时，按 `runs/flow/flow-args.json` 记的原命令行把 flow 拉起来，复活次数与命令写 `runs/flow/watchdog.json`、流水写 `runs/flow/watchdog.log`；只在「flow 不在跑 + 还有未交付」时动手，默认 `--max-revives 50` / `--cooldown-seconds 60`；flow 活着但 `--stale-minutes`（默认 45）没有活动只报 `flow-stalled`，加 `--restart-stalled` 才收掉旧进程；**整批交付完（或到自己的 --max-hours）它自己退出**。默认 dry-run，写操作要 `--execute --confirm WATCHDOG`；彻底停一批用 `gsb_watchdog.py pause/resume`。**平台上判废弃的记录在 `未交付` 之外**（输出里的 `废弃` 字段），看门狗不会因为它们重新出题重跑 |
 | 即时提交止损 | `gsb_flow.py _qc_brake` | 即时提交只看平台真结论止损：终态样本攒到 `--qc-brake-min-settled`（默认 10）条后，打回达到一半就停止滚动并在日志里报出来；它不会因为“还在质检”把后面的数据压住，要关加 `--no-qc-brake` |
 | 账号级 QC 背压 | `gsb_submit.py submit/fix/audit` | 同一账号只允许一个写平台调度器；按全账号在途质检和滚动时间窗暂停建单，默认最多 5 条在途、300 秒最多 10 条；达到上限后降到 2 条以内才继续。探路未离开质检、单条 600 秒无变化或待质检超过 1800 秒都停止新增并报平台 ID |
 | 批量质检止损 | `gsb_submit.py submit` | 探路后首批固定只提 10 条，等这 10 条出结论；打回 6 条及以上，或超时仍没有全部出结论，立即停止并输出 `质检预警`。只允许“全部出结论且打回不超过 5 条”继续；后续每 10 条仍按超过 50% 停止 |
-| 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，列出来等人工换题或重跑 |
+| 提交后归口 | `gsb_submit.py audit`、`submit` 收口 | 整批提完统一核查：按平台规则码分成 `通过` / `可返修` / `不可返修` / `未出结论` 并回写 `提交状态`；`可返修` 的统一走 `fix` 并复查，`不可返修`（A / C / P1 / P3 / T2 / T3、平台废弃、本地废弃）一个 PUT 都不发，只列出来——其中平台上判废弃的是终态，不换题、不重新出提示词、不重跑（要补由用户明确决定：先清空该行 `提交状态` 再 `gsb_result.py drop` 摘掉它） |
 | 冻结 | `gsb_recorder.py run`、`gsb_reason.py check`、`gsb_result.py validate` | 结果表里有提交状态的记录不再自动重录、重写、要求重跑事实卡；要改先清提交状态或显式 `--force` |
 
 理由与备注的写作口径、口吻闸门与批级查重见

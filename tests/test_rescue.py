@@ -210,6 +210,67 @@ def test_rescue_dry_run_skips_submitted_and_unfinished(tmp_path, capsys):
     assert "已经有单" in reasons[2]
 
 
+def test_rescue_skips_platform_discarded_records(tmp_path, capsys):
+    """平台上判废弃（结果表标了废弃）的记录不重跑、不重新出题，rescue 直接拦下。"""
+    import argparse
+    import openpyxl
+
+    project = _make_project(tmp_path, ["t1"])
+    _write_trace(project, "t1", "A", [_stamp("13:00")])
+    _write_trace(project, "t1", "B", [_stamp("13:20")])
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.RESULT_SHEET
+    ws.append(["编号", "子文件夹名称", "提交状态", "数据状态"])
+    ws.append([1, "t1", "已提交 #100（已废弃）", "废弃"])
+    wb.save(project / C.RESULT_NAME)
+    args = argparse.Namespace(parent=str(project), range="1", execute=False,
+                              side="auto", parallel=3, estimate_minutes=30,
+                              min_runway_minutes=90, evening_cutoff="20:00",
+                              wait_until_cutoff=False, max_wait_minutes=240,
+                              allow_tight_deadline=True, force=False, confirm="")
+
+    F.cmd_rescue(args)
+
+    payload = _payload(capsys)
+    assert payload["计划"] == []
+    assert "已经有单" in payload["跳过"][0]["原因"]
+
+
+def test_rescue_skips_locally_discarded_even_without_submit_status(tmp_path, capsys):
+    """只标了「数据状态=废弃」、平台状态还没回写的，也不重跑。"""
+    import argparse
+
+    project = _make_project(tmp_path, ["t1"])
+    _write_trace(project, "t1", "A", [_stamp("13:00")])
+    _write_trace(project, "t1", "B", [_stamp("13:20")])
+    C.write_json(project / "t1" / "runs" / "A" / "state.json", {"status": "pushed"})
+    C.write_json(project / "t1" / "runs" / "B" / "state.json", {"status": "pushed"})
+    _write_discarded(project, "t1")
+    args = argparse.Namespace(parent=str(project), range="1", execute=False,
+                              side="auto", parallel=3, estimate_minutes=30,
+                              min_runway_minutes=90, evening_cutoff="20:00",
+                              wait_until_cutoff=False, max_wait_minutes=240,
+                              allow_tight_deadline=True, force=True, confirm="")
+
+    F.cmd_rescue(args)
+
+    payload = _payload(capsys)
+    assert payload["计划"] == []
+    assert "已标废弃" in payload["跳过"][0]["原因"]
+
+
+def _write_discarded(project: Path, folder: str, *, number: int = 1) -> None:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = C.RESULT_SHEET
+    ws.append(["编号", "子文件夹名称", "提交状态", "数据状态"])
+    ws.append([number, folder, "", "废弃"])
+    wb.save(project / C.RESULT_NAME)
+
+
 def test_rescue_execute_orchestrates_without_running_models(tmp_path, capsys, monkeypatch):
     """跑一遍完整编排（重跑与事实卡用假命令顶掉）：归档、摘行、留痕都要到位。"""
     import argparse

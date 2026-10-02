@@ -2879,6 +2879,13 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                 if state.get("status") in ("pushed", "ready"):
                     landed[batch_side] = landed.get(batch_side, 0) + 1
     catchup_side = ""
+    # 已经落地（pushed/ready）或在跑的侧。配对调度靠它判断"这道题的另一侧是不是已经有着落"：
+    # 有一侧在跑/落地的题，另一侧排在新题前面先起，让这条数据尽快凑齐两侧。
+    active_keys: set[str] = {unit_key(task, side)
+                             for task in tasks_by_folder.values()
+                             for side in C.SIDES
+                             if load_side_state(parent, task["子文件夹名称"],
+                                                side).get("status") in ("pushed", "ready")}
     metrics = {
         "model_attempts": 0,
         "model_failures": 0,
@@ -2919,12 +2926,17 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
         """重排到队尾，带一点抖动，避免整个批次同一秒再撞网关。
 
         `scale` 给网关压力用：档位越深退避越久（退避本身就是降压力的一部分）。
+        取队列的顺序不再靠数组次序，而是 `unit_priority` 现算——所以这里 append 到队尾
+        只是把"这一侧暂时没在跑"记下来，不会把同一条数据的 A/B 拆开。
         """
         delay = float(uuid.uuid4().int % 1000) / 1000.0
         delay = REQUEUE_JITTER_SECONDS[0] + delay * (REQUEUE_JITTER_SECONDS[1]
                                                      - REQUEUE_JITTER_SECONDS[0])
         delay *= max(1.0, float(scale))
         queue.append((task, side, attempt, mode, time.time() + delay))
+        if mode != "push":
+            # 只推不跑的重排里这一侧仍然是"已落地"，配对判断不该把它算掉
+            active_keys.discard(unit_key(task, side))
 
     def state_snapshot() -> dict:
         return {
@@ -2948,6 +2960,7 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
     def defer(task: dict, side: str, reason: str) -> None:
         key = unit_key(task, side)
         deferred[key] = reason
+        active_keys.discard(key)
         C.kill_side_claude(C.container_name(task["子文件夹名称"], side))
         save_side_state(parent, task["子文件夹名称"], side,
                         {"status": "deferred", "reason": reason, "deferred_at": C.now_iso()})
@@ -3108,8 +3121,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     break
                 if pause["active"]:
                     break
-                # 过截止后的补平：落后那一侧（默认就是被晚间避让压下来的 B）先挑，
-                # 挑不到再按原来的顺序走——不空转槽位，也不会一直让 A 跑在前面。
+                # 过截止后的补平只做播报：真正决定起谁的是下面的配对优先级——哪道题还有
+                # 一侧没跑完，就把另一侧排在新题前面，天然把落后的那一侧补上来。
                 running_by_side = {side: 0 for side in C.SIDES}
                 for info in running.values():
                     running_by_side[info["side"]] = running_by_side.get(info["side"], 0) + 1
@@ -3120,38 +3133,52 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     catchup_side = want_side
                     if want_side:
                         print(f"[catchup] 过 {getattr(args, 'evening_cutoff', EVENING_CUTOFF)} 后"
-                              f"先补 {want_side} 侧（已落地+在跑 A={committed['A']} "
-                              f"B={committed['B']}），持平前不再新起对侧", flush=True)
+                              f" {want_side} 侧落后（已落地+在跑 A={committed['A']} "
+                              f"B={committed['B']}）：按配对优先级先把只差一侧的题凑齐，"
+                              "落下的那一侧自然补上", flush=True)
                     elif len(batch_sides) > 1:
                         print(f"[catchup] 两侧已经持平（A={committed['A']} B={committed['B']}），"
-                              f"恢复 A/B 同步推进", flush=True)
+                              f"按配对优先级继续成对推进", flush=True)
 
-                def take_side(prefer: str = "") -> tuple | None:
-                    """在队列里找第一个能起跑的项；`prefer` 只找指定侧，找不到就返回 None。"""
-                    blocked: set[str] = set()
-                    for _ in range(len(queue)):
-                        head = queue[0]
-                        if head[4] > time.time():
-                            queue.rotate(-1)
-                            continue
-                        if prefer and head[1] != prefer:
-                            queue.rotate(-1)
-                            continue
-                        head_side = head[1]
-                        if head[3] == "run" and (
-                                head_side in blocked
-                                or time.time() < side_retry_after[head_side]
-                                or claude_slots.side_in_use(head_side)
-                                >= pressure_side_limit(head_side)):
-                            blocked.add(head_side)
-                            queue.rotate(-1)
-                            continue
-                        return queue.popleft()
-                    return None
+                def unit_priority(item: tuple) -> tuple:
+                    """起跑优先级：先把只差一侧的题凑齐，再按编号升序，最后 A 在 B 前。
 
-                picked = take_side(catchup_side) if catchup_side else None
-                if picked is None:
-                    picked = take_side()
+                    2026-10-02：以前靠 `queue.rotate()` 跳过不能起跑的项，20:00 后的补平
+                    还会优先挑某一侧，队列顺序被反复打乱——现场 ft10054 出现过 5 个在跑的
+                    侧分属 5 道题（t7 的 B 已经第 2 轮、A 还没起跑），一条数据都攒不齐，
+                    流水线要等所有题都跑完才出第一条。现在改成"配对优先"：某道题已经有一侧
+                    在跑或落地（`active_keys`）时，它的另一侧排在新题前面；同一档里编号小的
+                    先起，短退避重试不插队（attempt 小的先起，保留"失败侧排队尾"的语义）。
+                    """
+                    task, side = item[0], item[1]
+                    peer = C.SIDES[1] if side == C.SIDES[0] else C.SIDES[0]
+                    paired = 0 if unit_key(task, peer) in active_keys else 1
+                    return (paired, int(item[2]), task_number_sort_key(task),
+                            C.SIDES.index(side) if side in C.SIDES else len(C.SIDES))
+
+                def take_side() -> tuple | None:
+                    """挑现在能起跑、且最该起的一项；只读不重排队列顺序。"""
+                    now = time.time()
+                    best_index, best_key = None, None
+                    for index, head in enumerate(queue):
+                        if head[4] > now:
+                            continue
+                        if head[3] == "run":
+                            head_side = head[1]
+                            if (now < side_retry_after[head_side]
+                                    or claude_slots.side_in_use(head_side)
+                                    >= pressure_side_limit(head_side)):
+                                continue
+                        key = unit_priority(head)
+                        if best_key is None or key < best_key:
+                            best_index, best_key = index, key
+                    if best_index is None:
+                        return None
+                    picked = queue[best_index]
+                    del queue[best_index]
+                    return picked
+
+                picked = take_side()
                 if picked is None:
                     # 队列里全是还没到退避时间、或者 A/B 分侧额度都占满的侧。
                     # 不要在这里硬转圈，等已有任务释放槽位。
@@ -3202,7 +3229,6 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                         machine_limit=pressure_machine_limit(),
                     )
                     if status == "side_full":
-                        blocked_sides.add(side)
                         side_retry_after[side] = time.time() + 1
                         queue.append(picked)
                         continue
@@ -3218,6 +3244,8 @@ def run_batch(parent: Path, units: list[tuple[dict, str]], args, *, post: bool,
                     if mode == "run":
                         claude_slots.release(side)
                     raise
+                # 记成"这一侧已经在推进"：它的对侧从此按配对优先级排在新题前面。
+                active_keys.add(key)
                 running[future] = {"task": task, "side": side, "attempt": attempt,
                                    "mode": mode, "key": key}
 

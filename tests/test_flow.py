@@ -47,16 +47,30 @@ def _write_status(project: Path, folder: str, status: str, *, number: int = 1) -
 
 
 def _write_statuses(project: Path, rows: list[tuple[int, str, str]]) -> None:
+    _write_result(project, [{"编号": number, "子文件夹名称": folder, "提交状态": status}
+                            for number, folder, status in rows])
+
+
+def _write_result(project: Path, rows: list[dict]) -> None:
+    """写结果表的这几列（编号 / 子文件夹名称 / 提交状态 / 数据状态）。"""
     import openpyxl
 
     path = project / C.RESULT_NAME
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = C.RESULT_SHEET
-    ws.append(["编号", "子文件夹名称", "提交状态"])
-    for number, folder, status in rows:
-        ws.append([number, folder, status])
+    ws.append(["编号", "子文件夹名称", "提交状态", "数据状态"])
+    for row in rows:
+        ws.append([row.get("编号"), row.get("子文件夹名称"),
+                   row.get("提交状态", ""), row.get("数据状态", "有效")])
     wb.save(path)
+
+
+def _write_discarded(project: Path, folder: str, *, number: int = 1,
+                     submitted: str = "") -> None:
+    """写一条「数据状态=废弃」的记录；`提交状态` 留空模拟平台还没回写。"""
+    _write_result(project, [{"编号": number, "子文件夹名称": folder,
+                             "数据状态": "废弃", "提交状态": submitted}])
 
 
 def _clean_evidence(monkeypatch) -> None:
@@ -163,6 +177,47 @@ def test_cleared_submission_status_can_leave_terminal_phase(
     assert F.derive_phase(project, task, {"phase": "qc_passed"}) == "ready_submit"
     _write_status(project, "001-flow", "已提交 #1（通过）")
     assert F.derive_phase(project, task, {"phase": "qc_passed"}) == "qc_passed"
+
+
+def test_platform_discard_is_terminal_and_counts_as_delivered(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """平台判废弃的记录不再重出题、不重跑，且算已交付（看门狗不因它拉 flow）。"""
+    project = _make_project(tmp_path, ["001-flow", "002-flow"])
+    _clean_evidence(monkeypatch)
+    # 001 平台已判废弃、提交状态回写；002 只标了废弃、平台状态还没回写
+    _write_result(project, [
+        {"编号": 1, "子文件夹名称": "001-flow", "数据状态": "废弃",
+         "提交状态": "已提交 #9（已废弃）"},
+        {"编号": 2, "子文件夹名称": "002-flow", "数据状态": "废弃", "提交状态": ""},
+    ])
+
+    first = C.select_tasks(project, [1])[0]
+    second = C.select_tasks(project, [2])[0]
+    assert F.derive_phase(project, first) == "abandoned"
+    assert F.derive_phase(project, second) == "abandoned"
+
+    plan = F.plan_actions(project, execute=True)
+    snapshot = F.delivery_snapshot(project, plan=plan)
+    assert snapshot["discarded"] == [1, 2]
+    assert snapshot["outstanding"] == []
+    assert snapshot["done"] is True
+
+
+def test_discarded_record_is_not_scheduled_for_production(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """标了废弃的记录即使一侧状态还是 running，也不该被排进生产/证据队列。"""
+    project = _make_project(tmp_path, ["001-flow"])
+    _clean_evidence(monkeypatch)
+    C.write_json(project / "001-flow" / "runs" / "A" / "state.json", {"status": "running"})
+    _write_discarded(project, "001-flow")
+
+    plan = F.plan_actions(project, execute=True)
+
+    assert plan["actions"]["production"] == []
+    assert plan["actions"]["ready_submit"] == []
+    assert plan["actions"]["abandoned"] == [1]
 
 
 def test_submit_order_is_persistent_and_new_ready_entries_append(

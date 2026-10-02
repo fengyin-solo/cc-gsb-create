@@ -2672,6 +2672,51 @@ def test_tasks_start_in_number_order() -> None:
     assert [task["编号"] for task in RUN.ordered_tasks(tasks)] == [1, 2, 3, 4]
 
 
+def test_pair_scheduling_keeps_both_sides_of_one_task_together(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """同一条数据的 A/B 一起起跑：前两个起跑的就是 t1 的两侧，再轮到 t2。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
+    calls = _patch_scheduler(monkeypatch, {})
+    units = [(task, side) for task in tasks for side in ("A", "B")]
+
+    RUN.run_batch(parent, units, _fake_args(parallel=2), post=True)
+
+    assert [call[:2] for call in calls[:4]] == [
+        ("t1-A", 1), ("t1-B", 1), ("t2-A", 1), ("t2-B", 1),
+    ]
+
+
+def test_partner_of_a_landed_side_starts_before_new_tasks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """t1 的 A 已经落地，队列里就该先补 t1-B，而不是从 t2-A 重新开一道题。"""
+    parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2", "t3"])
+    C.write_json(parent / "t1" / "runs" / "A" / "state.json", {"status": "pushed"})
+    calls = _patch_scheduler(monkeypatch, {})
+    units = [(tasks[1], "A"), (tasks[1], "B"), (tasks[2], "A"), (tasks[2], "B"),
+             (tasks[0], "B")]
+
+    RUN.run_batch(parent, units, _fake_args(parallel=1), post=True)
+
+    assert calls[0][:2] == ("t1-B", 1)
+    assert calls[1][:2] == ("t2-A", 1)
+
+
+def test_evening_catchup_no_longer_scrambles_pairs(tmp_path: Path, monkeypatch) -> None:
+    """补平那一侧不再靠抢：即使此刻判定 B 落后，也还是同一条数据成对起跑。"""
+    parent, tasks = _scheduler_parent(tmp_path, [f"t{i}" for i in range(1, 5)])
+    calls = _patch_scheduler(monkeypatch, {})
+    monkeypatch.setattr(RUN, "evening_catchup_side", lambda *args, **kwargs: "B")
+    units = [(task, side) for task in tasks for side in ("A", "B")]
+
+    RUN.run_batch(parent, units, _fake_args(parallel=1), post=True)
+
+    assert [call[:2] for call in calls[:4]] == [
+        ("t1-A", 1), ("t1-B", 1), ("t2-A", 1), ("t2-B", 1),
+    ]
+
+
 def test_batch_budget_defers_unstarted(tmp_path: Path, monkeypatch) -> None:
     parent, tasks = _scheduler_parent(tmp_path, ["t1", "t2"])
     calls = _patch_scheduler(monkeypatch, {})

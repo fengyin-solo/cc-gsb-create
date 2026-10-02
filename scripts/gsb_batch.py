@@ -180,9 +180,11 @@ def project_state(project: Path, numbers: list[int] | None,
     plans_missing = [t["子文件夹名称"] for t in tasks
                      if not (project / t["子文件夹名称"] / "verify"
                              / "recording-plan.json").exists()]
-    submitted = C.submitted_status(project)
+    # 已交代完的记录 = 建过单的（任何结论）+ 本地标了废弃的。被判废弃的是终态，
+    # 不重跑、不重新出题，所以它不该让整个项目一直算「还没交付」。
+    terminal = C.terminal_folders(project)
     submitted_rows = sum(1 for task in tasks
-                         if task["子文件夹名称"] in submitted)
+                         if task["子文件夹名称"] in terminal)
     submission_done = submitted_rows >= len(tasks)
     state = {
         "project": project.name,

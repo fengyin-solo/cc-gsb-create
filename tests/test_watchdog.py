@@ -14,7 +14,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gsb_common as C  # noqa: E402
 import gsb_flow as F  # noqa: E402
 import gsb_watchdog as W  # noqa: E402
-from test_flow import _args, _make_project, _write_status  # noqa: E402
+from test_flow import (  # noqa: E402
+    _args,
+    _make_project,
+    _write_discarded,
+    _write_result,
+    _write_status,
+)
 
 
 def _watchdog_args(*extra: str):
@@ -91,6 +97,42 @@ def test_watchdog_reports_done_and_stops(tmp_path: Path, monkeypatch) -> None:
 
     assert result["action"] == "done"
     assert not spawner.calls
+
+
+def test_watchdog_does_not_revive_for_discarded_only_batch(tmp_path: Path,
+                                                           monkeypatch) -> None:
+    """整批只剩判废弃的记录时，看门狗收工，不把它们当未交付再跑一遍。"""
+    project = _make_project(tmp_path, ["001-flow", "002-flow"])
+    _write_result(project, [
+        {"编号": 1, "子文件夹名称": "001-flow", "数据状态": "废弃", "提交状态": ""},
+        {"编号": 2, "子文件夹名称": "002-flow", "数据状态": "废弃",
+         "提交状态": "已提交 #9（已废弃）"},
+    ])
+    args = _watchdog_args("--parent", str(project), "--execute", "--confirm", "WATCHDOG")
+    spawner = _Spawner()
+
+    result = W.check_once(project, args, spawner=spawner, alive=_alive)
+
+    assert result["action"] == "done"
+    assert result["未交付"] == []
+    assert result["废弃"] == [1, 2]
+    assert not spawner.calls
+
+
+def test_watchdog_ignores_discarded_when_other_items_remain(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    """还有别的没交付时照常复活 flow；被判废弃的那条不该出现在 `未交付` 里。"""
+    project = _make_project(tmp_path, ["001-flow", "002-flow"])
+    _write_discarded(project, "001-flow", number=1)
+    _author_blocked(project, monkeypatch)
+    args = _watchdog_args("--parent", str(project), "--execute", "--confirm", "WATCHDOG")
+    spawner = _Spawner()
+
+    result = W.check_once(project, args, spawner=spawner, alive=_alive)
+
+    assert result["action"] == "revived"
+    assert result["未交付"] == [2]
+    assert result["废弃"] == [1]
 
 
 def test_watchdog_dry_run_only_reports(tmp_path: Path, monkeypatch) -> None:

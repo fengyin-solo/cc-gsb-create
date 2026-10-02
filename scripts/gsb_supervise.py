@@ -71,10 +71,16 @@ def pending_sides(parent: Path, tasks: list[dict]) -> list[str]:
 
     `ready`（本地已提交、等对侧一起推）算跑完了：它的模型不再需要跑，
     真正推送由 runner 收尾的 flush 负责。
+
+    `数据状态=废弃` 的记录整条跳过：平台判废弃的是终态，不换题、不重新出提示词、
+    不重跑模型——把它算成「待交付」只会让守护一直空转着等它。
     """
+    dropped = C.discarded_folders(parent)
     pending = []
     for task in tasks:
         folder = task["子文件夹名称"]
+        if folder in dropped:
+            continue
         for side in C.SIDES:
             state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}
             if state.get("status") not in ("pushed", "ready"):
@@ -88,9 +94,13 @@ def missing_recordings(parent: Path, tasks: list[dict]) -> list[int]:
     「无效」指的是 setup 没过这类我们自己的准备步骤没跑通的情况（补录有次数上限）；
     「产物起不来」不算缺——那是要写进理由的产物事实，修好再录就换了产物。
     """
+    dropped = C.discarded_folders(parent)
     need = []
     for task in tasks:
         folder = task["子文件夹名称"]
+        if folder in dropped:
+            # 判废弃的记录不重录：录屏换了，平台那份就对不上了。
+            continue
         pushed, states = [], {}
         for side in C.SIDES:
             state = C.read_json(C.side_dir(parent, folder, side, "runs") / "state.json", {}) or {}

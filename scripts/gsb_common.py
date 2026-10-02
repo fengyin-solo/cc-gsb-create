@@ -901,6 +901,50 @@ def is_frozen(parent: Path, folder: str) -> bool:
     return str(folder) in submitted_status(parent)
 
 
+def discarded_folders(parent: Path) -> set[str]:
+    """结果表里「数据状态」标了废弃的文件夹名。
+
+    2026-10-02 甲方口径：**平台上被判废弃（不可返修 / DISCARDED / 已废弃）的记录是终态**。
+    它已经进过平台、结论也回来了，不换题、不重新出提示词、不重跑模型、不重录屏——重跑
+    一遍既改不了平台那份结论，还会把这条从「作废」拖成「反复生产」。flow / 看门狗 /
+    批量守护据此把它算作已交付，不再因为它拉起跑题。
+
+    这一列和 `提交状态` 分开看：`提交状态` 记的是平台上那一单的结论，`数据状态` 是本地
+    对这条数据本身的处置（有效 / 废弃）。两边都要能独立判断，所以这里单独读一次表。
+    反过来：**想重跑的记录不要先标废弃**（标完就成终态、不再算欠账），错过截止要重跑
+    直接走 `gsb_flow.py rescue`，它自己会把这一行摘掉。
+    """
+    import openpyxl
+
+    path = Path(parent) / RESULT_NAME
+    if not path.exists():
+        return set()
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True)
+    except Exception:  # noqa: BLE001 - 结果表读不了就当没有废弃记录
+        return set()
+    ws = wb[RESULT_SHEET] if RESULT_SHEET in wb.sheetnames else wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return set()
+    header = [str(c).strip() if c is not None else "" for c in rows[0]]
+    if "数据状态" not in header:
+        return set()
+    out: set[str] = set()
+    for raw in rows[1:]:
+        record = dict(zip(header, raw))
+        if "废弃" in str(record.get("数据状态") or ""):
+            folder = str(record.get("子文件夹名称") or "").strip()
+            if folder:
+                out.add(folder)
+    return out
+
+
+def terminal_folders(parent: Path) -> set[str]:
+    """已经交代完、不该再动的文件夹：建过单的（任何结论）+ 本地标了废弃的。"""
+    return set(submitted_status(parent)) | discarded_folders(parent)
+
+
 def project_group(parent: Path) -> str:
     """这批题来自哪个源项目：初始环境问题是项目级的，配额按这个分组算。
 
