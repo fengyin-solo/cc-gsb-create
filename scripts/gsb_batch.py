@@ -268,7 +268,11 @@ def project_command(project: Path, args, numbers: list[int] | None, share: int) 
             "--review-window", str(args.review_window),
             "--poll-seconds", str(args.flow_poll_seconds),
             "--max-hours", str(args.flow_max_hours),
-            "--max-idle-cycles", str(args.max_stall_rounds),
+            # 2026-10-02：整批没交付完之前不许收工。以前这里把 --max-stall-rounds 当
+            # "没进展就退出"的阈值传给 flow，多项目夜里没人看时等于自己停表；现在只留
+            # 复活额度，没进展时 flow 保持在线（等作者/等平台），由看门狗兜底。
+            "--idle-exit-cycles", "0",
+            "--producer-revives", str(max(1, args.max_rounds)),
             "--production-rounds", str(args.max_rounds),
             "--probe-timeout", str(args.probe_timeout),
             "--machine-parallel", str(args.parallel),

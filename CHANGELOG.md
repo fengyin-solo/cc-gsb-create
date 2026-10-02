@@ -1,5 +1,40 @@
 # 变更记录
 
+## 2026-10-02 整批没交付完不许收工：flow 保持在线 + `gsb_watchdog.py` 兜底
+
+- 现场（cc10019）：02:46 producer 推完最后一侧退出；02:56 flow 按当时口径
+  `{"stopped": "连续多轮没有可落地的进展"}` 退出；唯一会重启它的 agent 那一轮从 10-01
+  14:02 一直跑到 10-02 04:01（13.98 小时），最后被
+  `stream disconnected before completion: idle timeout waiting for SSE` 掐断。flow 已经退出、
+  没人拉回来，02:56 → 07:28 整批空转，靠人早上重新发消息才唤醒。机器没睡、没重启、
+  没有崩溃报告——这是**监督者掉线**，不是任务失败。
+- **flow 不再因为"没进展"退出**（`gsb_flow.py run_flow`）：收工条件只剩「整批都建过单/
+  落到终态」「`--max-hours` 到顶」「平台侧触发止损」三个。只剩 `blocked_author` 时保持在线，
+  按新增的 `--idle-poll-seconds`（默认 300 秒）放慢轮询，把 `未交付` / `等作者` / 下一步
+  写进 `runs/flow/waiting.json`（每轮刷新，兼作心跳）；真的停下时把原因、剩余条数、阶段计数
+  写进 `runs/flow/stop.json`。producer 死了继续补起：`--production-rounds` 用满后还能按新增的
+  `--producer-revives`（默认 3）再补。老口径要显式加 `--idle-exit-cycles N`；
+  `--max-idle-cycles` 保留为它的别名（默认改成 0，不再自己停表）。
+- **启动参数落盘**：`gsb_flow.py run/resume --execute` 会把去掉 `--parent/--execute/--confirm`
+  的那串选项写进 `runs/flow/flow-args.json`，重启口径不再靠人回忆命令行。
+- **新增兜底看门狗 `scripts/gsb_watchdog.py`**：还有没交付的数据、而 flow 不在跑（锁里 pid 已死
+  或没有锁）时，按 `flow-args.json` 的原口径把 flow 拉起来。`status` 只读，`run` 默认 dry-run，
+  写操作要 `--execute --confirm WATCHDOG`；`--once` 给 automation/cron 每 10~20 分钟叫一次，
+  `--loop` 自己常驻到整批交付。护栏：交付完就收工、flow 活着不动它、`--max-revives`（默认 50）
+  与 `--cooldown-seconds`（默认 60）防打转、flow 活着但 `--stale-minutes`（默认 45）无活动只报
+  `flow-stalled`（加 `--restart-stalled` 才收掉旧进程）。复活记录写 `runs/flow/watchdog.json`
+  与 `runs/flow/watchdog.log`，并往 `journal.jsonl` 记一条 `watchdog/revive`。
+- `gsb_flow.py status` / `recover` 顺手多报三样：`交付`（未交付与等作者编号）、`last_stop`
+  （上次为什么停）、`waiting`（此刻在等谁写什么）。
+- `gsb_batch.py` 的多项目滚动不再把 `--max-stall-rounds` 当"没进展就退出"的阈值传给 flow
+  （改成 `--idle-exit-cycles 0` + `--producer-revives`），夜里没人看时不会自己停表。
+- 文档：SKILL.md 新增「不断线：整批交付完之前不许收工」一节，明确长跑必须挂看门狗、并用
+  automation（15~20 分钟一次）驱动它，**不要用一个十几小时的对话轮次当唯一监督者**；
+  硬规则表补「交付完才收工」「看门狗兜底」两行；`references/rolling-flow.md` 同步收工口径。
+- 测试：新增 `tests/test_watchdog.py`（复活、交付完收工、活着不动、dry-run、冷却与额度、
+  按落盘参数复活、卡住只报不动手）7 条；`tests/test_flow.py` 补「没进展保持在线」「真停下写
+  stop.json」「整批交付完才收工」3 条，并把两条老用例显式改用 `--idle-exit-cycles`；全量 381 条通过。
+
 ## 2026-10-01 过截止后补平：先把被压下来的那一侧补上来（`--evening-catchup`）
 
 - 现场：晚间避让把 B 侧压到 20:00 之后再起，于是过了 20:00 时 A 已经跑在前面一大截、

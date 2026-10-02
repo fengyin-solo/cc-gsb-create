@@ -517,6 +517,7 @@ def test_run_flow_does_not_append_or_submit_author_blocked(tmp_path: Path, monke
     })
     args = _args(
         "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--idle-exit-cycles", "1",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner()
@@ -537,6 +538,7 @@ def test_run_flow_never_calls_the_gateway_model_for_drafts(tmp_path: Path, monke
     })
     args = _args(
         "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--idle-exit-cycles", "1",
         "--confirm", "FLOW",
     )
     runner = _FakeRunner()
@@ -547,6 +549,79 @@ def test_run_flow_never_calls_the_gateway_model_for_drafts(tmp_path: Path, monke
     flat = [str(part) for command in runner.calls for part in command]
     assert not any("gsb_author" in part for part in flat), flat
     assert not any("--llm" == part for part in flat), flat
+
+
+class _StopTestLoop(RuntimeError):
+    """测试里用来把"保持在线"的轮询打断，免得真跑满 --max-hours。"""
+
+
+def test_run_flow_keeps_waiting_instead_of_exiting_on_idle(tmp_path: Path, monkeypatch) -> None:
+    """2026-10-02 定稿：只剩作者手写的活时 flow 保持在线，不再"没进展就退出"。"""
+    project = _make_project(tmp_path, ["001-flow"])
+    monkeypatch.setattr(F, "local_evidence", lambda parent, task: {"missing": []})
+    monkeypatch.setattr(F, "local_quality", lambda parent, task: {
+        "ok": False, "missing": ["round-1.reason.json"], "problems": [],
+    })
+    args = _args(
+        "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--confirm", "FLOW",
+    )
+    sleeps: list[float] = []
+
+    def sleeper(seconds: float) -> None:
+        sleeps.append(float(seconds))
+        if len(sleeps) >= 3:
+            raise _StopTestLoop()
+
+    with pytest.raises(_StopTestLoop):
+        F.run_flow(project, args, runner=_FakeRunner(), sleeper=sleeper)
+
+    # 连续三轮都没有退出，说明"没进展"不再是收工条件
+    assert len(sleeps) == 3
+    waiting = json.loads((project / "runs" / "flow" / "waiting.json").read_text("utf-8"))
+    assert waiting["kind"] == "author"
+    assert waiting["等作者"] == [1]
+    assert waiting["未交付"] == [1]
+    # 等作者时按 --idle-poll-seconds 放慢轮询，不再每 30 秒空转
+    assert max(sleeps) >= 60
+
+
+def test_run_flow_writes_stop_reason_when_it_really_stops(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project(tmp_path, ["001-flow"])
+    monkeypatch.setattr(F, "local_evidence", lambda parent, task: {"missing": []})
+    monkeypatch.setattr(F, "local_quality", lambda parent, task: {
+        "ok": False, "missing": ["round-1.reason.json"], "problems": [],
+    })
+    args = _args(
+        "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--idle-exit-cycles", "1", "--confirm", "FLOW",
+    )
+
+    F.run_flow(project, args, runner=_FakeRunner(), sleeper=lambda _: None)
+
+    stop = json.loads((project / "runs" / "flow" / "stop.json").read_text("utf-8"))
+    assert "idle-exit-cycles" in stop["stopped"]
+    assert stop["未交付"] == [1]
+    assert stop["等作者"] == [1]
+    assert not (project / "runs" / "flow" / "waiting.json").exists()
+
+
+def test_run_flow_stops_clean_when_everything_is_delivered(tmp_path: Path, monkeypatch) -> None:
+    project = _make_project(tmp_path, ["001-flow", "002-flow"])
+    _clean_evidence(monkeypatch)
+    _write_statuses(project, [(1, "001-flow", "已提交 #1（质检通过）"),
+                              (2, "002-flow", "已提交 #2（质检通过）")])
+    args = _args(
+        "run", "--parent", str(project), "--execute", "--skip-produce",
+        "--confirm", "FLOW",
+    )
+
+    result = F.run_flow(project, args, runner=_FakeRunner(), sleeper=lambda _: None)
+
+    assert result["delivery"]["done"] is True
+    assert result["delivery"]["outstanding"] == []
+    stop = json.loads((project / "runs" / "flow" / "stop.json").read_text("utf-8"))
+    assert stop["stopped"] == "全部交付完成"
 
 
 def test_recover_reclaims_only_stale_flow_lock(tmp_path: Path, monkeypatch) -> None:
@@ -665,6 +740,13 @@ def test_skill_documents_rolling_flow_contract() -> None:
     assert "gsb_flow.py" in changelog
     # 2026-09-29：网关那侧模型只用于跑题，不再有自动草稿
     assert "只用于跑" in changelog
+    # 2026-10-02：整批交付完才收工，长跑必须挂看门狗兜底
+    assert "gsb_watchdog.py" in skill
+    assert "waiting.json" in skill and "stop.json" in skill
+    assert "--idle-exit-cycles" in skill and "--producer-revives" in skill
+    assert "交付完" in skill
+    assert "gsb_watchdog.py" in reference
+    assert "gsb_watchdog" in changelog
 
 
 def test_flow_auto_submit_is_opt_in(tmp_path: Path) -> None:

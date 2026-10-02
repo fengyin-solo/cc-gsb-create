@@ -148,8 +148,18 @@ python3 scripts/gsb_flow.py rescue --parent "$PARENT" --range 12 \
 落表、按新截止提交。它不占 flow 锁（用 `runs/flow/rescue.lock`），所以批次可以一边跑
 一边解套；重跑的这一侧会走整机共享并发额度，不会把网关打爆。
 
-没有 `ready_submit`、生产也停了，flow 就收工——它不等平台把在途质检跑完。结论跟进用
+**收工条件只有三个**（2026-10-02 起）：整批都建过单或落到终态、`--max-hours` 到顶、
+平台侧触发止损。**"连续几轮没进展"不再是退出理由**——凌晨那次就是 flow 02:56 因为没进展
+退出，而唯一会重启它的 agent 轮次 04:01 被 `idle timeout waiting for SSE` 掐断，整批空转
+到早上才被人唤醒。现在只剩 `blocked_author` 时 flow 保持在线，按 `--idle-poll-seconds`
+（默认 300 秒）放慢轮询，把 `未交付` / `等作者` / 下一步写进 `runs/flow/waiting.json`；
+真的停下时把原因写进 `runs/flow/stop.json`。老口径要显式加 `--idle-exit-cycles N`。
+
+没有 `ready_submit`、生产也停了，flow 收工后不等平台把在途质检跑完。结论跟进用
 `gsb_flow.py qc`（只读回写）或 `gsb_submit.py watch` / `sync-status` / `audit`。
+兜底的那一层是 `gsb_watchdog.py`：还有没交付的数据、flow 不在跑，就按
+`runs/flow/flow-args.json` 记的原命令行把 flow 拉起来（默认 dry-run，写操作要
+`--execute --confirm WATCHDOG`）。
 
 `windowed` 仍从 `probe-count` 个候选里先提 `submit-window` 条探路：
 

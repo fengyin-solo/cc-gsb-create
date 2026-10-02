@@ -50,6 +50,11 @@ JOURNAL_NAME = "journal.jsonl"
 LOCK_NAME = "flow.lock"
 PRODUCER_NAME = "producer.json"
 SUBMIT_ORDER_NAME = "submit-order.json"
+# 长跑不要"看着像跑完了"：flow 在想停的时候把「我为什么停 / 还差什么」落盘，
+# 等作者手写理由时把「在等谁写什么」落盘。两个文件都是给人和看门狗看的。
+WAITING_NAME = "waiting.json"
+STOP_NAME = "stop.json"
+ARGS_NAME = "flow-args.json"
 
 PHASES = (
     "superseded",
@@ -121,9 +126,121 @@ def submit_order_path(parent: Path) -> Path:
     return flow_root(parent) / SUBMIT_ORDER_NAME
 
 
+def waiting_path(parent: Path) -> Path:
+    """flow 还活着但推不动时写这里：在等谁写什么、还差几条。"""
+    return flow_root(parent) / WAITING_NAME
+
+
+def stop_path(parent: Path) -> Path:
+    """flow 停下时写这里：停止原因、停止时间、还剩多少条没交付。"""
+    return flow_root(parent) / STOP_NAME
+
+
+def args_path(parent: Path) -> Path:
+    """这次 flow 的启动参数：看门狗重启它时照着这条命令行复现。"""
+    return flow_root(parent) / ARGS_NAME
+
+
 def task_state_path(parent: Path, folder: str) -> Path:
     safe = folder.replace("/", "_").replace("\\", "_")
     return flow_root(parent) / "tasks" / f"{safe}.json"
+
+
+def clear_waiting(parent: Path) -> None:
+    try:
+        waiting_path(parent).unlink()
+    except OSError:
+        pass
+
+
+def write_waiting(parent: Path, payload: dict) -> dict:
+    record = {"at": C.now_iso(), "pid": os.getpid(), **payload}
+    _write_json(waiting_path(parent), record)
+    return record
+
+
+def clear_stop(parent: Path) -> None:
+    try:
+        stop_path(parent).unlink()
+    except OSError:
+        pass
+
+
+def write_stop(parent: Path, payload: dict) -> dict:
+    record = {"at": C.now_iso(), "pid": os.getpid(), **payload}
+    _write_json(stop_path(parent), record)
+    return record
+
+
+def persist_args(parent: Path, argv: list[str], *, command: str = "resume") -> dict:
+    """把这次 flow 的启动参数落盘，供看门狗/人工按原口径重启。
+
+    2026-10-02：flow 停掉之后只能靠人翻 flow-run.log 才知道当初是怎么起的，重启口径
+    全靠记忆。这里把「去掉子命令、--parent、--execute、--confirm 之后的那串选项」存下来，
+    看门狗就能用 `resume` 原样复现。
+    """
+    drop_value = {"--parent", "--confirm"}
+    drop_flag = {"--execute"}
+    options: list[str] = []
+    index = 0
+    tokens = [str(token) for token in argv]
+    if tokens and tokens[0] in ("run", "resume"):
+        index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in drop_value:
+            index += 2
+            continue
+        if token in drop_flag:
+            index += 1
+            continue
+        options.append(token)
+        index += 1
+    record = {
+        "parent": str(parent),
+        "command": command,
+        "options": options,
+        "argv": tokens,
+        "updated_at": C.now_iso(),
+    }
+    _write_json(args_path(parent), record)
+    return record
+
+
+DELIVERED_PHASES = {"qc_passed", "abandoned", "skipped", "superseded"}
+
+
+def delivery_snapshot(parent: Path, numbers: list[int] | None = None, *,
+                      plan: dict | None = None, execute: bool = False) -> dict:
+    """整批交付进度：建过单或落到终态的算交付，其余都算还没交付。
+
+    2026-10-02 起 flow 用这个判断"能不能收工"，不再用"连续几轮没进展"——没进展只是
+    在等作者手写理由，不是收工条件。
+    """
+    if plan is None:
+        plan = plan_actions(parent, numbers, execute=execute)
+    tasks = plan["state"]["tasks"]
+    actions = plan["actions"]
+    delivered: list[int] = []
+    outstanding: list[int] = []
+    for item in tasks:
+        number = int(item["编号"])
+        submitted = str(item.get("submitted_status") or "").strip()
+        if submitted or str(item.get("phase")) in DELIVERED_PHASES:
+            delivered.append(number)
+        else:
+            outstanding.append(number)
+    return {
+        "parent": str(parent),
+        "total": len(tasks),
+        "delivered": sorted(delivered),
+        "outstanding": sorted(outstanding),
+        "waiting_author": sorted(int(number) for number in actions["blocked_author"]),
+        "actions": actions,
+        "plan": plan,
+        "done": not outstanding,
+        "at": C.now_iso(),
+    }
 
 
 def append_journal(parent: Path, event: dict) -> None:
@@ -668,14 +785,37 @@ def _submit_stop_reason(results: list[dict]) -> str:
 
 def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
              sleeper=time.sleep) -> dict:
-    """滚动推进：生产常驻后台，主循环只做已经满足前置条件的下游动作。"""
+    """滚动推进：生产常驻后台，主循环只做已经满足前置条件的下游动作。
+
+    2026-10-02 定稿：**整批交付完之前不主动收工**。以前"连续几轮没进展"就退出，本意是
+    把台面交给作者手写理由，但现场是唯一会重启它的 agent 那一轮在 04:01 被
+    `stream disconnected ... idle timeout waiting for SSE` 掐断，flow 已经退出、没人拉回来，
+    整批空转 4.5 小时。现在的分工是：
+
+    * 还能推进（生产/证据/复核/落表/建单）就照常推进，producer 死了就补起；
+    * 只剩作者手写的活（blocked_author）时**保持在线**，按 `--idle-poll-seconds` 放慢轮询，
+      把"在等谁写哪几条"写进 `runs/flow/waiting.json`；
+    * 只有整批都建过单/落到终态、或墙钟到顶、或平台侧触发止损时才停，并把原因写进
+      `runs/flow/stop.json`；
+    * 想恢复老口径（无进展即退）加 `--idle-exit-cycles N`。
+    """
     results: list[dict] = []
     producer_rounds = 0
+    producer_revives = 0
     deadline = time.time() + max(0.1, float(args.max_hours)) * 3600
     no_progress = 0
     sync_failures = 0
     last_signature = None
     started_at = time.time()
+    numbers = C.parse_range(args.range) if args.range else None
+    stop_reason = ""
+    idle_exit_cycles = max(0, int(getattr(args, "idle_exit_cycles", 0) or 0))
+    if not idle_exit_cycles:
+        # 兼容老命令行：--max-idle-cycles 以前是"无进展就退出"的阈值
+        idle_exit_cycles = max(0, int(getattr(args, "max_idle_cycles", 0) or 0))
+    idle_poll = max(1.0, float(getattr(args, "idle_poll_seconds", 300) or 300))
+    producer_revive_budget = max(0, int(getattr(args, "producer_revives", 3) or 0))
+    producer_round_budget = max(1, int(args.production_rounds))
 
     if not args.execute:
         plan, cycle_results = _advance_once(
@@ -689,9 +829,11 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
             "results": cycle_results,
         }
 
+    clear_stop(parent)
+    clear_waiting(parent)
+
     if args.execute and not args.skip_produce:
-        plan = plan_actions(parent, C.parse_range(args.range) if args.range else None,
-                            submit_window=args.submit_window,
+        plan = plan_actions(parent, numbers, submit_window=args.submit_window,
                             probe_count=args.probe_count, execute=True)
         if plan["actions"]["production"]:
             _ensure_producer(parent, args, spawner, results)
@@ -699,7 +841,7 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
 
     while True:
         if time.time() >= deadline:
-            results.append({"stopped": "flow 达到 --max-hours 墙钟上限"})
+            stop_reason = "flow 达到 --max-hours 墙钟上限"
             break
         alive, producer = _producer_state(parent)
         sync_results = _sync_qc(parent, args, runner)
@@ -709,7 +851,7 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
         else:
             sync_failures = 0
         if sync_failures >= 3:
-            results.append({"stopped": "连续 3 轮同步平台质检状态失败"})
+            stop_reason = "连续 3 轮同步平台质检状态失败"
             break
         plan, cycle_results = _advance_once(
             parent, args, runner=runner, include_evidence=not alive)
@@ -717,6 +859,7 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
 
         if alive:
             no_progress = 0
+            clear_waiting(parent)
             sleeper(max(1.0, float(args.poll_seconds)))
             continue
 
@@ -739,41 +882,100 @@ def run_flow(parent: Path, args, *, runner=_run, spawner=_spawn_producer,
         wait_reason = _submit_wait_reason(cycle_results)
         if wait_reason:
             no_progress = 0
-            sleeper(max(1.0, float(args.poll_seconds)))
-            continue
-        if _has_actionable(plan, args):
-            if plan["actions"]["production"] and not args.skip_produce \
-                    and producer_rounds < max(1, int(args.production_rounds)):
-                if _ensure_producer(parent, args, spawner, results):
-                    producer_rounds += 1
-                    continue
-            if no_progress >= max(1, int(args.max_idle_cycles)):
-                results.append({"stopped": "连续多轮没有可落地的进展"})
-                break
+            snapshot = delivery_snapshot(parent, numbers, plan=plan)
+            write_waiting(parent, {
+                "kind": "submit-window",
+                "reason": wait_reason,
+                "未交付": snapshot["outstanding"],
+                "等作者": snapshot["waiting_author"],
+                "下一步": "等平台/账号窗口放行；flow 不退出，按 --poll-seconds 继续轮询",
+                "no_progress": no_progress,
+            })
             sleeper(max(1.0, float(args.poll_seconds)))
             continue
 
+        snapshot = delivery_snapshot(parent, numbers, plan=plan)
+        if snapshot["done"]:
+            # 整批都建过单 / 落到终态了，这才是收工信号
+            stop_reason = ""
+            break
+
+        produce_left = plan["actions"]["production"] and not args.skip_produce
+        if produce_left and (producer_rounds < producer_round_budget
+                             or producer_revives < producer_revive_budget):
+            if producer_rounds >= producer_round_budget:
+                producer_revives += 1
+            if _ensure_producer(parent, args, spawner, results):
+                producer_rounds += 1
+                clear_waiting(parent)
+                continue
+
         if _probe_waiting(parent, args, plan):
             if time.time() - started_at >= max(1, int(args.probe_timeout)):
-                results.append({"stopped": "探路批次等待质检结论超时"})
+                stop_reason = "探路批次等待质检结论超时"
                 break
+            write_waiting(parent, {
+                "kind": "probe",
+                "reason": "探路批次还没全部出质检结论，账号窗口没开",
+                "未交付": snapshot["outstanding"],
+                "等作者": snapshot["waiting_author"],
+                "no_progress": no_progress,
+            })
             sleeper(max(1.0, float(args.poll_seconds)))
             continue
-        break
+
+        # 还有没交付的，但 flow 自己推不动了：多半在等作者手写理由与完整性描述。
+        # 保持在线（不再退出），把等待原因落盘，按 --idle-poll-seconds 放慢轮询。
+        waiting_author = list(plan["actions"]["blocked_author"])
+        write_waiting(parent, {
+            "kind": "author" if waiting_author else "idle",
+            "reason": ("等作者手写理由与完整性描述" if waiting_author
+                       else "没有可自动推进的动作，等外部状态变化"),
+            "未交付": snapshot["outstanding"],
+            "等作者": waiting_author,
+            "下一步": ("作者写 verify/round-1.reason.json 与 round-1.integrity.json 后，"
+                       "flow 下一轮自动复核、落表并按截止提交"),
+            "no_progress": no_progress,
+        })
+        if idle_exit_cycles and no_progress >= idle_exit_cycles:
+            stop_reason = "连续多轮没有可落地的进展（--idle-exit-cycles 显式开启）"
+            break
+        sleeper(idle_poll if no_progress else max(1.0, float(args.poll_seconds)))
+        continue
 
     alive, producer = _producer_state(parent)
     if not alive and producer and producer.get("state") != "finished":
         producer["state"] = "finished"
         producer["finished_at"] = C.now_iso()
         _write_json(producer_path(parent), producer)
-    final = plan_actions(parent, C.parse_range(args.range) if args.range else None,
-                         submit_window=args.submit_window,
+    final = plan_actions(parent, numbers, submit_window=args.submit_window,
                          probe_count=args.probe_count, execute=args.execute)
+    snapshot = delivery_snapshot(parent, numbers, plan=final)
+    if not stop_reason:
+        stop_reason = "全部交付完成" if snapshot["done"] else ""
+    if stop_reason:
+        results.append({"stopped": stop_reason})
+        write_stop(parent, {
+            "stopped": stop_reason,
+            "parent": str(parent),
+            "range": str(args.range or ""),
+            "未交付": snapshot["outstanding"],
+            "等作者": snapshot["waiting_author"],
+            "counts": dict(sorted(Counter(item["phase"]
+                                          for item in final["state"]["tasks"]).items())),
+            "max_hours": float(args.max_hours),
+            "producer_rounds": producer_rounds,
+            "producer_revives": producer_revives,
+            "run_seconds": round(time.time() - started_at, 1),
+        })
+        clear_waiting(parent)
     return {
         "flow": "rolling",
         "dry_run": not args.execute,
         "producer_rounds": producer_rounds,
+        "producer_revives": producer_revives,
         "submit_policy": submit_policy(args),
+        "delivery": {key: value for key, value in snapshot.items() if key != "plan"},
         "plan": final,
         "results": results,
     }
@@ -1070,8 +1272,17 @@ def cmd_status(args) -> None:
             "剩余": C.humanize_seconds(remaining), "时效": snap.get("状态", "unknown"),
         })
     live = [row for row in tasks if row["时效"] in ("ok", "urgent")]
+    snapshot = {
+        "未交付": sorted(row["编号"] for row in tasks
+                         if row["phase"] not in DELIVERED_PHASES and not row["已提交"]),
+        "等作者": sorted(row["编号"] for row in tasks if row["phase"] == "blocked_author"),
+    }
+    snapshot["全部交付"] = not snapshot["未交付"]
     C.print_json({"parent": str(parent), "execute": bool(args.execute),
                   "counts": dict(sorted(counts.items())),
+                  "交付": snapshot,
+                  "last_stop": _read_json(stop_path(parent), {}) or {},
+                  "waiting": _read_json(waiting_path(parent), {}) or {},
                   "时效": _deadline_summary(tasks, live),
                   "tasks": tasks})
 
@@ -1122,6 +1333,9 @@ def cmd_run(args) -> None:
     if not acquired.get("ok"):
         C.die(f"已有 flow 在运行: pid={acquired.get('pid')} label={acquired.get('label')}")
     try:
+        # 启动参数落盘：flow 停掉以后，看门狗/人工按这条命令行原样复活它
+        if args.execute:
+            persist_args(parent, sys.argv[1:], command=str(args.command or "run"))
         result = run_flow(parent, args)
         C.print_json(result)
     finally:
@@ -1397,12 +1611,18 @@ def cmd_recover(args) -> None:
             lock_path(parent).unlink()
         except OSError:
             pass
+        clear_waiting(parent)
     cleanup_cmd = [sys.executable, str(RUNNER), "cleanup", "--parent", str(parent)]
     if args.execute:
         cleanup_cmd += ["--execute", "--confirm", "CLEANUP"]
     cleanup = _run(cleanup_cmd, parent, execute=args.execute)
+    snapshot = delivery_snapshot(parent, C.parse_range(args.range) if args.range else None)
     C.print_json({"parent": str(parent), "stale_flow_lock": stale,
                   "active_flow": active, "producer_alive": producer_alive,
+                  "last_stop": _read_json(stop_path(parent), {}) or {},
+                  "waiting": _read_json(waiting_path(parent), {}) or {},
+                  "未交付": snapshot["outstanding"],
+                  "等作者": snapshot["waiting_author"],
                   "cleanup": cleanup})
 
 
@@ -1501,7 +1721,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--skip-probe", action="store_true")
         p.add_argument("--poll-seconds", type=int, default=30)
         p.add_argument("--max-hours", type=float, default=12.0)
-        p.add_argument("--max-idle-cycles", type=int, default=3)
+        p.add_argument("--max-idle-cycles", type=int, default=0,
+                       help="兼容旧命令行：等价于 --idle-exit-cycles；0=不因没进展退出（默认）")
+        p.add_argument("--idle-exit-cycles", type=int, default=0,
+                       help="连续多少轮没有阶段变化就退出；默认 0 = 不收工，整批没交付完"
+                            "就保持在线（只剩作者手写的活时按 --idle-poll-seconds 放慢轮询）")
+        p.add_argument("--idle-poll-seconds", type=int, default=300,
+                       help="没有可自动推进的动作时的轮询间隔，默认 300 秒（有活时仍按"
+                            " --poll-seconds）")
+        p.add_argument("--producer-revives", type=int, default=3,
+                       help="用满 --production-rounds 之后，还可以因为「还有可生产的活」"
+                            "额外补起后台 pipeline 的次数，默认 3")
         p.add_argument("--review-window", type=int, default=10,
                        help="每轮最多复核多少条，避免一次复核挡住第一批评审")
         p.add_argument("--production-rounds", type=int, default=2)
