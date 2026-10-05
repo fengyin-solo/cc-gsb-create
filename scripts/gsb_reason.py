@@ -28,7 +28,7 @@ import gsb_common as C  # noqa: E402
 VERDICTS = {"A 更好", "Same", "B 更好"}
 MIN_HAN, MAX_HAN = 200, 500
 HAN_WARN = 470
-CROSS_RECORD_BLOCK = 16
+CROSS_RECORD_BLOCK = 12
 CROSS_RECORD_BLOCK_HAN = 8
 CROSS_RECORD_RATIO = 0.10
 FORBIDDEN = "“”‘’《》〈〉（）【】〔〕「」『』——……*`"
@@ -2007,31 +2007,45 @@ def write_reason_todo(parent: Path, tasks: list[dict] | None = None) -> dict:
     return payload
 
 
+def _mark(folder: str, frozen: bool) -> str:
+    """批级查重里标出这条是不是已经交付：已交付的只当参照物，要改的是新的那条。"""
+    return f"{folder}（已提交，平台那份改不了）" if frozen else f"{folder}(未提交)"
+
+
 def cross_record_problems(items: list[dict]) -> list[str]:
     problems: list[str] = []
+    # 2026-10-05（ft10060）：已提交（frozen）的记录只当**参照物**，不再当被检对象——
+    # 但一定要进比对池。以前 items 里只有"还没提交"的，前几条一建单，后面的理由就
+    # 不再跟它们比；而平台查的恰恰是「与已交付数据重复」，于是 8 条 G10 漏网。
+    active = [item for item in items if not item.get("frozen")]
     heads: dict[str, list[str]] = {}
-    for item in items:
+    for item in active:
         text = item["理由"].strip()
         heads.setdefault(text[:6], []).append(item["folder"])
     for head, folders in heads.items():
-        if len(folders) > 1 and len(folders) / max(1, len(items)) > 0.2:
+        if len(folders) > 1 and len(folders) / max(1, len(active)) > 0.2:
             problems.append(f"句首前 6 字雷同: {head!r} 出现在 {folders}")
-    lengths = [han_count(item["理由"]) for item in items]
+    lengths = [han_count(item["理由"]) for item in active]
     if len(lengths) >= 2 and max(lengths) - min(lengths) < 60:
         problems.append(f"整批长度差只有 {max(lengths) - min(lengths)} 字，至少要有 60 字差")
-    problems.extend(same_ratio_problems(items))
-    seen: dict[str, str] = {}
+    problems.extend(same_ratio_problems(active))
+    seen: dict[str, tuple[str, bool]] = {}
     for item in items:
         for sentence in re.split(r"[。；\n]", item["理由"]):
             sentence = sentence.strip()
             if len(sentence) < 12:
                 continue
-            if sentence in seen and seen[sentence] != item["folder"]:
-                problems.append(f"整句在两条记录里重复: {sentence[:30]}")
-            seen[sentence] = item["folder"]
+            previous = seen.get(sentence)
+            if previous and previous[0] != item["folder"]:
+                if not (previous[1] and item.get("frozen")):
+                    problems.append(
+                        f"整句在两条记录里重复: {sentence[:30]}"
+                        f"（{_mark(previous[0], previous[1])} 与 "
+                        f"{_mark(str(item['folder']), bool(item.get('frozen')))}）")
+            seen[sentence] = (item["folder"], bool(item.get("frozen")))
     # 2026-09-23：批量写理由最容易滑向"同一句式换文件名"。逐句做骨架归一化
     # （文件名/命令/数字抹成占位符）后比对，同一骨架在两条以上出现就点出来。
-    skeletons: dict[str, list[str]] = {}
+    skeletons: dict[str, list[tuple[str, bool]]] = {}
     for item in items:
         for sentence in re.split(r"[。；\n]", item["理由"]):
             sentence = sentence.strip()
@@ -2040,29 +2054,35 @@ def cross_record_problems(items: list[dict]) -> list[str]:
             skeleton = process_skeleton(sentence)
             if len(skeleton) < 12:
                 continue
-            skeletons.setdefault(skeleton, []).append(item["folder"])
-    for skeleton, folders in skeletons.items():
-        if len(folders) > 1:
+            skeletons.setdefault(skeleton, []).append((item["folder"], bool(item.get("frozen"))))
+    for skeleton, holders in skeletons.items():
+        folders = [folder for folder, _ in holders]
+        if len(set(folders)) > 1 and any(not frozen for _, frozen in holders):
             problems.append("过程句骨架雷同（换汤不换药，只是换了文件名）: "
-                            f"{folders} 都用了「{skeleton[:60]}」")
-    # 平台 G10 实测会在整体相似度约 10% 时按公共长片段打回。
-    # 本地提前按同一口径两两比对，公共块还要有足够中文，避免误伤文件名和命令。
+                            f"{[_mark(folder, frozen) for folder, frozen in holders]}"
+                            f" 都用了「{skeleton[:60]}」")
+    # 平台 G10 实测在整体相似度 7.7%、公共块 13 字上就按公共长片段打回（ft10060）。
+    # 本地按同一口径两两比对，公共块还要有足够中文，避免误伤文件名和命令。
     for index, left in enumerate(items):
         for right in items[index + 1:]:
+            if left.get("frozen") and right.get("frozen"):
+                continue        # 两条都已交付：平台上那份改不了，不再重复报
             a, b = str(left["理由"]), str(right["理由"])
             match = SequenceMatcher(None, a, b).find_longest_match()
             block = a[match.a:match.a + match.size]
             block_han = han_count(block)
             ratio = SequenceMatcher(None, a, b).ratio()
+            left_label = _mark(str(left["folder"]), bool(left.get("frozen")))
+            right_label = _mark(str(right["folder"]), bool(right.get("frozen")))
             if match.size >= CROSS_RECORD_BLOCK and block_han >= CROSS_RECORD_BLOCK_HAN:
                 problems.append(
                     f"跨记录公共长片段（{match.size} 字，整体相似度 {ratio:.0%}）："
-                    f"{left['folder']} 与 {right['folder']} 都用了「{block[:36]}」"
+                    f"{left_label} 与 {right_label} 都用了「{block[:36]}」"
                 )
             elif ratio >= CROSS_RECORD_RATIO and block_han >= CROSS_RECORD_BLOCK_HAN:
                 problems.append(
                     f"跨记录相似度达到 {ratio:.0%}（公共块「{block[:24]}」）："
-                    f"{left['folder']} 与 {right['folder']} 要各自重写"
+                    f"{left_label} 与 {right_label} 要各自重写"
                 )
     return problems
 
@@ -2098,7 +2118,7 @@ def cmd_check(args) -> None:
     parent = Path(args.parent).expanduser().resolve()
     tasks = C.select_tasks(parent, C.parse_range(args.range) if args.range else None)
     frozen = C.submitted_status(parent)
-    items, report = [], []
+    report: list[dict] = []
     for task in tasks:
         if C.is_skipped(task):
             continue
@@ -2124,13 +2144,29 @@ def cmd_check(args) -> None:
             entry["frozen"] = frozen[folder]
             entry["note"] = "已提交记录冻结：只查风格，不再要求重跑事实卡；要改先清掉提交状态"
         report.append(entry)
-        if folder not in frozen:
-            # 冻结记录不进批级查重与初始环境配额
-            items.append({"folder": folder, "理由": text, "verdict": verdict,
-                          "group": C.project_group(parent)})
+    # 2026-10-05（ft10060）：批级比对用**整批**，不只看 --range 里那几条，而且
+    # 已提交（frozen）的记录也要当参照物。平台查的是「与已交付数据重复」，前几条
+    # 一建单就退出比对、后面的理由等于盲写——那一批 8 条 G10 就是这么漏出去的。
+    # 已交付的只当参照物：逐条问题照旧不报（平台那份改不了），批级查重只对还没
+    # 提交的那几条提要求。
+    items = []
+    for task in C.select_tasks(parent, None):
+        if C.is_skipped(task):
+            continue
+        folder = task["子文件夹名称"]
+        reason = load_reason(parent, folder)
+        text = str(reason.get("理由", ""))
+        if not text:
+            continue
+        items.append({"folder": folder, "理由": text,
+                      "verdict": str(reason.get("结论", "")),
+                      "group": C.project_group(parent),
+                      "frozen": folder in frozen})
     batch = cross_record_problems(items) if len(items) >= 2 else []
-    batch.extend(baseline_issue_batch_problems(items))
-    batch_warnings = same_ratio_warnings(items)
+    # 初始环境配额与 Same 占比只对还没提交的那些提要求：已交付的改不了。
+    pending_items = [item for item in items if not item.get("frozen")]
+    batch.extend(baseline_issue_batch_problems(pending_items))
+    batch_warnings = same_ratio_warnings(pending_items)
     C.print_json({"parent": str(parent), "rows": report, "batch_problems": batch,
                   "batch_warnings": batch_warnings,
                   "warnings": [{"folder": r["folder"], "warnings": r["warnings"]}

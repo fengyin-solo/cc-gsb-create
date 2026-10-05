@@ -2396,6 +2396,104 @@ def test_platform_dedup_blocks_g10_and_skips_same_sessions() -> None:
     assert SUB.platform_similarity_problems(row, same_session) == []
 
 
+def test_platform_text_index_relists_on_every_run(tmp_path, monkeypatch) -> None:
+    """滚动提交时新交付的记录必须立刻进索引：TTL 命中就返回旧缓存＝查重全是盲的。
+
+    2026-10-05 ft10060 实测：索引缓存 6 小时，同一批里几分钟前刚交付的记录不在里面，
+    G10 / G12 / 规则 A 的预检什么都没比出来，10 条被打回里有 8 条是「与已交付数据重复」。
+    """
+    index_path = tmp_path / "platform-index-gonghao.json"
+    monkeypatch.setattr(SUB, "platform_index_path", lambda username: index_path)
+    listed = {"records": [{"id": 1, "current_version": 1, "status": "QC_PASSED"}]}
+    monkeypatch.setattr(SUB, "platform_records",
+                        lambda api, **kwargs: [dict(record) for record in listed["records"]])
+
+    class FakeApi:
+        def request(self, method, path, **kwargs):
+            record_id = int(path.rsplit("/", 1)[-1])
+            return 200, {"id": record_id, "current_version": 1, "status": "QC_PASSED",
+                         "user_prompt": f"题面 {record_id}", "gsb_reason": "理由",
+                         "a_desc_delivery": "A 描述", "b_desc_delivery": "B 描述",
+                         "a_session_id": "a", "b_session_id": "b"}
+
+    items, meta = SUB.refresh_platform_text_index(FakeApi(), "gonghao", ttl=10 ** 9)
+    assert [item["id"] for item in items] == [1]
+    listed["records"].append({"id": 2, "current_version": 1, "status": "QC_PASSED"})
+    items, meta = SUB.refresh_platform_text_index(FakeApi(), "gonghao", ttl=10 ** 9)
+    assert [item["id"] for item in items] == [1, 2], "TTL 不该把刚交付的记录挡在索引外"
+    assert meta["listing"] == "always"
+
+
+def test_platform_dedup_warns_on_shared_prompt_boilerplate() -> None:
+    """题面共用一段样板句也会被平台按规则 A-5 判「题目重复、整条作废」。
+
+    2026-10-05 ft10060 #32 与 #24 共用 45 字收尾样板，本地口径相似度 20.6% 就被判 A 作废；
+    本地原来的用户题面比率阈值是 45%，而且索引键写成了展示名，等于没设。
+    题面改不了（G4 要求与轨迹逐字一致），所以只预警不拦；理由/描述仍然硬拦。
+    """
+    boiler = "必须同源。要求同时改到两个技术面：外层的交互动作与内层的数据读写，任何一边漏了都不算修好。"
+    row = {"编号": 7, "A-SessionID": "na", "B-SessionID": "nb",
+           "User Prompt": "要客保障单在专用通道这件事上出了两个毛病，确认完成以后通道还占着。" + boiler,
+           "GSB 理由": "", "A-完整性描述": "", "B-完整性描述": ""}
+    existing = [{"id": 42, "a_session_id": "oa", "b_session_id": "ob",
+                 "user_prompt": "勤务任务的放行被人越权改过，放行列表与任务详情两处都能改。" + boiler,
+                 "gsb_reason": "", "a_desc_delivery": "", "b_desc_delivery": ""}]
+    assert SUB.platform_similarity_problems(row, existing) == []
+    warnings = SUB.platform_prompt_similarity_warnings(row, existing)
+    assert any("规则 A / C" in item and "#42" in item for item in warnings), warnings
+    reason_row = {**row, "User Prompt": "", "GSB 理由": "甲甲甲甲甲甲甲甲甲甲" + boiler}
+    reason_index = [{**existing[0], "user_prompt": "",
+                     "gsb_reason": "乙乙乙乙乙乙乙乙乙乙" + boiler}]
+    problems = SUB.platform_similarity_problems(reason_row, reason_index)
+    assert any("规则 G10" in item for item in problems), problems
+
+
+def test_platform_dedup_thresholds_stay_at_or_below_observed_platform() -> None:
+    """阈值回归：平台实测在这些数值上就打回，本地不许再放宽回去。
+
+    2026-10-05 ft10060 实测触发点：题面 13.4%（规则 A-5，整条作废）、理由 7.7%（G10）、
+    完整性描述 12.7%（G12），公共块都只有 13 字上下就判。
+    """
+    limits = {entry[0]: entry for entry in SUB.PLATFORM_DEDUP_FIELDS}
+    assert set(limits) == {"User Prompt", "GSB 理由", "A-完整性描述", "B-完整性描述"}
+    assert limits["User Prompt"][2] <= 0.20
+    assert limits["GSB 理由"][2] <= 0.08 and limits["GSB 理由"][3] <= 13
+    for column in ("A-完整性描述", "B-完整性描述"):
+        assert limits[column][2] <= 0.13 and limits[column][3] <= 13
+    # 平台索引里的键名（`_index_entry` 写入的），写错就等于这条查重没跑
+    for display, remote, *_rest in SUB.PLATFORM_DEDUP_FIELDS:
+        assert remote in {"user_prompt", "gsb_reason", "a_desc_delivery", "b_desc_delivery"}, display
+
+
+def test_reason_batch_dedup_uses_submitted_records_as_reference() -> None:
+    """已交付的理由也要当参照物：平台查的就是「与已交付数据重复」。"""
+    tail = "A 在 store.ts 上反复改才收敛；B 在 list.vue 上反复改才收敛。整体上 A 更好。"
+    items = [
+        {"folder": "done-1", "理由": "差别在实现。" + tail, "verdict": "A 更好", "frozen": True},
+        {"folder": "new-2", "理由": "差别在实现。" + tail, "verdict": "A 更好", "frozen": False},
+    ]
+    problems = R.cross_record_problems(items)
+    assert any("骨架雷同" in item for item in problems), problems
+    assert any("已提交" in item for item in problems), problems
+    both_frozen = [items[0], {**items[1], "frozen": True}]
+    assert R.cross_record_problems(both_frozen) == []
+
+
+def test_integrity_batch_dedup_uses_submitted_records_as_reference() -> None:
+    """已交付的完整性描述也要当参照物，否则后面的描述等于盲写（ft10060 三条 G12）。"""
+    shared = "侧栏把整组参数收成卡片，刷新重进之后勾选还在，改动集中在 Sidebar.tsx 上。"
+    items = [
+        {"folder": "done-1", "A": shared, "B": "B 写的是 ArtCanvas.tsx。", "frozen": True},
+        {"folder": "new-2", "A": shared, "B": "B 写的是 design.ts。", "frozen": False},
+        {"folder": "new-3", "A": "顶部导航这次加了入口，改的是 Header.tsx。",
+         "B": "B 只改了 Settings.tsx。", "frozen": False},
+    ]
+    problems, _ = INTEG.cross_record_problems(items)
+    assert any("整句在两条记录里重复" in item and "已提交" in item for item in problems), problems
+    both_frozen = [items[0], {**items[1], "frozen": True}]
+    assert INTEG.cross_record_problems(both_frozen)[0] == []
+
+
 def test_repair_route_splits_coverage_from_trajectory() -> None:
     """G5 先原样重提（同文案会被平台翻转），G6 必须改写（同文案连提 4 次全挂）。"""
     cover = {"status": "PENDING_FIX", "qc_hit_rule": "G5",

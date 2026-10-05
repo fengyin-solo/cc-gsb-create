@@ -82,7 +82,7 @@ MIN_BLOCK_HAN = 6
 HEAD_RATIO = 0.2
 LENGTH_SPREAD_WARN = 30
 # 跨记录查重：两条描述的公共块到这个长度就拦（平台 G12 就是这么比的）
-CROSS_BLOCK = 16
+CROSS_BLOCK = 12
 CROSS_BLOCK_HAN = 8
 CROSS_BLOCK_HINT = 12
 CROSS_BLOCK_HINT_HAN = 6
@@ -856,55 +856,76 @@ def record_problems(parent: Path, folder: str, *, reason: dict | None = None,
     return problems, warnings
 
 
+def _frozen_mark(folder: str, frozen: bool) -> str:
+    """批级查重里标出这条交没交付：已交付的只当参照物，要改的是新的那条。"""
+    return f"{folder}（已提交，平台那份改不了）" if frozen else f"{folder}(未提交)"
+
+
 def cross_record_problems(items: list[dict]) -> tuple[list[str], list[str]]:
-    """批级：同一列（A 列 / B 列）里的句首雷同与整句重复。"""
+    """批级：同一列（A 列 / B 列）里的句首雷同、整句重复与公共长片段。
+
+    2026-10-05（ft10060）：已提交（frozen）的记录也要进比对池。平台查的是
+    「与已交付数据重复」，前几条一建单就退出比对、后面的描述等于盲写，那一批
+    3 条 G12 就是这么漏出去的。已交付的文本只当参照物：报出来的问题只要求还没
+    提交的那条改写，两边都已交付的不再重复报。
+    """
     problems: list[str] = []
     warnings: list[str] = []
     for side in SIDES:
-        texts = [(item["folder"], str(item[side])) for item in items if str(item[side]).strip()]
-        if len(texts) < 3:
+        pool = [(item["folder"], str(item[side]), bool(item.get("frozen")))
+                for item in items if str(item[side]).strip()]
+        pending = [entry for entry in pool if not entry[2]]
+        if len(pool) < 3:
             continue
         heads: dict[str, list[str]] = {}
-        for folder, text in texts:
+        for folder, text, _ in pending:
             heads.setdefault(text[:6], []).append(folder)
         for head, folders in heads.items():
-            if len(folders) > 1 and len(folders) / len(texts) > HEAD_RATIO:
+            if len(folders) > 1 and len(folders) / max(1, len(pending)) > HEAD_RATIO:
                 problems.append(f"{side} 列句首前 6 字雷同: {head!r} 出现在 {folders}")
-        seen: dict[str, str] = {}
-        for folder, text in texts:
+        seen: dict[str, tuple[str, bool]] = {}
+        for folder, text, frozen in pool:
             for sentence in re.split(r"[。；\n]", text):
                 sentence = sentence.strip()
                 if len(sentence) < 12:
                     continue
-                if sentence in seen and seen[sentence] != folder:
-                    problems.append(f"{side} 列整句在两条记录里重复: {sentence[:30]}")
-                seen[sentence] = folder
-        lengths = [han(text) for _, text in texts]
-        if max(lengths) - min(lengths) < LENGTH_SPREAD_WARN:
+                earlier = seen.get(sentence)
+                if earlier and earlier[0] != folder and not (earlier[1] and frozen):
+                    problems.append(
+                        f"{side} 列整句在两条记录里重复: {sentence[:30]}"
+                        f"（{_frozen_mark(earlier[0], earlier[1])} 与 {_frozen_mark(folder, frozen)}）")
+                seen[sentence] = (folder, frozen)
+        lengths = [han(text) for _, text, _ in pending]
+        if len(lengths) >= 2 and max(lengths) - min(lengths) < LENGTH_SPREAD_WARN:
             warnings.append(f"{side} 列完整性描述长度差只有 {max(lengths) - min(lengths)} 字，"
                             "读起来会像同一套模板")
         # 收尾套模板：同一句结论在一列里反复出现（同一批里 ≥2 条就够刺眼）
-        tails: dict[str, list[str]] = {}
-        for folder, text in texts:
+        tails: dict[str, list[tuple[str, bool]]] = {}
+        for folder, text, frozen in pool:
             parts = [part.strip() for part in re.split(r"[。；，\n]", str(text)) if part.strip()]
             if not parts:
                 continue
             tail = parts[-1]
             if han(tail) >= CLOSING_TAIL_MIN_HAN and not re.search(r"\.[a-z]{2,4}\b", tail):
-                tails.setdefault(tail, []).append(folder)
-        for tail, folders in tails.items():
-            if len(folders) > 1:
+                tails.setdefault(tail, []).append((folder, frozen))
+        for tail, holders in tails.items():
+            folders = {folder for folder, _ in holders}
+            if len(folders) > 1 and any(not frozen for _, frozen in holders):
                 problems.append(
                     f"{side} 列有 {len(folders)} 条用同一句收尾（{tail}）："
-                    "收尾要跟着这一条自己的内容写，别套模板")
+                    "收尾要跟着这一条自己的内容写，别套模板；"
+                    + "、".join(_frozen_mark(folder, frozen) for folder, frozen in holders))
         # 跨记录长公共块：平台 G12 会把这种当"套模板/重复"
-        for (folder_a, text_a), (folder_b, text_b) in combinations(texts, 2):
+        for (folder_a, text_a, frozen_a), (folder_b, text_b, frozen_b) in combinations(pool, 2):
+            if frozen_a and frozen_b:
+                continue
             length, block = longest_common_block(text_a, text_b)
             block_han = han(block)
             if length >= CROSS_BLOCK and block_han >= CROSS_BLOCK_HAN:
                 problems.append(
                     f"{side} 列这两条的描述有 {length} 字公共块（{block[:18]}）："
-                    f"{folder_a} 与 {folder_b} 要各写各的，平台的查重会按长片段判重复")
+                    f"{_frozen_mark(folder_a, frozen_a)} 与 {_frozen_mark(folder_b, frozen_b)} "
+                    "要各写各的，平台的查重会按长片段判重复")
             elif length >= CROSS_BLOCK_HINT and block_han >= CROSS_BLOCK_HINT_HAN:
                 warnings.append(
                     f"{side} 列 {folder_a} 与 {folder_b} 有 {length} 字公共块，"
@@ -1127,6 +1148,7 @@ def _collect_items(parent: Path, tasks: list[dict]) -> list[dict]:
         folder = task["子文件夹名称"]
         data = load_integrity(parent, folder)
         items.append({"编号": task["编号"], "folder": folder,
+                      "frozen": C.is_frozen(parent, folder),
                       "A": str((data.get("A") or {}).get("描述") or ""),
                       "B": str((data.get("B") or {}).get("描述") or ""),
                       "A分": (data.get("A") or {}).get("打分"),
@@ -1170,7 +1192,10 @@ def cmd_check(args) -> None:
                      "A": (data.get("A") or {}).get("打分"),
                      "B": (data.get("B") or {}).get("打分"),
                      "问题": hard, "提示": warn})
-    batch_problems, batch_warnings = cross_record_problems(_collect_items(parent, tasks))
+    # 批级比对用**整批**（含已提交的），不管 --range 只查了哪几条：平台是按整账号
+    # 已交付数据查重的，只跑一段编号会把参照物漏掉（2026-10-05 ft10060 的教训）。
+    whole = [t for t in C.select_tasks(parent, None) if not C.is_skipped(t)]
+    batch_problems, batch_warnings = cross_record_problems(_collect_items(parent, whole))
     C.print_json({"parent": str(parent), "rows": rows,
                   "batch_problems": batch_problems, "batch_warnings": batch_warnings,
                   "ok": not batch_problems and all(not row["问题"] for row in rows)})

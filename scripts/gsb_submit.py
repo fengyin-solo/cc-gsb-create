@@ -972,7 +972,7 @@ def platform_records(api: Api, page_size: int = 100) -> list[dict]:
 
 
 PLATFORM_INDEX_VERSION = 1
-PLATFORM_INDEX_TTL_SECONDS = 6 * 3600
+PLATFORM_INDEX_TTL_SECONDS = 6 * 3600  # 只影响详情缓存；列表每次提交都会重拉
 
 
 def platform_index_path(username: str) -> Path:
@@ -1002,20 +1002,21 @@ def _index_entry(record: dict, detail: dict | None = None) -> dict:
 def refresh_platform_text_index(api: Api, username: str, *,
                                 force: bool = False,
                                 ttl: float = PLATFORM_INDEX_TTL_SECONDS) -> tuple[list[dict], dict]:
-    """缓存当前账号已交付/在途记录文本，供提交前 G10/G12 预检。
+    """缓存当前账号已交付/在途记录文本，供提交前 G10/G12/规则 A 预检。
 
-    首次会逐条拉详情，之后只在 current_version 变化时刷新单条；这样既能看到平台
-    既有数据，又不会每次 preview / submit 都把整账号重新抓一遍。
+    列表每次调用都重拉（新记录必须立刻可见）；详情只在 current_version / status
+    变化或缓存超过 ttl 时重拉，`force=True` 时全部重拉。
     """
     path = platform_index_path(username)
     cached = C.read_json(path, {}) or {}
     now = time.time()
-    age = now - float(cached.get("fetched_at") or 0)
-    if not force and cached.get("version") == PLATFORM_INDEX_VERSION and age < max(0, ttl):
-        return list(cached.get("items") or []), {
-            "cache": "hit", "path": str(path), "records": len(cached.get("items") or []),
-            "age_seconds": round(age, 1),
-        }
+    # 2026-10-05（ft10060 实测）：以前 TTL 命中就直接返回旧缓存，连列表都不重拉。
+    # 滚动提交是一条条建单，几分钟前刚交付的同批记录根本不在索引里，于是
+    # G10 / G12 / 规则 A 的预检全是盲的——那一批 10 条被打回的数据里有 8 条都是
+    # 「与已交付数据重复」，本地本可拦住。现在列表每次都重拉（分页列表很便宜），
+    # TTL 只用来决定要不要把某些记录的详情也重拉一遍。
+    detail_ttl = 0.0 if force else max(0.0, ttl)
+    cached_at = float(cached.get("fetched_at") or 0)
 
     records = platform_records(api)
     previous = {str(item.get("id")): item for item in cached.get("items") or []}
@@ -1031,7 +1032,8 @@ def refresh_platform_text_index(api: Api, username: str, *,
             and str(old.get("current_version") or "") == str(record.get("current_version") or "")
             and str(old.get("status") or "") == str(record.get("status") or "")
         )
-        if same_version:
+        entry_age = now - (_record_time(old or {}, "fetched_at") or cached_at)
+        if same_version and entry_age < detail_ttl:
             items.append(old)
             reused += 1
             continue
@@ -1053,7 +1055,7 @@ def refresh_platform_text_index(api: Api, username: str, *,
     }
     C.write_json(path, payload)
     return items, {
-        "cache": "refresh", "path": str(path), "records": len(items),
+        "cache": "refresh", "listing": "always", "path": str(path), "records": len(items),
         "refreshed": refreshed, "reused": reused, "failed": failed,
     }
 
@@ -1072,20 +1074,67 @@ def _han_count(text: str) -> int:
     return sum(1 for char in str(text or "") if "\u4e00" <= char <= "\u9fff")
 
 
+# 提交前的平台既有文本查重口径：(本地列, 平台索引键, 相似度阈值, 公共块长度, 公共块汉字数, 规则)。
+# 2026-10-05（ft10060 实测）阈值对齐平台的真实触发点，比实测值再紧一档：
+#   · 题面：两条题面共用一段 45 字样板句（「必须同源。要求同时改到两个技术面……」），
+#     平台按规则 A-5 判「题目重复、整条作废」，相似度才 13.4%——原来的 45% 形同虚设；
+#     而且那一项原来把索引键写成了展示名 User Prompt，ref.get 永远是空串，等于没查。
+#   · 理由：平台在 7.7% 相似度、13 字公共块上就按 G10 打回，原来 10% / 16 字拦不住。
+#   · 描述：平台在 12.7% 就按 G12 打回，原来 18% / 16 字拦不住。
+# 本地拦下只是让作者重写一句；放过去要浪费一整轮返修，还可能被判作废。
+PLATFORM_DEDUP_FIELDS = (
+    ("User Prompt", "user_prompt", 0.18, 12, 8, "规则 A / C"),
+    ("GSB 理由", "gsb_reason", 0.07, 12, 8, "规则 G10"),
+    ("A-完整性描述", "a_desc_delivery", 0.12, 12, 6, "规则 G12"),
+    ("B-完整性描述", "b_desc_delivery", 0.12, 12, 6, "规则 G12"),
+)
+
+
 def platform_similarity_problems(row: dict, index: list[dict]) -> list[str]:
-    """把新行和平台既有记录比对，提前发现规则 A / G10 / G12 的高风险文本。"""
+    """把新行和平台既有记录比对，提前发现 G10 / G12 的高风险文本。
+
+    只拦**改得动**的两段（GSB 理由、A/B 完整性描述）。题面不能改——G4 要求它和
+    轨迹逐字一致——所以题面的规则 A 风险走 `platform_prompt_similarity_warnings`，
+    只预警不拦提交（拦了也没有可执行的补救动作）。
+    """
     problems: list[str] = []
+    for local_key, rule, ratio, block_len, block, ref in _platform_dedup_hits(row, index):
+        if local_key == "User Prompt":
+            continue
+        problems.append(
+            f"{rule} 风险：{local_key} 与平台记录 #{ref.get('id')} "
+            f"相似度 {ratio:.1%}，公共块「{block[:32]}」；先按这一条自己的产物重写"
+        )
+    return problems
+
+
+def platform_prompt_similarity_warnings(row: dict, index: list[dict]) -> list[str]:
+    """题面与已交付数据高度相似：平台按 A-5「题目重复」会整条作废。
+
+    2026-10-05 ft10060 #32 就是这么被 `QC_DISCARD` 的（与 #24 共用一段 45 字收尾
+    样板，本地口径相似度 20.6%）。题面不能改写，所以这里只能预警：提醒作者盯结果，
+    并且下一批出题时不要再让同一段样板句出现在两条题面里。
+    """
+    warnings: list[str] = []
+    for local_key, rule, ratio, block_len, block, ref in _platform_dedup_hits(row, index):
+        if local_key != "User Prompt":
+            continue
+        warnings.append(
+            f"{rule} 预警：User Prompt 与平台记录 #{ref.get('id')} 相似度 {ratio:.1%}，"
+            f"公共块「{block[:32]}」——平台可能按 A-5「题目重复」整条作废，"
+            "而题面改不了（要与轨迹逐字一致）；下一批出题别再用同一段样板句"
+        )
+    return warnings
+
+
+def _platform_dedup_hits(row: dict, index: list[dict]) -> list[tuple[str, str, float, int, str, dict]]:
+    """逐个字段找平台既有记录里最像的那条，返回 (本地列, 规则, 相似度, 块长, 块, 参照记录)。"""
+    hits: list[tuple[str, str, float, int, str, dict]] = []
     sessions = (
         str(row.get("A-SessionID") or ""),
         str(row.get("B-SessionID") or ""),
     )
-    fields = (
-        ("User Prompt", "User Prompt", 0.45, 12, 8, "规则 A / C"),
-        ("GSB 理由", "gsb_reason", 0.10, 16, 8, "规则 G10"),
-        ("A-完整性描述", "a_desc_delivery", 0.18, 16, 6, "规则 G12"),
-        ("B-完整性描述", "b_desc_delivery", 0.18, 16, 6, "规则 G12"),
-    )
-    for local_key, remote_key, ratio_limit, block_limit, han_limit, rule in fields:
+    for local_key, remote_key, ratio_limit, block_limit, han_limit, rule in PLATFORM_DEDUP_FIELDS:
         text = str(row.get(local_key) or "")
         if not text:
             continue
@@ -1093,7 +1142,8 @@ def platform_similarity_problems(row: dict, index: list[dict]) -> list[str]:
         for ref in index:
             if (str(ref.get("a_session_id") or ""), str(ref.get("b_session_id") or "")) == sessions:
                 continue
-            ratio, block_len, block = _text_similarity(text, str(ref.get(remote_key) or ""))
+            reference = str(ref.get(remote_key) or ref.get(local_key) or "")
+            ratio, block_len, block = _text_similarity(text, reference)
             if block_len < block_limit or _han_count(block) < han_limit:
                 continue
             if ratio < ratio_limit:
@@ -1102,11 +1152,8 @@ def platform_similarity_problems(row: dict, index: list[dict]) -> list[str]:
                 best = (ratio, block_len, block, ref)
         if best:
             ratio, block_len, block, ref = best
-            problems.append(
-                f"{rule} 风险：{local_key} 与平台记录 #{ref.get('id')} "
-                f"相似度 {ratio:.1%}，公共块「{block[:32]}」；先按这一条自己的产物重写"
-            )
-    return problems
+            hits.append((local_key, rule, ratio, block_len, block, ref))
+    return hits
 
 
 def record_key(record: dict) -> tuple[str, str]:
@@ -1433,12 +1480,15 @@ def cmd_preview(args) -> None:
         if (data.get("a_session_id"), data.get("b_session_id")) in keys:
             record_problems.append("平台上已有同 Session 的记录")
         record_problems.extend(platform_similarity_problems(row, platform_index))
+        # 题面改不了（要与轨迹逐字一致），只在报告里预警、不拦提交。
+        prompt_warnings = platform_prompt_similarity_warnings(row, platform_index)
         report.append({
             "编号": number,
             "子文件夹名称": row.get("子文件夹名称"),
             "will_submit": not (problems or record_problems),
             "组装问题": problems,
             "本地问题": record_problems,
+            "平台查重预警": prompt_warnings,
             "产出时间": deadline["产出时间"],
             "提交截止": deadline["提交截止"],
             "剩余": C.humanize_seconds(deadline["剩余秒"]),
@@ -1939,6 +1989,11 @@ def _cmd_submit(args, account: str) -> None:
             + payload_problems
             + platform_similarity_problems(row, platform_index)
         )
+        # 题面不能改（G4 要求与轨迹逐字一致）：命中规则 A 的风险只预警，不拦提交，
+        # 提醒作者盯结果、并且下一批出题换掉这段样板句。
+        for item in platform_prompt_similarity_warnings(row, platform_index):
+            print(json.dumps({"编号": row.get("编号"), "平台查重预警": item},
+                             ensure_ascii=False), flush=True)
         deadline_issues, deadline = deadline_problems(parent, row, args)
         if deadline["状态"] == "urgent":
             print(json.dumps({"编号": row.get("编号"),
